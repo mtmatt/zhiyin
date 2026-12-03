@@ -98,6 +98,7 @@ final class BestJueinInputController: IMKInputController {
     private static var flashSerial = 0  // the 中/英 flash a delayed hide belongs to
     private var shiftAlone = false  // one Shift is down and nothing else happened since
     private var shiftDownAt: TimeInterval = 0  // when it went down (event time)
+    private var lastFlags: UInt = 0  // raw modifier flags last seen (a flagsChanged, or the system's at activation)
 
     override func recognizedEvents(_ sender: Any!) -> Int {
         let mask: NSEvent.EventTypeMask = [
@@ -131,12 +132,16 @@ final class BestJueinInputController: IMKInputController {
     /// One Shift pressed and released within a second, with no key, other
     /// modifier, click or scroll in between, switches Zhuyin/English.
     private func handleFlags(_ event: NSEvent, client: IMKTextInput) {
+        // The same flagsChanged can arrive twice; a repeated Shift-down would
+        // otherwise cancel shiftAlone, so ignore events that change nothing.
+        let raw = event.modifierFlags.rawValue
+        if raw == lastFlags { return }
+        lastFlags = raw
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isShift = event.keyCode == Key.leftShift || event.keyCode == Key.rightShift
         // Which Shift keys are down (the device-dependent bits of the flags;
         // events from remote desktops and remappers may carry none: then
         // a Shift event with Shift down counts as this one going down).
-        let raw = event.modifierFlags.rawValue
         let ownBit: UInt = event.keyCode == Key.leftShift ? 0x2 : 0x4
         let hasBits = raw & 0x6 != 0
         let shiftsDown = hasBits ? (raw & 0x2 != 0 ? 1 : 0) + (raw & 0x4 != 0 ? 1 : 0) : 1
@@ -188,6 +193,8 @@ final class BestJueinInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        // Modifiers may have changed while another input method had the keys.
+        lastFlags = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
         EngineClient.shared.startServerIfNeeded()
     }
 
