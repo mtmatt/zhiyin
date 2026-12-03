@@ -12,8 +12,12 @@ ranked by
 
 (the cache-LM mixture that won in personal_eval.py). Only the top-K by
 personal/corpus frequency plus every word the user has typed before are scored
-by the LM; the rest follow by corpus frequency. Every commit updates the
-personal counts, which are saved as JSON.
+by the LM; the rest follow by corpus frequency. P_lm of a Chinese word is
+first adjusted by a character n-gram of Taiwanese writing, by how common the
+readings typed are for its characters where the word leaves them open and,
+for Zhuyin typed without tones, by a model of how the keys were typed (see
+NGRAM_WEIGHT). Every commit updates the personal counts, which are saved as
+JSON.
 
 Self-test (correctness and latency, no UI):
   .venv/bin/python engine.py --selftest 200
@@ -35,11 +39,17 @@ import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import char_ngram  # noqa: E402
 import collision_stats as cs  # noqa: E402
 import context_eval as ce  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEXICON = os.path.join(HERE, "data", "mcbopomofo")
+# Words and counts from modern writing (modern_corpus.py build), merged with
+# McBopomofo's when present: its words, and its counts scaled to the same
+# total times MODERN_WEIGHT added to McBopomofo's.
+MODERN = os.path.join(HERE, "data", "corpora", "ptt")
+MODERN_WEIGHT = float(os.environ.get("BESTJUEIN_MODERN_WEIGHT", "1"))  # 0 leaves them out
 PERSONAL = os.path.join(HERE, "data", "personal", "model.json")
 SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
 CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "..."} when syncing
@@ -95,23 +105,23 @@ def english_terms(text):
 
 
 def load_english(messages_path):
-    """The user's own English terms: {lowercase: form to insert}.
+    """The user's own English terms (english_vocabulary) in the messages at
+    `messages_path`; none if there are none."""
+    if not messages_path or not os.path.exists(messages_path):
+        return {}
+    with open(messages_path, encoding="utf-8") as f:
+        return english_vocabulary(json.loads(line)["text"] for line in f)
 
-    Terms (see english_terms) the user wrote at least twice (rust, kernel,
-    DMA), in the casing they used most; not general English, which this
-    input method is not for.
-    """
-    words = {}
-    if messages_path and os.path.exists(messages_path):
-        forms = collections.defaultdict(collections.Counter)
-        with open(messages_path, encoding="utf-8") as f:
-            for line in f:
-                for m in english_terms(json.loads(line)["text"]):
-                    forms[m.group().lower()][m.group()] += 1
-        for low, counts in forms.items():
-            if sum(counts.values()) >= 2:
-                words[low] = counts.most_common(1)[0][0]
-    return words
+
+def english_vocabulary(texts):
+    """{lowercase: form to insert}: the terms (see english_terms) written at
+    least twice in `texts` (rust, kernel, DMA), in the casing used most; not
+    general English, which this input method is not for."""
+    forms = collections.defaultdict(collections.Counter)
+    for text in texts:
+        for m in english_terms(text):
+            forms[m.group().lower()][m.group()] += 1
+    return {low: counts.most_common(1)[0][0] for low, counts in forms.items() if sum(counts.values()) >= 2}
 
 
 INITIALS = set("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ")
@@ -181,7 +191,9 @@ LM_SPLITS = 2  # splits of the typed symbols it joins words for
 LM_MIN_GROUPS = 3
 LM_MAX_ABBREVIATED_GROUPS = 6
 LM_CHAR_SHARE = 0.02  # a character it joins: this share of its commonest homophone's frequency
-LM_READING_SHARE = 0.005  # and a reading it joins it with: this share of the character's use in words
+# And a reading it joins it with, as the n-gram's lattice reads it too
+# (Engine._reading_in_use): this share of the character's use in words.
+LM_READING_SHARE = 0.005
 # A word chosen before for the same Zhuyin: its score gains PICK_BONUS *
 # log(1 + times chosen) nats (one pick ~2, three ~4), for input of at least
 # PICK_MIN_SYMBOLS symbols; shorter abbreviations (ㄓㄉ) mean too many things.
@@ -202,6 +214,103 @@ LOOKAHEAD = 2
 SWAP_COST = 1  # extra cost of a candidate found by swapping two adjacent keys
 CONTEXT_OVERLAP_MIN = 8  # shared characters needed to extend the LM context instead of re-priming
 TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it is forgotten
+
+# N-gram fusion (see char_ngram.py and Engine.rank): whatever was typed, the
+# LM scores of Chinese candidates are adjusted by a character n-gram of
+# Taiwanese writing (PTT), and spellings of one word are ranked by it
+# (VARIANT_CLASSES), and by the reading prior below; for Zhuyin typed
+# without tones, also by a model of how the keys were typed, and the n-gram's
+# best whole-syllable readings join the candidates. Top-1 in typing_eval.py
+# (seed 0, 300 cases per set), configs base / lexicon -> new:
+#             typed in full, no tones    with tones
+#   messages  81.0 / 80.3 -> 89.0%       89.7 / 89.7 -> 93.3%
+#   GSD       78.3 / 78.0 -> 86.3%       92.0 / 91.3 -> 93.7%
+#   PTT       62.3 / 64.0 -> 74.7%       82.3 / 81.7 -> 86.0%
+NGRAM = os.path.join(MODERN, char_ngram.TABLE_NAME)
+NGRAM_WEIGHT = 0.3  # nats added to a candidate's LM score per nat of its n-gram log-probability
+NGRAM_NBEST = 12  # the lattice's best texts (of 2+ characters) added as candidates
+NGRAM_BEAM = 20  # partial texts the lattice keeps per typed position
+NGRAM_PER_SYLLABLE = 40  # characters it tries per syllable, commonest in PTT first
+# Typing model, for toneless input and candidates at cost 0: the LM score
+# gains log P(keys | candidate), where
+#   P = TYPED_IN_FULL · [every syllable typed whole]
+#       + (1 - TYPED_IN_FULL) · Π over the characters of: CHAR_WHOLE for a
+#         whole syllable of 2+ symbols, CHAR_PART for some of its symbols,
+#         1 - CHAR_WHOLE - CHAR_PART for its first symbol only, and 1 for
+#         a syllable of one symbol (ㄦ, ㄗ, ㄚ), which leaves no choice,
+# taking the likeliest way the keys split into the candidate's readings: its
+# pieces' for a text of 2+ characters (itself if a lexicon word, a learned
+# phrase's own, else the lexicon's segmentation of it), each lexicon word of
+# 2+ characters in one of its own readings; else, or if none of those
+# spells the keys, its characters' (Engine._alignment).
+TYPED_IN_FULL = 0.5
+CHAR_WHOLE = 0.10
+CHAR_PART = 0.05
+# Reading prior, for the readings a candidate leaves open: those of its
+# single characters (alone, or pieces of a learned phrase, a join, a lattice
+# text), and of every character of a text whose pieces' readings do not
+# spell the keys (銀行 typed ㄧㄣㄒㄧㄥ). A lexicon word of 2+ characters
+# typed as one of its readings gets none, alone or as a piece: within the
+# word the reading is known (的 in 目的 is ㄉㄧˋ, however rarely 的 alone
+# is). Added with the typing model (and alone for input with tones, for
+# candidates at cost 0): READING_PRIOR_WEIGHT · the log share, among the
+# lexicon's words holding the character, of the reading each character was
+# typed in (會 typed ㄎㄨㄞ: in 會計 only), add-λ smoothed by
+# READING_PRIOR_SMOOTHING of the character's total and floored at
+# READING_PRIOR_FLOOR.
+READING_PRIOR_WEIGHT = 1.0
+READING_PRIOR_FLOOR = -7.0
+READING_PRIOR_SMOOTHING = 1e-3
+ALIGNMENT_PRIOR_WEIGHT = 0.3  # its weight when choosing how the keys split into readings
+ALIGNMENT_MEMO_LIMIT = 50000  # (word, typed keys) pairs whose alignment is remembered
+# The readings a character has on its own, where its use in words points
+# elsewhere: the prior gives each of them 0, every other reading
+# log(STANDALONE_OTHER_SHARE). The first is its commonest on its own, the
+# one typing_eval.py's typist types. Three kinds belong here: particles (的
+# alone is ㄉㄜ˙, though 目的 has ㄉㄧˋ; 了 is ㄌㄜ˙, though 了解 has
+# ㄌㄧㄠˇ); characters whose reading alone differs from their commonest in
+# words (爪 is ㄓㄨㄚˇ alone, ㄓㄠˇ in most of its words, 爪牙); and a
+# second reading of the character itself, used in Taiwan, that the
+# lexicon's words rarely spell (by its share in them its prior would be -5
+# to -7): 和 ㄏㄢˋ (the Ministry of Education's dictionary gives it as the
+# conjunction's 語音) and 誰 ㄕㄨㄟˊ (its 讀音). Not a reading only some
+# words have (和 ㄏㄨㄛˋ, 和麵); nor 這 ㄓㄟˋ or 那 ㄋㄟˋ, which the
+# dictionary gives as contractions of 這一 and 那一; nor 血 ㄒㄩㄝˋ, a 讀音
+# too: at 0 it went above 雪 after 下, and above 學 after 上. Not 地: alone
+# it is mostly ㄉㄧˋ, its commonest reading in words too, so its share
+# already gives the particle ㄉㄜ˙ (慢慢地) little.
+STANDALONE_READINGS = {
+    "呢": ("ㄋㄜ˙",), "麼": ("ㄇㄜ˙",), "了": ("ㄌㄜ˙",), "著": ("ㄓㄜ˙",), "的": ("ㄉㄜ˙",),
+    "嗎": ("ㄇㄚ˙",), "吧": ("ㄅㄚ˙",), "啊": ("ㄚ˙",), "喔": ("ㄛˉ",), "爪": ("ㄓㄨㄚˇ",),
+    "得": ("ㄉㄜ˙",), "啦": ("ㄌㄚ˙",), "嘛": ("ㄇㄚ˙",), "哦": ("ㄛˊ",),
+    "和": ("ㄏㄜˊ", "ㄏㄢˋ"), "誰": ("ㄕㄟˊ", "ㄕㄨㄟˊ"),
+}
+STANDALONE_OTHER_SHARE = 0.02
+# Traditional characters that one Simplified character stands for, read
+# alike (板/闆, 于/於, 里/裡/裏). Candidates that differ only by characters of
+# one class are one word spelled two ways, which the LM (trained mostly on
+# Simplified text) tells apart poorly: the word scores as its best spelling,
+# and among the spellings the n-gram, at VARIANT_NGRAM_WEIGHT, decides.
+# Hand-written; a fuller table would come from OpenCC's STCharacters.txt
+# (rows with 2+ Traditional forms that share a reading in the lexicon). Every
+# class here shares a toneless reading in it (吁籲, 种種, 術朮 do not, and
+# were left out), and holds only characters in Big5, as no other is ever a
+# candidate (is_traditional): 床牀, 群羣, 線綫 and 峰峯 would keep one, and
+# were left out too.
+VARIANT_CLASSES = (
+    "板闆", "于於", "里裡裏", "周週賙", "臟髒", "后後", "只隻祇", "面麵", "干乾幹", "台臺檯颱",
+    "占佔", "布佈", "制製", "准準", "系係繫", "松鬆", "游遊", "云雲", "發髮", "余餘", "向嚮",
+    "志誌", "谷穀", "丑醜", "斗鬥", "范範", "划劃", "回迴", "伙夥", "几幾", "姜薑", "借藉",
+    "克剋", "困睏", "霉黴", "蒙矇濛懞", "辟闢", "朴樸", "舍捨", "涂塗", "團糰", "喂餵", "咸鹹",
+    "須鬚", "郁鬱", "御禦", "愿願", "岳嶽", "折摺", "征徵", "症癥", "致緻", "朱硃", "筑築",
+    "鐘鍾", "表錶", "采採", "升昇陞", "托託", "卷捲", "杯盃", "注註", "仆僕", "曲麴", "家傢",
+    "彩綵", "沖衝", "丰豐", "刮颳", "胡鬍", "匯彙", "獲穫", "飢饑", "盡儘", "歷曆", "簾帘",
+    "了瞭", "彌瀰", "蔑衊", "千韆", "秋鞦", "确確", "灑洒", "體体", "萬万", "嘗嚐", "煙菸",
+    "跡蹟", "污汙", "欲慾", "佑祐", "贊讚", "扎紮",
+)
+VARIANT_NGRAM_WEIGHT = 1.0
+# Each class's characters -> its first: candidates that map alike are variants.
+VARIANT_CANONICAL = str.maketrans({ch: cls[0] for cls in VARIANT_CLASSES for ch in cls[1:]})
 
 
 def is_traditional(word):
@@ -246,6 +355,12 @@ def looks_like_term(word):
     past its first letter (PyTorch, MLX, Qwen3), not just a sentence's
     capital (Use)."""
     return any(c.isupper() or c.isdigit() for c in word[1:])
+
+
+def logsumexp(xs):
+    """log Σ exp(x) over xs, without overflow."""
+    m = max(xs)
+    return m + math.log(sum(math.exp(x - m) for x in xs))
 
 
 def overlap(old, new):
@@ -637,25 +752,103 @@ def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUA
         return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
 
 
+def load_lexicon(modern_weight=None):
+    """(occ, readings): McBopomofo's lexicon, with the modern words and
+    counts merged in when MODERN holds both files (see MODERN_WEIGHT)."""
+    occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))
+    readings = cs.load_readings(
+        os.path.join(LEXICON, "BPMFMappings.txt"), os.path.join(LEXICON, "BPMFBase.txt")
+    )
+    weight = MODERN_WEIGHT if modern_weight is None else modern_weight
+    lexicon_path = os.path.join(MODERN, "lexicon.txt")
+    counts_path = os.path.join(MODERN, "counts.occ")
+    if weight <= 0 or not (os.path.exists(lexicon_path) and os.path.exists(counts_path)):
+        return occ, readings
+    for word, rs in cs.load_readings(lexicon_path, None).items():
+        if word not in readings:
+            readings[word] = rs
+    modern = cs.load_occ(counts_path)
+    scale = weight * sum(c for c in occ.values() if c > 0) / max(1, sum(modern.values()))
+    for word, c in modern.items():
+        occ[word] = occ.get(word, 0) + c * scale
+    return occ, readings
+
+
+def reading_prior(readings, reading_use):
+    """{character: {toneless syllable: log prior}}: the log share of each
+    of a character's readings among its uses in the lexicon's words
+    (`reading_use`: character -> syllable -> frequency), as described at
+    READING_PRIOR_WEIGHT and STANDALONE_READINGS; 0 for every reading of a
+    character no word uses."""
+    prior = {}
+    for char, rs in readings.items():
+        if len(char) != 1:
+            continue
+        use = reading_use.get(char, {})
+        shares = collections.Counter()  # toneless: tones are not typed
+        for (syl,) in rs:
+            shares[char_ngram.toneless(syl)] += use.get(syl, 0)
+        total = sum(shares.values())
+        if char in STANDALONE_READINGS:
+            alone = {char_ngram.toneless(syl) for syl in STANDALONE_READINGS[char]}
+            other = math.log(STANDALONE_OTHER_SHARE)
+            prior[char] = {syl: 0.0 if syl in alone else other for syl in shares}
+        elif total <= 0:
+            prior[char] = {syl: 0.0 for syl in shares}
+        else:
+            smoothing = READING_PRIOR_SMOOTHING * total
+            norm = total * (1 + READING_PRIOR_SMOOTHING * len(shares))
+            prior[char] = {
+                syl: max(math.log((n + smoothing) / norm), READING_PRIOR_FLOOR)
+                for syl, n in shares.items()
+            }
+    return prior
+
+
+class NgramParts(collections.namedtuple("NgramParts", "ngram lattice reading_prior")):
+    """What n-gram fusion needs (Engine.load_ngram): the character n-gram
+    (char_ngram.CharNgram), its SyllableLattice, and the reading_prior()."""
+
+
+class Alignment(collections.namedtuple("Alignment", "logp first_only part prior")):
+    """How typed keys split into a candidate's characters (Engine._align):
+    logp, the log of the typing model's product over the characters (see
+    TYPED_IN_FULL); how many characters were typed by their first symbol
+    only, and by some of their symbols; and the sum of the reading priors
+    of the readings typed."""
+
+
 class Engine:
     def __init__(self, personal, model_id="Qwen/Qwen3-0.6B-Base", use_lm=True,
                  top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512,
                  exact_top=EXACT_TOP, swaps=True, quantize_bits=QUANTIZE_BITS,
-                 prefix_budget=PREFIX_BUDGET):
+                 prefix_budget=PREFIX_BUDGET, ngram_fusion=True):
         """exact_top: how many leading candidates get exact LM scores (None:
         all); swaps: also offer words found by swapping two adjacent keys;
         quantize_bits: MLX weight quantization (default 4, None for full precision);
-        prefix_budget: cap on unique trie prefixes per keystroke (None: exhaustive)."""
-        self.occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))
-        self.readings = cs.load_readings(
-            os.path.join(LEXICON, "BPMFMappings.txt"), os.path.join(LEXICON, "BPMFBase.txt")
-        )
+        prefix_budget: cap on unique trie prefixes per keystroke (None: exhaustive);
+        ngram_fusion: with the LM, rank with the PTT n-gram too (see
+        NGRAM_WEIGHT; loaded here, or later by load_ngram and attach_ngram
+        when the LM is). False, or no NGRAM file, ranks exactly as without
+        it."""
+        self.occ, self.readings = load_lexicon()
         self.personal = personal
         self.top_k = top_k
         self.weights = weights
         self.exact_top = exact_top
         self.swaps = swaps
         self.prefix_budget = prefix_budget
+        self.ngram_fusion = ngram_fusion
+        # NgramParts' fields, once attached (attach_ngram); the n-gram's left
+        # context and its scores of candidates after it, until it changes;
+        # (word, toneless keys) -> its _alignment, until a reading it draws
+        # on changes (attach_ngram, _add_phrase, _remove_phrase).
+        self.ngram = None
+        self._lattice = None
+        self._reading_prior = None
+        self._ngram_left = ""
+        self._ngram_logps = {}
+        self._alignments = {}
         # key0 (first symbol of each char) -> [(word, reading)], every lexicon
         # word in Traditional characters: a word with no corpus frequency still
         # shows, ranked low; simplified and rare forms never do.
@@ -678,10 +871,8 @@ class Engine:
         # must be at least LM_CHAR_SHARE as frequent as the commonest one read
         # so: the LM, trained mostly on Simplified text, would otherwise pick
         # 气 for 氣 and 后 for 後 (Big5 has both; Taiwanese text uses the
-        # second). And the reading must be one the character is used with,
-        # judged by the lexicon's words containing it (at least
-        # LM_READING_SHARE of their frequency, when it is in any): not 兒 read
-        # ㄋㄧˊ or 會 read ㄎㄨㄞˋ, which the LM takes for 兒 and 會.
+        # second). And the reading must be one the character is used with
+        # (_reading_in_use).
         commonest = collections.Counter()
         used = collections.defaultdict(collections.Counter)  # char -> syllable -> occ
         for word, rs in self.readings.items():
@@ -697,11 +888,9 @@ class Engine:
         for word, rs in self.readings.items():
             if len(word) != 1:
                 continue
-            in_words = sum(used[word].values())
             for (syl,) in rs:
-                if self.occ.get(word, 0) >= LM_CHAR_SHARE * commonest[syl] > 0 and (
-                    not in_words or used[word][syl] >= LM_READING_SHARE * in_words
-                ):
+                frequent = self.occ.get(word, 0) >= LM_CHAR_SHARE * commonest[syl] > 0
+                if frequent and self._reading_in_use(word, syl):
                     self._joinable.add((word, syl))
         self.lm = (
             load_lm(model_id, mlx_cache_mb, quantize_bits=quantize_bits)
@@ -743,6 +932,9 @@ class Engine:
         if self.lm:
             self.lm.reset("")
             self.lm.warmup_tree()
+            parts = self.load_ngram()
+            if parts is not None:
+                self.attach_ngram(parts)
 
     def attach_lm(self, lm):
         """Start ranking with `lm` (loaded after the engine started serving)."""
@@ -751,6 +943,68 @@ class Engine:
         self._first_tok.clear()
         self._forget_scores()
         lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
+
+    def _reading_in_use(self, char, syl):
+        """Whether `char` is used with the reading `syl`, judged by the
+        lexicon's words containing it: at least LM_READING_SHARE of their
+        frequency, when it is in any. Not 兒 read ㄋㄧˊ or 會 read ㄎㄨㄞˋ,
+        which the LM and the n-gram, blind to readings, take for 兒 and 會:
+        neither _lm_compose (through _joinable) nor the lattice offers a
+        character in another reading. It looks up self._reading_use with
+        get() only, so load_ngram can call it off the daemon's lock."""
+        use = self._reading_use.get(char, {})
+        in_words = sum(use.values())
+        return not in_words or use.get(syl, 0) >= LM_READING_SHARE * in_words
+
+    def load_ngram(self):
+        """The NgramParts for n-gram fusion (under a second, about 170 MB),
+        or None when ngram_fusion is off or NGRAM is missing; attach_ngram
+        puts them to use. It iterates only self.readings, which nothing
+        changes after start, and looks up self._reading_use with get(), so
+        the daemon calls it off its lock."""
+        if not self.ngram_fusion or not os.path.exists(NGRAM):
+            return None
+        ngram = char_ngram.CharNgram.load(NGRAM)
+        chars = [
+            (char, syl)
+            for char, rs in self.readings.items()
+            if len(char) == 1 and is_traditional(char)
+            for (syl,) in rs
+            if self._reading_in_use(char, syl)
+        ]
+        lattice = char_ngram.SyllableLattice(ngram, chars, NGRAM_PER_SYLLABLE, NGRAM_BEAM)
+        return NgramParts(ngram, lattice, reading_prior(self.readings, self._reading_use))
+
+    def attach_ngram(self, parts):
+        """Start n-gram fusion with `parts` (from load_ngram); it takes
+        effect once there is an LM too (see _fusing)."""
+        self.ngram, self._lattice, self._reading_prior = parts
+        self._alignments.clear()
+        self._ngram_context_changed()
+
+    @property
+    def _fusing(self):
+        """Whether n-gram fusion is on: it needs the n-gram, and the LM whose
+        scores it adjusts."""
+        return self.ngram is not None and self.lm is not None
+
+    def _ngram_context_changed(self):
+        """Condition the n-gram on the end of the context; its scores and the
+        lattice's beams after the old one are stale."""
+        if self.ngram is None:
+            return
+        # The characters before the cursor that a next character's n-gram
+        # sees: those after the last non-Chinese one (the table counts
+        # clauses, which punctuation and Latin text end).
+        history = self.ngram.order - 1
+        left = ""
+        for ch in reversed(self.context[max(0, len(self.context) - history):]):
+            if not cs.is_cjk(ch):
+                break
+            left = ch + left
+        self._ngram_left = left
+        self._ngram_logps.clear()
+        self._lattice.set_left(left)
 
     # ------------------------------------------------------------ candidates
 
@@ -790,6 +1044,7 @@ class Engine:
         )
         readings = [tuple(syl for r in combo for syl in r) for combo in combos]
         self._phrases[text] = (pieces, readings)
+        self._alignments.clear()  # the text had no readings of its own
         key0s = set()
         for r in readings:
             key0 = tuple(s[0] for s in r)
@@ -802,6 +1057,7 @@ class Engine:
     def _remove_phrase(self, text):
         """Stop offering a learned phrase (its count went back to nothing)."""
         _, readings = self._phrases.pop(text)
+        self._alignments.clear()
         key0s = {tuple(s[0] for s in r) for r in readings}
         for key0 in key0s:
             self.index[key0] = [(w, r) for w, r in self.index[key0] if w != text]
@@ -897,10 +1153,7 @@ class Engine:
 
     def _reads_as(self, groups, word):
         """Whether the groups match one of the word's readings, tones aside."""
-
-        def toneless(s):
-            return "".join(c for c in s if c not in TONE_SYMBOLS)
-
+        toneless = char_ngram.toneless
         for reading in self.readings.get(word, ()):
             if len(reading) == len(groups) and all(
                 toneless(g)[0] == syl[0] and cs.is_subsequence(toneless(g), toneless(syl))
@@ -1088,9 +1341,29 @@ class Engine:
                         cost = split_cost + q + SWAP_COST
                         if cost < found.get(word, 99):
                             found[word] = cost
+        # Without tones, the n-gram's best readings of the keys as whole
+        # syllables, at cost 0: typed in full, the text is often no lexicon
+        # word, and the joins above follow a few splits by frequency or the
+        # LM, which misses Taiwanese phrasing. Single characters are found
+        # above already. A lexicon word or learned phrase none of whose own
+        # readings spells the keys is that text read some other way (銀行,
+        # ㄧㄣˊㄏㄤˊ, for ㄧㄣㄒㄧㄥ): one tier down, as for the joins above.
+        typed = "".join(symbols)
+        if self._fusing and not any(sym in TONE_SYMBOLS for sym in symbols):
+            for _, text in self._lattice.nbest(typed, NGRAM_NBEST):
+                if len(text) < 2:
+                    continue
+                own = self._readings_of(text)
+                spelled = not own or any("".join(map(char_ngram.toneless, r)) == typed for r in own)
+                cost = 0 if spelled else 1
+                if cost < found.get(text, 99):
+                    found[text] = cost
+                    if not own:
+                        self.pieces[text] = tuple(self._segment(text))
         # The same keys read as letters: one of the user's English terms. A
         # term of 3+ letters goes first (a Chinese abbreviation rarely spells
-        # one); a 2-letter one (md) competes at the best cost and the LM decides.
+        # one); a 2-letter one (md) competes at the best cost and the LM
+        # decides (n-gram fusion leaves its score alone: _ngram_adjustments).
         letters = "".join(KEY_OF[s] for s in symbols)
         word = None
         if letters.isascii() and letters.isalnum():
@@ -1128,6 +1401,231 @@ class Engine:
         )
         return self.lm.precompute_tokens([item[0] for item in ranked[:k]])
 
+    # ------------------------------------------------------------ n-gram fusion
+
+    def _ngram_logp(self, text):
+        """The n-gram's log-probability of `text` after the context
+        (remembered until the context changes)."""
+        logp = self._ngram_logps.get(text)
+        if logp is None:
+            logp = self._ngram_logps[text] = self.ngram.logp(text, self._ngram_left)
+        return logp
+
+    def _ngram_adjustments(self, scored, cands, symbols):
+        """{word: nats added to its LM log-probability} for the scored words
+        in Chinese: NGRAM_WEIGHT · its n-gram log-probability, plus for words
+        at cost 0 the reading prior of the readings typed (none for the
+        characters of a lexicon word typed in one of its own, alone or within
+        the text: _alignment): for toneless input with the typing model's
+        log P(keys | word) (_typing_logp), for input with tones alone
+        (_reading_prior_logp), as the n-gram, blind to readings, would
+        otherwise favour a common character typed in a reading it rarely
+        has (和 for ㄏㄨㄛˋ).
+
+        All are then shifted alike so that those with an exact LM score
+        when rank() calls this keep the probability mass the LM gave them
+        together: the mixture's personal terms weigh as before. Words still
+        bounded are left out, as a first-token bound can overstate a word's
+        mass by several nats. The shift stays fixed for the rank() call:
+        bounded_reaching_page relies on keys only falling as words get
+        scored. It still depends on which words of several tokens this
+        context's earlier keystrokes scored, and is less accurate (by up to
+        several nats) when the words still bounded hold most of the mass.
+        With no word exact yet (rare: right after the context changed, every
+        candidate of several tokens), every word's bound stands in for its
+        score: for the one pair of initials (of 441) where a check found
+        that, the shift then missed the exact one by under a nat; with no
+        shift, every Chinese word would sit about 4 nats lower against the
+        personal and English terms than on the next rank of the same keys.
+        Other words (the user's English terms) get no adjustment and no
+        shift, so that the LM alone weighs them against the Chinese ones:
+        both parts are negative, so the shift is positive, and it alone
+        would lift a 2-letter term 3 to 5 nats above every Chinese
+        candidate."""
+        toneless_input = not any(sym in TONE_SYMBOLS for sym in symbols)
+        typed = "".join(symbols)
+        adjust = {}
+        for w in scored:
+            if not cs.is_cjk(w[0]):
+                continue
+            nats = NGRAM_WEIGHT * self._ngram_logp(w)
+            if cands[w] == 0:
+                if toneless_input:
+                    nats += self._typing_logp(w, typed)
+                else:
+                    nats += self._reading_prior_logp(w, char_ngram.toneless(typed))
+            adjust[w] = nats
+        if not adjust:
+            return adjust
+        words = [w for w in adjust if w in self._lm_scores]
+        if words:
+            lps = [self._lm_scores[w] for w in words]
+        else:
+            words = list(adjust)
+            lps = [self._lm_bounds[w] for w in words]
+        shift = logsumexp(lps) - logsumexp([lp + adjust[w] for lp, w in zip(lps, words)])
+        return {w: nats + shift for w, nats in adjust.items()}
+
+    def _typing_logp(self, word, typed):
+        """log P(keys `typed` | word) under the typing model (see
+        TYPED_IN_FULL), plus READING_PRIOR_WEIGHT · the reading prior of the
+        readings the keys spell, by the word's _alignment."""
+        alignment = self._alignment(word, typed)
+        if alignment is None:
+            # Neither the word's readings nor its characters' spell the keys:
+            # as if every character was typed by its first symbol.
+            return math.log((1 - TYPED_IN_FULL) * (1 - CHAR_WHOLE - CHAR_PART) ** len(word))
+        return self._alignment_logp(alignment)
+
+    @staticmethod
+    def _alignment_logp(alignment):
+        """log P(keys | the readings the alignment types) under the typing
+        model (see TYPED_IN_FULL), plus READING_PRIOR_WEIGHT · their reading
+        prior."""
+        all_whole = alignment.first_only == 0 and alignment.part == 0
+        p = TYPED_IN_FULL * all_whole + (1 - TYPED_IN_FULL) * math.exp(alignment.logp)
+        return math.log(p) + READING_PRIOR_WEIGHT * alignment.prior
+
+    def _reading_prior_logp(self, word, typed):
+        """READING_PRIOR_WEIGHT · the reading prior of the readings that the
+        keys `typed` (their tones taken out) spell for the word, by its
+        _alignment; 0 when no reading spells them."""
+        alignment = self._alignment(word, typed)
+        return 0.0 if alignment is None else READING_PRIOR_WEIGHT * alignment.prior
+
+    def _alignment(self, word, typed):
+        """The Alignment of the toneless keys `typed` that P(keys | word)
+        takes, or None if none spells them; remembered per (word, typed)
+        until the readings it draws on change.
+
+        A text of 2+ characters is typed as its pieces (_pieces_to_align): a
+        piece of 2+ characters as one of its own readings, a single
+        character in any of its readings. The characters of a piece of 2+
+        carry no reading prior: within the word the reading is known, and
+        how rarely a character alone has it (的 in 目的, 目的是) says nothing
+        of the word. A single character's do (會 in 我會去). Of the
+        combinations of the pieces' readings that spell the keys, the
+        likeliest (_alignment_logp). If none does (銀行 for ㄧㄣㄒㄧㄥ, a join
+        of 銀 and 行 then), or the text has no piece of 2+ characters, each
+        character in any of its readings, with their priors."""
+        key = (word, typed)
+        if key in self._alignments:
+            return self._alignments[key]
+        best = None
+        for char_readings in self._pieces_to_align(word):
+            alignment = self._align(char_readings, typed)
+            if alignment is not None and (
+                best is None or self._alignment_logp(alignment) > self._alignment_logp(best)
+            ):
+                best = alignment
+        if best is None:
+            best = self._align([self._reading_prior.get(char) for char in word], typed)
+        if len(self._alignments) > ALIGNMENT_MEMO_LIMIT:
+            self._alignments.clear()
+        self._alignments[key] = best
+        return best
+
+    def _pieces_to_align(self, word):
+        """For _alignment: each character's {toneless syllable: reading
+        prior}, once per combination of the toneless readings of the word's
+        pieces of 2+ characters (the first PHRASE_READINGS). A character of
+        such a piece has the one syllable the piece's reading gives it, at
+        prior 0; a single-character piece, each of its readings with its
+        prior. The pieces: a lexicon word is one; a learned phrase has those
+        it was learned with; any other text (a join, a lattice text) the
+        lexicon's segmentation of it, which depends on the text alone, as
+        the remembered alignment must: however the text was joined. Nothing
+        for a text with no piece of 2+ characters."""
+        if len(word) < 2:
+            return
+        if word in self.readings:
+            pieces = (word,)
+        elif word in self._phrases:
+            pieces = self._phrases[word][0]
+        else:
+            pieces = self._segment(word)
+        options = [
+            dict.fromkeys(tuple(map(char_ngram.toneless, r)) for r in self.readings[piece])
+            for piece in pieces
+            if len(piece) > 1
+        ]
+        if not options:
+            return
+        for combo in itertools.islice(itertools.product(*options), PHRASE_READINGS):
+            readings = iter(combo)
+            char_readings = []
+            for piece in pieces:
+                if len(piece) > 1:
+                    char_readings += [{syl: 0.0} for syl in next(readings)]
+                else:
+                    char_readings.append(self._reading_prior.get(piece))
+            yield char_readings
+
+    @staticmethod
+    def _align(char_readings, typed):
+        """The likeliest Alignment of the toneless keys `typed` with a text's
+        characters, the i-th typed as one of char_readings[i] ({toneless
+        syllable: its reading prior}): its first symbol, some of its symbols
+        in order, or all of them. Likeliest by the Alignment's logp plus
+        ALIGNMENT_PRIOR_WEIGHT · its prior; None if no such split spells
+        `typed`."""
+        log_first = math.log(1 - CHAR_WHOLE - CHAR_PART)
+        log_whole = math.log(CHAR_WHOLE)
+        log_part = math.log(CHAR_PART)
+
+        def merit(alignment):
+            return alignment.logp + ALIGNMENT_PRIOR_WEIGHT * alignment.prior
+
+        n = len(typed)
+        best = {0: Alignment(0.0, 0, 0, 0.0)}  # keys used -> the best alignment so far
+        for reading_priors in char_readings:
+            if not reading_priors:
+                return None
+            reached = {}
+            for pos, done in best.items():
+                if pos >= n:
+                    continue
+                for syl, syl_prior in reading_priors.items():
+                    if typed[pos] != syl[0]:
+                        continue
+                    logp, first_only, part, prior = done
+                    prior += syl_prior
+                    for length in range(1, min(len(syl), n - pos) + 1):
+                        keys = typed[pos:pos + length]
+                        if keys == syl:
+                            if len(syl) == 1:  # a lone symbol leaves no choice of how much to type
+                                step = Alignment(logp, first_only, part, prior)
+                            else:
+                                step = Alignment(logp + log_whole, first_only, part, prior)
+                        elif length == 1:
+                            step = Alignment(logp + log_first, first_only + 1, part, prior)
+                        elif cs.is_subsequence(keys, syl):
+                            step = Alignment(logp + log_part, first_only, part + 1, prior)
+                        else:
+                            continue
+                        old = reached.get(pos + length)
+                        if old is None or merit(step) > merit(old):
+                            reached[pos + length] = step
+            best = reached
+            if not best:
+                return None
+        return best.get(n)
+
+    def _variant_groups(self, words):
+        """{word: (its variant spellings among `words`, itself included,
+        their best n-gram log-probability)} for the words that have some
+        (see VARIANT_CLASSES)."""
+        by_canonical = collections.defaultdict(list)
+        for w in words:
+            by_canonical[w.translate(VARIANT_CANONICAL)].append(w)
+        groups = {}
+        for spellings in by_canonical.values():
+            if len(spellings) > 1:
+                best_ngram = max(self._ngram_logp(w) for w in spellings)
+                for w in spellings:
+                    groups[w] = (spellings, best_ngram)
+        return groups
+
     def rank(self, symbols):
         """Ranked candidates and timings in ms: {'total', 'lm', 'scored'}."""
         t0 = time.perf_counter()
@@ -1163,6 +1661,32 @@ class Engine:
         prev_n = uni[self.prev] if self.prev else 0
         typed = "".join(symbols)
         picked = self.personal.picks.get(typed, {}) if len(symbols) >= PICK_MIN_SYMBOLS else {}
+        # With n-gram fusion: nats added to each scored word's LM score, and
+        # its variant spellings (see _ngram_adjustments, VARIANT_CLASSES).
+        adjust = self._ngram_adjustments(scored, cands, symbols) if self._fusing else {}
+        variants = self._variant_groups(scored) if self._fusing else {}
+
+        def lm_score(w, allow_bounds):
+            """w's LM log-probability, or until scored its bound if allowed
+            (else None), plus its n-gram adjustment."""
+            lp = self._lm_scores.get(w)
+            if lp is None:
+                if not allow_bounds:
+                    return None
+                lp = self._lm_bounds[w]
+            return lp + adjust.get(w, 0.0)
+
+        def word_score(w, allow_bounds):
+            """lm_score; for a variant spelling, its group's best instead,
+            less how far the n-gram puts it below the group's best spelling.
+            Siblings count with bounds only as w does, so a key with bounds
+            still bounds the key once all are scored."""
+            own = lm_score(w, allow_bounds)
+            if own is None or w not in variants:
+                return own
+            group, best_ngram = variants[w]
+            best = max(s for s in (lm_score(v, allow_bounds) for v in group) if s is not None)
+            return best + VARIANT_NGRAM_WEIGHT * (self._ngram_logp(w) - best_ngram)
 
         def key(w, allow_bounds=True):
             # Typed-in-order matches first; within them the LM mixture, then
@@ -1173,11 +1697,9 @@ class Engine:
             freq = math.log(self.occ.get(w, 0) or 0.5)
             if not self.lm or w not in scored_set:
                 return (-cands[w], 0, uni[w], freq)
-            lp = self._lm_scores.get(w)
+            lp = word_score(w, allow_bounds)
             if lp is None:
-                if not allow_bounds:
-                    return (-cands[w], 0, uni[w], freq)
-                lp = self._lm_bounds[w]
+                return (-cands[w], 0, uni[w], freq)
             p = a * math.exp(lp)
             if total:
                 p += b * uni[w] / total
@@ -1199,22 +1721,43 @@ class Engine:
         ranked = sorted(cands, key=key, reverse=True)
         top = len(ranked) if self.exact_top is None else min(self.exact_top, len(ranked))
 
+        def spellings(w):
+            """The words w's LM score comes from: its variant spellings
+            (word_score), itself included."""
+            return variants[w][0] if w in variants else (w,)
+
+        def key_is_final(w):
+            """Whether scoring can no longer lower w's key: no spelling it
+            scores by is still bounded."""
+            return not any(v in self._lm_bounds for v in spellings(w))
+
         def bounded_reaching_page(cut_cost):
-            """Still-bounded words (within cut_cost) whose upper bound reaches
-            the top-th settled key (exact LM or unscored): the only ones that
-            can still change page one, since an exact score never exceeds its
-            bound."""
-            ordered = sorted(cands, key=key, reverse=True)
-            settled = [key(w) for w in ordered if w not in self._lm_bounds]
-            floor = settled[top - 1] if len(settled) >= top else None
-            return [
-                w for w in ordered
-                if w in self._lm_bounds
+            """The bounded words to score so that page one's keys are final:
+            the bounded spellings of each word (within cut_cost) whose key is
+            not final yet and reaches the top-th of the keys words are sure to
+            reach. No other word can change page one, since scoring only
+            lowers a key."""
+            # The keys words are sure to reach: without bounds, of the words
+            # not bounded themselves. That is the final key, or for a word
+            # whose variant spelling is still bounded, what its scored
+            # spellings give it, which scoring can only raise. With bounds,
+            # that sibling's could lift the word, and so the floor, above
+            # where scoring leaves it, and words that belong on the page
+            # would go unscored.
+            reached = sorted(
+                (key(w, allow_bounds=False) for w in cands if w not in self._lm_bounds), reverse=True
+            )
+            floor = reached[top - 1] if len(reached) >= top else None
+            reaching = [
+                w for w in sorted(cands, key=key, reverse=True)
+                if not key_is_final(w)
                 and cands[w] <= cut_cost
                 and (floor is None or key(w) >= floor)
             ]
+            # Each bounded spelling once: variant siblings share them.
+            return list(dict.fromkeys(v for w in reaching for v in spellings(w) if v in self._lm_bounds))
 
-        if self.lm and any(w in self._lm_bounds for w in ranked[:top]):
+        if self.lm and not all(key_is_final(w) for w in ranked[:top]):
             cut_cost = cands[ranked[top - 1]] if self.exact_top is not None and top > 0 else 99
             eligible = bounded_reaching_page(cut_cost)
             if self.exact_top is not None and self.prefix_budget is not None and eligible:
@@ -1235,6 +1778,7 @@ class Engine:
                 def prio(w):
                     s = self.lm.encode(w)
                     flp = float(lp0[s[0]]) if lp0 is not None else self._lm_bounds.get(w, self._lm_scores[w])
+                    flp += adjust.get(w, 0.0)  # the n-gram also orders what the budget is spent on
                     bi_w = self.personal.bi[(self.prev, w)] if prev_n else 0
                     return (
                         cands[w],
@@ -1276,13 +1820,16 @@ class Engine:
     # ------------------------------------------------------------ commits
 
     def _forget_scores(self):
-        """The context changed: every LM score and bound is stale."""
+        """The context changed: every LM score and bound is stale, and so
+        are the n-gram's. Call it once self.context holds the new text: it
+        conditions the n-gram on the context's end (_ngram_context_changed)."""
         self._lm_scores.clear()
         self._lm_bounds.clear()
         self._beam_states.clear()
         self._beam_steps.clear()
         if self.lm:
             self.lm.clear_prefix_cache()
+        self._ngram_context_changed()
 
     def _append_context(self, text):
         """A commit's text joins the context (and counts as a commit)."""
@@ -1577,10 +2124,7 @@ def load_personal(path=None, messages=MESSAGES, readings=None, occ=None):
     # the same messages.
     if not personal.uni and messages and os.path.exists(messages):
         if readings is None:
-            occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))
-            readings = cs.load_readings(
-                os.path.join(LEXICON, "BPMFMappings.txt"), os.path.join(LEXICON, "BPMFBase.txt")
-            )
+            occ, readings = load_lexicon()
         personal.bootstrap(messages, readings, occ)
         personal.save()
     return personal

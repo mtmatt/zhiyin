@@ -422,7 +422,8 @@ def main():
     personal = eg.load_personal(path=args.personal)
     log(f"personal counts: {personal.path}; loading the lexicon…")
     # Serve as soon as the lexicon is in: frequency ranking first, the LM's
-    # once it has loaded (in the background, a second or two later).
+    # once it has loaded (in the background, a second or two later), then
+    # with the n-gram fusion (see eg.NGRAM_WEIGHT) under a second after that.
     engine = eg.Engine(
         personal,
         use_lm=False,
@@ -454,6 +455,22 @@ def main():
             with service._state_lock:
                 service._ctx_gen += 1
         log("LM loaded: full ranking")
+        load_and_attach_ngram()
+
+    def load_and_attach_ngram():
+        """The n-gram fusion's table and lattice, after the LM (it only
+        adjusts the LM's scores; until then, the LM ranks as without it)."""
+        try:
+            parts = engine.load_ngram()  # off the lock: it reads only the lexicon
+        except Exception as exc:  # keep serving with the LM alone
+            log(f"the n-gram did not load ({exc!r}); ranking without it")
+            return
+        if parts is None:
+            log(f"no n-gram table at {eg.NGRAM}; ranking without it")
+            return
+        with service.lock:
+            engine.attach_ngram(parts)
+        log("n-gram loaded: fusion on")
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)

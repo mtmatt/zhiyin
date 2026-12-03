@@ -58,8 +58,10 @@ installs a launchd agent (`~/Library/LaunchAgents/org.bestjuein.engine.plist`)
 that starts the ranking daemon at login and again if it crashes, so it is
 ready before the first keystroke; `ime/agent.sh uninstall` removes it. Without
 it the input method starts the daemon on first use. Either way the daemon
-answers about half a second after starting, ranking by frequency until the
-LM has loaded (about a second more); `server.log` records each step's time.
+answers about a second after starting, ranking by frequency until the LM has
+loaded (one to two seconds more), then with the PTT character n-gram too
+(about a third of a second after that; only if `scripts/fetch_data.sh` built
+it in `data/corpora/ptt/`); `server.log` records each step's time.
 
 ## Keys
 
@@ -144,7 +146,9 @@ before commit, each with the word committed next and each way of typing's
 abandon rate. `--replay` ranks the logged words again, after the text they
 were typed after, with the engine as it is now: what a ranking change would
 have done to real typing. It quotes what you typed, so keep its output out of
-the repository (`results/` is ignored).
+the repository (`results/` is ignored). To compare ranking settings on fixed
+cases instead (held-out PTT posts, Wikipedia, your own messages), see
+`typing_eval.py` in the top README.
 
 ## Learning from your own writing
 

@@ -159,10 +159,7 @@ def main():
         print("nothing new to import")
         return
 
-    occ = cs.load_occ(os.path.join(eg.LEXICON, "phrase.occ"))
-    readings = cs.load_readings(
-        os.path.join(eg.LEXICON, "BPMFMappings.txt"), os.path.join(eg.LEXICON, "BPMFBase.txt")
-    )
+    occ, readings = eg.load_lexicon()
     segment = ce.make_segmenter(readings, occ)
     if args.dry_run:
         personal = eg.load_personal(messages=None)  # no seeding, no saving

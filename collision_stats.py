@@ -39,10 +39,15 @@ def is_cjk(ch):
 
 
 def normalize_syllable(token):
-    """Return the syllable as typed: symbols followed by exactly one tone mark."""
+    """Return the syllable as typed: symbols followed by exactly one tone mark.
+
+    The first tone, unmarked in McBopomofo's data, gets TONE1; a syllable
+    that already ends in TONE1 (one normalized before, as in the lexicon
+    modern_corpus.py writes) comes back unchanged.
+    """
     if token.startswith("˙"):  # neutral tone is sometimes written first
         token = token[1:] + "˙"
-    body = token.rstrip(TONE_MARKS)
+    body = token.rstrip(TONE_MARKS + TONE1)
     tone = token[len(body):]
     if not body or len(tone) > 1 or any(c not in ZHUYIN for c in body):
         return None
