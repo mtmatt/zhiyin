@@ -5,8 +5,10 @@ The user types (Dachen keyboard) each character as its first Zhuyin symbol
 followed by any of its remaining symbols in order: the first symbol only, the
 whole syllable, or anything between, character by character. Candidates are
 every lexicon word consistent with some split of the typed symbols into
-characters, plus joins of several words when the text is no single word,
-ranked by
+characters, plus joins of several words when the text is no single word and,
+for Zhuyin typed without tones, the texts a character n-gram of Taiwanese
+writing reads the keys as (each character typed as its whole syllable, or as
+its first symbol: see PREFIX_LATTICE), ranked by
 
     P = 0.7·P_lm(w | text so far) + 0.1·P_personal(w) + 0.2·P_personal(w | previous word)
 
@@ -183,6 +185,18 @@ PREFIX_BUDGET = 12  # max unique trie prefixes scored per keystroke in fast mode
 PRECOMPUTE_PREFIXES = 16  # top 1st-token prefixes speculatively precomputed after key 1
 LM_BEAM = 8  # partial texts kept per position when the LM joins words (_lm_compose)
 LM_KEEP = 8  # joined texts it offers per split
+# With n-gram fusion, for keys that no split reads as whole syllables
+# throughout (abbreviated input, or a syllable not finished yet), these
+# instead (None: LM_BEAM, LM_KEEP); for keys typed in full a wider beam only
+# costs time, on the splits that misread them (ㄨㄛ|ㄇ|ㄣ for ㄨㄛㄇㄣ). Of the
+# targets that typing_eval.py's abbreviated styles never offered (seed 1), a
+# fifth were cut by the beam of 8. At 16 (seed 1, 150 cases per set), its
+# styles first, lastfull and mixedT gained 1.2 points of top-1 (24 cases
+# fixed, 5 broken), but a keystroke of abbreviated input took 35-40 ms more
+# at the median and 85-120 ms more at p95 (to about 120 and 250 ms), and one
+# within a syllable typed in full 180-200 ms more at p95: off until cheaper.
+LM_BEAM_ABBREVIATED = None
+LM_KEEP_ABBREVIATED = None
 LM_SPLITS = 2  # splits of the typed symbols it joins words for
 # Characters it joins for: from 3 (for two, a join such as 剪面 can outscore
 # the lexicon's 見面 at the same cost). Past 6, only words spelled out in
@@ -191,7 +205,7 @@ LM_SPLITS = 2  # splits of the typed symbols it joins words for
 LM_MIN_GROUPS = 3
 LM_MAX_ABBREVIATED_GROUPS = 6
 LM_CHAR_SHARE = 0.02  # a character it joins: this share of its commonest homophone's frequency
-# And a reading it joins it with, as the n-gram's lattice reads it too
+# And a reading it joins it with, as the n-gram's lattices read it too
 # (Engine._reading_in_use): this share of the character's use in words.
 LM_READING_SHARE = 0.005
 # A word chosen before for the same Zhuyin: its score gains PICK_BONUS *
@@ -219,31 +233,66 @@ TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it 
 # LM scores of Chinese candidates are adjusted by a character n-gram of
 # Taiwanese writing (PTT), and spellings of one word are ranked by it
 # (VARIANT_CLASSES), and by the reading prior below; for Zhuyin typed
-# without tones, also by a model of how the keys were typed, and the n-gram's
-# best whole-syllable readings join the candidates. Top-1 in typing_eval.py
-# (seed 0, 300 cases per set), configs base / lexicon -> new:
+# without tones, also by a model of how the keys were typed, and the best
+# texts the n-gram reads the keys as (its lattices) join the candidates.
+# Top-1 in typing_eval.py (seed 0, 300 cases per set), configs base /
+# lexicon -> the n-gram's first version (whole-syllable lattice only):
 #             typed in full, no tones    with tones
 #   messages  81.0 / 80.3 -> 89.0%       89.7 / 89.7 -> 93.3%
 #   GSD       78.3 / 78.0 -> 86.3%       92.0 / 91.3 -> 93.7%
 #   PTT       62.3 / 64.0 -> 74.7%       82.3 / 81.7 -> 86.0%
 NGRAM = os.path.join(MODERN, char_ngram.TABLE_NAME)
 NGRAM_WEIGHT = 0.3  # nats added to a candidate's LM score per nat of its n-gram log-probability
-NGRAM_NBEST = 12  # the lattice's best texts (of 2+ characters) added as candidates
-NGRAM_BEAM = 20  # partial texts the lattice keeps per typed position
+# Whole-syllable lattice (char_ngram.SyllableLattice): every character typed
+# as its whole syllable.
+NGRAM_NBEST = 12  # its best texts (of 2+ characters) added as candidates
+NGRAM_BEAM = 20  # partial texts it keeps per typed position
 NGRAM_PER_SYLLABLE = 40  # characters it tries per syllable, commonest in PTT first
+# Prefix lattice (char_ngram.PrefixLattice): each character typed as its
+# whole syllable or its first symbol, scored by the n-gram and the typing
+# model's per-character terms (CHAR_WHOLE). Abbreviated input is rarely one
+# lexicon word, and the joins (_compose, _lm_compose) follow a few splits by
+# frequency or the LM: in typing_eval.py's styles first, lastfull and
+# mixedT (seed 1), the target was no candidate at all for 30-55% of cases,
+# and this lattice offers a quarter of those. Its best texts join the
+# candidates: PREFIX_NBEST for abbreviated keys (that no split reads as whole
+# syllables throughout), PREFIX_NBEST_SPELLED for the others (the
+# whole-syllable lattice has texts too, and full input rarely needs these; 0
+# skips the search for such keys, and its time). False leaves it out.
+PREFIX_LATTICE = True
+PREFIX_NBEST = 20
+PREFIX_NBEST_SPELLED = 8
+PREFIX_BEAM = 100  # partial texts it keeps per typed position
+PREFIX_PER_WHOLE = 40  # characters a piece tries as their whole syllable, commonest in PTT first
+PREFIX_PER_FIRST = 100  # and as their syllable's first symbol
+# The lattices also read a character in its STANDALONE_READINGS, which
+# _reading_in_use leaves out by their share in words (誰 ㄕㄨㄟˊ, 和 ㄏㄢˋ,
+# 呢 ㄋㄜ˙): 你是誰, 和狗.
+LATTICE_STANDALONE_READINGS = True
 # Typing model, for toneless input and candidates at cost 0: the LM score
 # gains log P(keys | candidate), where
 #   P = TYPED_IN_FULL · [every syllable typed whole]
-#       + (1 - TYPED_IN_FULL) · Π over the characters of: CHAR_WHOLE for a
-#         whole syllable of 2+ symbols, CHAR_PART for some of its symbols,
-#         1 - CHAR_WHOLE - CHAR_PART for its first symbol only, and 1 for
-#         a syllable of one symbol (ㄦ, ㄗ, ㄚ), which leaves no choice,
+#       + TYPED_BUT_LAST · [every syllable typed whole but the last
+#         character's, typed by its first symbol (ㄓㄜㄍ for 這個)]
+#       + (1 - TYPED_IN_FULL - TYPED_BUT_LAST) · Π over the characters of:
+#         CHAR_WHOLE for a whole syllable of 2+ symbols, CHAR_PART for some
+#         of its symbols, 1 - CHAR_WHOLE - CHAR_PART for its first symbol
+#         only, and 1 for a syllable of one symbol (ㄦ, ㄗ, ㄚ), which
+#         leaves no choice,
 # taking the likeliest way the keys split into the candidate's readings: its
 # pieces' for a text of 2+ characters (itself if a lexicon word, a learned
 # phrase's own, else the lexicon's segmentation of it), each lexicon word of
 # 2+ characters in one of its own readings; else, or if none of those
-# spells the keys, its characters' (Engine._alignment).
+# spells the keys, its characters' (Engine._alignment). The second term is
+# how the user types about 45% of their words of 2+ characters (the input
+# method's log); without it the product alone gives such keys little, and a
+# rival that reads them as whole syllables, the last of one symbol (ㄖ for
+# 日, ㄙ for 斯), takes TYPED_IN_FULL and the first place. Such a last
+# syllable counts as typed whole only, not for this term too, though its
+# first symbol is all of it: the rival would keep the lead. A single
+# character typed by its first symbol takes this term. 0 leaves it out.
 TYPED_IN_FULL = 0.5
+TYPED_BUT_LAST = 0.3
 CHAR_WHOLE = 0.10
 CHAR_PART = 0.05
 # Reading prior, for the readings a candidate leaves open: those of its
@@ -805,17 +854,21 @@ def reading_prior(readings, reading_use):
     return prior
 
 
-class NgramParts(collections.namedtuple("NgramParts", "ngram lattice reading_prior")):
+class NgramParts(
+    collections.namedtuple("NgramParts", "ngram lattice prefix_lattice reading_prior")
+):
     """What n-gram fusion needs (Engine.load_ngram): the character n-gram
-    (char_ngram.CharNgram), its SyllableLattice, and the reading_prior()."""
+    (char_ngram.CharNgram), its SyllableLattice and PrefixLattice (None
+    unless PREFIX_LATTICE), and the reading_prior()."""
 
 
-class Alignment(collections.namedtuple("Alignment", "logp first_only part prior")):
+class Alignment(collections.namedtuple("Alignment", "logp first_only part prior last_first_only")):
     """How typed keys split into a candidate's characters (Engine._align):
     logp, the log of the typing model's product over the characters (see
     TYPED_IN_FULL); how many characters were typed by their first symbol
-    only, and by some of their symbols; and the sum of the reading priors
-    of the readings typed."""
+    only, and by some of their symbols; the sum of the reading priors of
+    the readings typed; and whether the last character so far was typed by
+    its first symbol only."""
 
 
 class Engine:
@@ -829,8 +882,9 @@ class Engine:
         prefix_budget: cap on unique trie prefixes per keystroke (None: exhaustive);
         ngram_fusion: with the LM, rank with the PTT n-gram too (see
         NGRAM_WEIGHT; loaded here, or later by load_ngram and attach_ngram
-        when the LM is). False, or no NGRAM file, ranks exactly as without
-        it."""
+        when the LM is), and search wider for abbreviated input (its
+        lattices, LM_BEAM_ABBREVIATED). False, or no NGRAM file, ranks
+        exactly as without it."""
         self.occ, self.readings = load_lexicon()
         self.personal = personal
         self.top_k = top_k
@@ -845,6 +899,7 @@ class Engine:
         # on changes (attach_ngram, _add_phrase, _remove_phrase).
         self.ngram = None
         self._lattice = None
+        self._prefix_lattice = None
         self._reading_prior = None
         self._ngram_left = ""
         self._ngram_logps = {}
@@ -884,6 +939,11 @@ class Engine:
                     for ch, syl in zip(word, r):
                         used[ch][syl] += self.occ[word]
         self._reading_use = used
+        # Every toneless syllable a character is read as: keys that no split
+        # reads as these alone are abbreviated (candidates).
+        self._syllables = {
+            char_ngram.toneless(syl) for word, rs in self.readings.items() if len(word) == 1 for (syl,) in rs
+        }
         self._joinable = set()
         for word, rs in self.readings.items():
             if len(word) != 1:
@@ -914,7 +974,7 @@ class Engine:
         self._matches_by_key0 = collections.defaultdict(set)
         self._sym_lead_toks = {}  # lazy sym -> [(tok_id, ch0, max_occ)]
         self._first_tok = {}  # word -> (its first LM token, whether it has more)
-        self._beam_states = {}  # (whole, groups[:i]) -> _lm_compose's states at i, this context
+        self._beam_states = {}  # (whole, beam, groups[:i]) -> _lm_compose's states at i, this context
         self._beam_steps = {}  # (whole, text, groups) -> _steps after text, this context
         # Phrases the user committed that the lexicon lacks (站起來了, 好喔),
         # learned whole and indexed like lexicon words: phrase -> (pieces,
@@ -949,9 +1009,10 @@ class Engine:
         lexicon's words containing it: at least LM_READING_SHARE of their
         frequency, when it is in any. Not 兒 read ㄋㄧˊ or 會 read ㄎㄨㄞˋ,
         which the LM and the n-gram, blind to readings, take for 兒 and 會:
-        neither _lm_compose (through _joinable) nor the lattice offers a
-        character in another reading. It looks up self._reading_use with
-        get() only, so load_ngram can call it off the daemon's lock."""
+        neither _lm_compose (through _joinable) nor the lattices offer a
+        character in another reading (but see LATTICE_STANDALONE_READINGS).
+        It looks up self._reading_use with get() only, so load_ngram can
+        call it off the daemon's lock."""
         use = self._reading_use.get(char, {})
         in_words = sum(use.values())
         return not in_words or use.get(syl, 0) >= LM_READING_SHARE * in_words
@@ -972,13 +1033,21 @@ class Engine:
             for (syl,) in rs
             if self._reading_in_use(char, syl)
         ]
+        if LATTICE_STANDALONE_READINGS:
+            chars += [(char, syl) for char, syls in STANDALONE_READINGS.items() for syl in syls]
         lattice = char_ngram.SyllableLattice(ngram, chars, NGRAM_PER_SYLLABLE, NGRAM_BEAM)
-        return NgramParts(ngram, lattice, reading_prior(self.readings, self._reading_use))
+        prefix_lattice = None
+        if PREFIX_LATTICE:
+            prefix_lattice = char_ngram.PrefixLattice(
+                ngram, chars, PREFIX_PER_WHOLE, PREFIX_PER_FIRST, PREFIX_BEAM,
+                log_first=math.log(1 - CHAR_WHOLE - CHAR_PART), log_whole=math.log(CHAR_WHOLE),
+            )
+        return NgramParts(ngram, lattice, prefix_lattice, reading_prior(self.readings, self._reading_use))
 
     def attach_ngram(self, parts):
         """Start n-gram fusion with `parts` (from load_ngram); it takes
         effect once there is an LM too (see _fusing)."""
-        self.ngram, self._lattice, self._reading_prior = parts
+        self.ngram, self._lattice, self._prefix_lattice, self._reading_prior = parts
         self._alignments.clear()
         self._ngram_context_changed()
 
@@ -990,7 +1059,7 @@ class Engine:
 
     def _ngram_context_changed(self):
         """Condition the n-gram on the end of the context; its scores and the
-        lattice's beams after the old one are stale."""
+        lattices' beams after the old one are stale."""
         if self.ngram is None:
             return
         # The characters before the cursor that a next character's n-gram
@@ -1005,6 +1074,8 @@ class Engine:
         self._ngram_left = left
         self._ngram_logps.clear()
         self._lattice.set_left(left)
+        if self._prefix_lattice is not None:
+            self._prefix_lattice.set_left(left)
 
     # ------------------------------------------------------------ candidates
 
@@ -1176,7 +1247,7 @@ class Engine:
         done = sorted((p for p in paths[n] if len(p[1]) > 1), key=lambda x: (x[2], -x[0]))
         return [("".join(pieces), pieces, quality) for _, pieces, quality in done[:keep]]
 
-    def _lm_compose(self, groups, max_piece=4, whole=False):
+    def _lm_compose(self, groups, beam, keep, max_piece=4, whole=False):
         """_compose led by the LM instead of frequency: a beam search over
         the groups in which each step may extend a partial text with any
         lexicon word matching the next groups, ranked by the LM's next-token
@@ -1187,26 +1258,26 @@ class Engine:
         probability estimates the longer text's (only an estimate: tokens can
         merge across the join, as 想象 does); the best 2*beam estimates at
         each position get exact scores (one tree pass) and the best `beam` of
-        those go on. Returns [(text, pieces, 0)], joins of two or more words
-        typed in order (_compose still offers the rest). `whole`: only words
-        whose every character is spelled out (a whole syllable, tone optional).
+        those go on. Returns [(text, pieces, 0)], the best `keep` joins of
+        two or more words typed in order (_compose still offers the rest).
+        `whole`: only words whose every character is spelled out (a whole
+        syllable, tone optional).
         """
         lm = self.lm
-        beam, keep = LM_BEAM, LM_KEEP
         n = len(groups)
         # ends[i]: (estimated score, text, pieces) of partial texts covering groups[:i]
         ends = [[] for _ in range(n + 1)]
         ends[0] = [(0.0, "", ())]
-        # The states at position i depend only on groups[:i], and a word's
-        # estimate after a text only on the text and the word's groups; the
-        # next key changes only the last group or adds one, so both are kept
-        # (until the context changes) and a key costs a pass or two, not two
-        # per character.
+        # The states at position i depend only on groups[:i] and the beam,
+        # and a word's estimate after a text only on the text and the word's
+        # groups; the next key changes only the last group or adds one, so
+        # both are kept (until the context changes) and a key costs a pass or
+        # two, not two per character.
         for i in range(n):
             if not ends[i]:
                 continue
             if i:
-                key = (whole, groups[:i])
+                key = (whole, beam, groups[:i])
                 states = self._beam_states.get(key)
                 if states is None:
                     states = self._beam_states[key] = self._exact_best(ends[i], beam)
@@ -1309,6 +1380,16 @@ class Engine:
         for groups, split_cost in segs:
             for word, q, _ in self._match(groups):
                 found[word] = min(found.get(word, 99), split_cost + q)
+        # Keys that no split reads as whole syllables throughout: an
+        # abbreviation, or a syllable typed in full but not finished yet.
+        # With the n-gram, they get the wider searches (LM_BEAM_ABBREVIATED,
+        # PREFIX_NBEST).
+        abbreviated = not any(
+            all(char_ngram.toneless(g) in self._syllables for g in groups) for groups, _ in segs
+        )
+        lm_beam, lm_keep = LM_BEAM, LM_KEEP
+        if self._fusing and abbreviated:
+            lm_beam, lm_keep = LM_BEAM_ABBREVIATED or LM_BEAM, LM_KEEP_ABBREVIATED or LM_KEEP
         lm_splits = LM_SPLITS if self.lm is not None and self.lm.has_tree_kernel() else 0
         fewest = min(len(g) for g, _ in segs) if segs else 0
         for groups, split_cost in segs[:16]:
@@ -1318,7 +1399,9 @@ class Engine:
             if lm_splits and len(groups) >= LM_MIN_GROUPS and self._likely_split(groups, fewest):
                 lm_splits -= 1
                 whole = len(groups) > LM_MAX_ABBREVIATED_GROUPS
-                joined = self._lm_compose(groups, whole=whole) + joined
+                # Spelled-out words only: the wider beam is for abbreviations.
+                beam, keep = (LM_BEAM, LM_KEEP) if whole else (lm_beam, lm_keep)
+                joined = self._lm_compose(groups, beam, keep, whole=whole) + joined
             for text, pieces, q in joined:
                 # A lexicon word joined from pieces read some other way (不 +
                 # 會 read ㄎㄨㄞˋ, for ㄅㄨㄎ) is not that word as typed: one
@@ -1359,6 +1442,21 @@ class Engine:
                 if cost < found.get(text, 99):
                     found[text] = cost
                     if not own:
+                        self.pieces[text] = tuple(self._segment(text))
+            # The best readings of the keys with characters typed as their
+            # first symbol too (PREFIX_LATTICE): abbreviated input is rarely
+            # a word or a join found above. Their characters may be read in
+            # any reading, so a text comes in at cost 0 only if its own
+            # readings can be typed so (_pieces_spell), else one tier down.
+            # A text found above keeps its cost, which counts symbols
+            # skipped inside a syllable (_match) that _pieces_spell lets by.
+            k = PREFIX_NBEST if abbreviated else PREFIX_NBEST_SPELLED
+            if self._prefix_lattice is not None and k > 0:
+                for _, text in self._prefix_lattice.nbest(typed, k):
+                    if len(text) < 2 or text in found:
+                        continue
+                    found[text] = 0 if self._pieces_spell(text, typed) else 1
+                    if not self._readings_of(text):
                         self.pieces[text] = tuple(self._segment(text))
         # The same keys read as letters: one of the user's English terms. A
         # term of 3+ letters goes first (a Chinese abbreviation rarely spells
@@ -1474,7 +1572,8 @@ class Engine:
         if alignment is None:
             # Neither the word's readings nor its characters' spell the keys:
             # as if every character was typed by its first symbol.
-            return math.log((1 - TYPED_IN_FULL) * (1 - CHAR_WHOLE - CHAR_PART) ** len(word))
+            product = 1 - TYPED_IN_FULL - TYPED_BUT_LAST
+            return math.log(product * (1 - CHAR_WHOLE - CHAR_PART) ** len(word))
         return self._alignment_logp(alignment)
 
     @staticmethod
@@ -1483,7 +1582,11 @@ class Engine:
         model (see TYPED_IN_FULL), plus READING_PRIOR_WEIGHT · their reading
         prior."""
         all_whole = alignment.first_only == 0 and alignment.part == 0
-        p = TYPED_IN_FULL * all_whole + (1 - TYPED_IN_FULL) * math.exp(alignment.logp)
+        but_last = alignment.first_only == 1 and alignment.part == 0 and alignment.last_first_only
+        p = (
+            TYPED_IN_FULL * all_whole + TYPED_BUT_LAST * but_last
+            + (1 - TYPED_IN_FULL - TYPED_BUT_LAST) * math.exp(alignment.logp)
+        )
         return math.log(p) + READING_PRIOR_WEIGHT * alignment.prior
 
     def _reading_prior_logp(self, word, typed):
@@ -1526,16 +1629,17 @@ class Engine:
         return best
 
     def _pieces_to_align(self, word):
-        """For _alignment: each character's {toneless syllable: reading
-        prior}, once per combination of the toneless readings of the word's
-        pieces of 2+ characters (the first PHRASE_READINGS). A character of
-        such a piece has the one syllable the piece's reading gives it, at
-        prior 0; a single-character piece, each of its readings with its
-        prior. The pieces: a lexicon word is one; a learned phrase has those
-        it was learned with; any other text (a join, a lattice text) the
-        lexicon's segmentation of it, which depends on the text alone, as
-        the remembered alignment must: however the text was joined. Nothing
-        for a text with no piece of 2+ characters."""
+        """For _alignment and _pieces_spell: each character's {toneless
+        syllable: reading prior}, once per combination of the toneless
+        readings of the word's pieces of 2+ characters (the first
+        PHRASE_READINGS). A character of such a piece has the one syllable
+        the piece's reading gives it, at prior 0; a single-character piece,
+        each of its readings with its prior. The pieces: a lexicon word is
+        one; a learned phrase has those it was learned with; any other text
+        (a join, a lattice text) the lexicon's segmentation of it, which
+        depends on the text alone, as the remembered alignment must: however
+        the text was joined. Nothing for a text with no piece of 2+
+        characters."""
         if len(word) < 2:
             return
         if word in self.readings:
@@ -1561,6 +1665,16 @@ class Engine:
                     char_readings.append(self._reading_prior.get(piece))
             yield char_readings
 
+    def _pieces_spell(self, text, typed):
+        """Whether the toneless keys `typed` can be `text` typed in readings
+        of its own (_pieces_to_align: a lexicon word's or a learned
+        phrase's, else those of the lexicon words it is cut into, a single
+        character in any of its readings), each character as its first
+        symbol, some of its symbols or all of them. True for a text cut into
+        single characters only: their readings are all their own."""
+        combos = list(self._pieces_to_align(text))
+        return not combos or any(self._align(readings, typed) is not None for readings in combos)
+
     @staticmethod
     def _align(char_readings, typed):
         """The likeliest Alignment of the toneless keys `typed` with a text's
@@ -1577,7 +1691,7 @@ class Engine:
             return alignment.logp + ALIGNMENT_PRIOR_WEIGHT * alignment.prior
 
         n = len(typed)
-        best = {0: Alignment(0.0, 0, 0, 0.0)}  # keys used -> the best alignment so far
+        best = {0: Alignment(0.0, 0, 0, 0.0, False)}  # keys used -> the best alignment so far
         for reading_priors in char_readings:
             if not reading_priors:
                 return None
@@ -1588,19 +1702,19 @@ class Engine:
                 for syl, syl_prior in reading_priors.items():
                     if typed[pos] != syl[0]:
                         continue
-                    logp, first_only, part, prior = done
+                    logp, first_only, part, prior, _ = done
                     prior += syl_prior
                     for length in range(1, min(len(syl), n - pos) + 1):
                         keys = typed[pos:pos + length]
                         if keys == syl:
                             if len(syl) == 1:  # a lone symbol leaves no choice of how much to type
-                                step = Alignment(logp, first_only, part, prior)
+                                step = Alignment(logp, first_only, part, prior, False)
                             else:
-                                step = Alignment(logp + log_whole, first_only, part, prior)
+                                step = Alignment(logp + log_whole, first_only, part, prior, False)
                         elif length == 1:
-                            step = Alignment(logp + log_first, first_only + 1, part, prior)
+                            step = Alignment(logp + log_first, first_only + 1, part, prior, True)
                         elif cs.is_subsequence(keys, syl):
-                            step = Alignment(logp + log_part, first_only, part + 1, prior)
+                            step = Alignment(logp + log_part, first_only, part + 1, prior, False)
                         else:
                             continue
                         old = reached.get(pos + length)

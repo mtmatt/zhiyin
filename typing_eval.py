@@ -8,9 +8,11 @@ after the last key is what counts.
 Sets:
   ptt       held-out PTT posts from 2016 on (modern_corpus.py prepare): whole
             clauses of 2-6 Traditional characters that the author typed,
-            after the post's text before them, leaving out most of what the
-            training posts hold too (see ptt_candidates). Empty personal
-            counts, no English terms.
+            after the post's text before them, leaving out labels and what
+            the training posts hold too: passages they repeat whole, and a
+            template's text, lists and logs, which they hold beside the
+            same clause again and again (see ptt_candidates). Empty
+            personal counts, no English terms.
   gsd       UD Chinese GSD dev+test (Wikipedia): spans of 2-3 lexicon words,
             3-6 characters, starting and ending at GSD's own word boundaries,
             after the text before them in the same sentence (none for a span
@@ -23,30 +25,46 @@ Sets:
 
 Styles: full (every symbol, no tones), first (each syllable's first symbol),
 lastfull (first symbols, the last syllable in full without its tone), mixedT
-(the first syllable in full without its tone, then first symbols), tones
-(every symbol and each syllable's tone, the first tone typed as a space).
+(the first syllable in full without its tone, then first symbols), butlast
+(every syllable in full without its tone but the last, its first symbol
+only: how the user types most words of 2+ characters), tones (every symbol
+and each syllable's tone, the first tone typed as a space).
 
 Cases do not depend on the configuration: they are drawn with a fixed seed,
 segmented and read with McBopomofo's lexicon alone (engine.load_lexicon(0)),
 each in the reading a typist would use (make_fair_reading).
 
-Each configuration runs in its own process, one after another, and stops
-with an error when what it asks for did not load (the PTT lexicon, the
-n-gram). The report gives, per set, how many cases hold a word whose
-readings differ beyond tones (the typist's reading is then a guess), and
-per style and configuration, the top-1, top-4 (first page) and missing
-rates, the median and p95 latency of a keystroke, and how many cases it
-fixed and broke against the first configuration; for ptt and gsd, a few of
-the cases missed or broken.
+Each configuration runs in its own process (a worker), one after another,
+and stops with an error when what it asks for did not load (the PTT
+lexicon, the n-gram, its lattices). --override sets engine.py constants
+and Engine's kwargs in every worker, for tuning, leaving the cases as they
+are; the output records it, and a constant that engine.py reads only as it
+loads, which setting would not change, is refused. The report gives, per set, how many
+cases hold a word whose readings differ beyond tones (the typist's reading
+is then a guess), and per style and configuration, the top-1, top-4 (first
+page) and missing rates, the median and p95 latency of a keystroke, and how
+many cases it fixed and broke against the first configuration, with a sign
+test's p (two-sided: how often a split that uneven comes about if each
+changed case could have gone either way); for ptt and gsd, a few of the
+cases missed or broken. --compare gives the same report on workers' saved
+outputs (--worker, --out) over the same cases, the first file against the
+others.
 
 Usage: .venv/bin/python typing_eval.py [--sets ptt,gsd,personal]
-           [--styles full,first,lastfull,mixedT,tones]
-           [--configs base,lexicon,new] [--cases 200] [--seed 0] [--examples 5]
+           [--styles full,first,lastfull,mixedT,butlast,tones]
+           [--configs base,lexicon,whole,new] [--cases 200] [--seed 0] [--examples 5]
+           [--override '{"const": {"NGRAM_NBEST": 20}, "engine": {"top_k": 80}}']
+       .venv/bin/python typing_eval.py --worker CONFIG --out FILE.json [--sets ...]
+           [--styles ...] [--cases ...] [--seed ...] [--override ...]
+       .venv/bin/python typing_eval.py --compare FIRST.json OTHER.json...
+           [--sets ...] [--styles ...] [--examples ...]
 """
 
 import argparse
+import ast
 import collections
 import hashlib
+import inspect
 import itertools
 import json
 import math
@@ -68,10 +86,18 @@ from char_ngram import toneless  # noqa: E402
 from progress import ProgressFile  # noqa: E402
 
 # name -> engine.MODERN_WEIGHT (the PTT words and counts merged into the
-# lexicon) and Engine's ngram_fusion (PTT character n-grams with the LM).
+# lexicon), Engine's ngram_fusion (PTT character n-grams with the LM), and
+# engine.py constants it sets (as --override does, whose own win). whole:
+# the n-gram as first built (d74c314), its lattice reading whole syllables
+# only; new: every default.
+WHOLE_SYLLABLES_ONLY = {
+    "PREFIX_LATTICE": False, "LATTICE_STANDALONE_READINGS": False, "TYPED_BUT_LAST": 0.0,
+    "LM_BEAM_ABBREVIATED": None, "LM_KEEP_ABBREVIATED": None,
+}
 CONFIGS = {
     "base": {"modern_weight": 0.0, "ngram_fusion": False},
     "lexicon": {"modern_weight": 1.0, "ngram_fusion": False},
+    "whole": {"modern_weight": 1.0, "ngram_fusion": True, "const": WHOLE_SYLLABLES_ONLY},
     "new": {"modern_weight": 1.0, "ngram_fusion": True},
 }
 SETS = ("ptt", "gsd", "personal")
@@ -89,6 +115,7 @@ STYLES = {
     "first": lambda reading: [syl[0] for syl in reading],
     "lastfull": lambda reading: [syl[0] for syl in reading[:-1]] + list(toneless(reading[-1])),
     "mixedT": lambda reading: list(toneless(reading[0])) + [syl[0] for syl in reading[1:]],
+    "butlast": lambda reading: [s for syl in reading[:-1] for s in toneless(syl)] + [reading[-1][0]],
     "tones": lambda reading: [s for syl in reading for s in syl],
 }
 
@@ -123,12 +150,26 @@ def make_fair_reading(readings, occ):
     before ㄐㄧㄚ, 這 ㄓㄟˋ before ㄓㄜˋ). Of a word's readings this takes
     the one whose syllables its characters are most used with in the
     lexicon's words (weighted by their counts; tones ignored, as the
-    toneless styles do not type them). Among the readings that differ from
-    it only in tones, the tones are chosen the same way, by the toned
-    syllables' use (和 in words is mostly ㄏㄜˊ, rarely ㄏㄜˋ), so the
-    `tones` style types what a typist would; the toneless styles' keys stay
-    as they are. A word missing from the lexicon is read character by
-    character, each as on its own.
+    toneless styles do not type them).
+
+    Among the readings that differ from it only in tones, the lexicon does
+    not say which is commoner: BPMFMappings.txt is sorted byte by byte, so
+    a word's readings come in the order of their tone marks' code points
+    (the first tone, unmarked there, then ˇ ˊ ˋ ˙), and phrase.occ counts
+    words, not readings. A word of 2+ characters that lists a neutral tone
+    where another of its readings has a full one is typed with the neutral
+    tone: it is the word's own reading, Taiwan's standard (the Ministry of
+    Education's dictionary: 我們 ㄨㄛˇ ˙ㄇㄣ, 覺得 ㄐㄩㄝˊ ˙ㄉㄜ, 媽媽 ㄇㄚ
+    ˙ㄇㄚ, 石頭 ㄕˊ ˙ㄊㄡ), while the full tone is the character's tone
+    elsewhere, which counting the characters' tones would pick (們 is read
+    ㄇㄣˊ and ㄇㄣ˙ alike in the lexicon's words, 得 mostly ㄉㄜˊ as in
+    獲得). It errs for the few words whose full tone is the usual reading
+    (下水, into the water, ㄒㄧㄚˋ ㄕㄨㄟˇ). Otherwise the tones are chosen
+    like the keys, by the toned syllables' use (和 in words is mostly ㄏㄜˊ,
+    rarely ㄏㄜˋ; 不會 is typed ㄅㄨˋ ㄏㄨㄟˋ, the tone of 不 in most words,
+    not its sandhi ㄅㄨˊ), so the `tones` style types what a typist would;
+    the toneless styles' keys stay as they are. A word missing from the
+    lexicon is read character by character, each as on its own.
     """
     standalone = {ch: rs[0] for ch, rs in eg.STANDALONE_READINGS.items()}  # char -> the reading typed
     use = collections.defaultdict(collections.Counter)  # char -> toneless syllable -> count
@@ -174,8 +215,15 @@ def make_fair_reading(readings, occ):
             return None
         keys = [toneless(syl) for syl in best]
         alike = [r for r in readings[word] if [toneless(syl) for syl in r] == keys]
-        # max keeps the first of equals: the lexicon's order
-        return max(alike, key=lambda r: math.prod(tone_share(ch, syl, alone) for ch, syl in zip(word, r)))
+
+        def preference(r):
+            """More neutral tones first (for a word, see above), then the
+            commoner tones."""
+            neutral = 0 if alone else sum(syl.endswith("˙") for syl in r)
+            return neutral, math.prod(tone_share(ch, syl, alone) for ch, syl in zip(word, r))
+
+        # max keeps the first of equals: the lexicon's (byte) order
+        return max(alike, key=preference)
 
     def fair_reading(words):
         syllables = []
@@ -233,19 +281,37 @@ PTT_INSERTED = re.compile(
     r"※ ?引述 ?《[^》]*》 ?之銘言"  # a reply's quote header: ※ 引述《id (nick)》之銘言
     r"|※ ?\[ ?本文轉錄自[^\]]*\]"  # a repost's: ※ [本文轉錄自 board 看板 #id ]
     r"|文章代碼\(AID\)"  # a post's code
-    # A post's line in a board's list (□ [category] title), as moderators'
+    # A post's line in a board's list (□ [category] title, □ ［category］
+    # title, or □ title on a board without categories), as moderators'
     # notices quote it; the dataset has spaces for line breaks, so the title
     # is taken as the 45 characters a list line shows at most, up to the next
-    # line's box (or a match would swallow that line's head).
-    r"|□ \[[^\]]*\][^□]{0,45}"
+    # line's box (or a match would swallow that line's head). A box with no
+    # bracket after it counts only after a space or at the start: templates
+    # put boxes right after a field's name (電池/續航力□ 6 cells), before
+    # what the author filled in.
+    r"|□ (?:\[[^\]]*\]|［[^］]*］)[^□]{0,45}"
+    r"|(?<!\S)□ [^□]{0,45}"
 )
 # Japanese kana: text near them is Japanese (quoted news, game notices), whose
 # kanji words nobody typed in Zhuyin.
 KANA = re.compile("[\u3040-\u30ff]")
 KANA_BEFORE, KANA_AFTER = 15, 20  # characters around a clause looked at for kana
 # What follows a field's label: nearly always one of a board's post template
-# (交易方式：, 新聞來源：), or of PTT's own lines (文章網址:).
-LABEL_END = re.compile(r"\s*[:：]")
+# (交易方式：, ★【交易方式】：, 工作地點︰), or of PTT's own lines (文章網址:).
+LABEL_END = re.compile(r"\s*[\]】》）)」』］〕〉]*\s*[:：︰]")
+# A label in brackets, colon or not: a template's fields ([規格], 【物品內容】,
+# ★《聯絡資訊》) and PTT's screens (《上次上站》). Titles in 《》 go with them.
+# At most 20 characters inside, so that a bracket left open does not reach
+# the next one's close across what the author wrote.
+BRACKETED = re.compile(r"\[[^\[\]]{1,20}\]|【[^【】]{1,20}】|《[^《》]{1,20}》|［[^［］]{1,20}］")
+# A clause that train.txt holds next to the same clause, on one side, at
+# least this many times is left out (see windows_in_train). Nearly all such
+# clauses are a template's text or what authors fill into it (交易方式：面交),
+# copied lists (rosters, a game's items), boards' logs (暫停 id 發言, 恭喜 id
+# 買了 1 張) or quotes; about one in ten is a common turn of phrase (以上，
+# 對了). 3 rather than 1: two authors may write a pair alike once or twice by
+# chance.
+NEIGHBOUR_MIN = 3
 
 
 def ptt_candidates(lexicon):
@@ -255,13 +321,17 @@ def ptt_candidates(lexicon):
     A post's text is its title, a line break, then its body. Some of it is
     context, never a target: the title (every reply repeats it, and its
     [category] is picked from a menu), PTT_INSERTED, a field's label (a
-    clause before LABEL_END), and Japanese text (KANA nearby). So is a
-    clause that train.txt holds together with the clauses on either side
+    clause before LABEL_END, or inside BRACKETED), and Japanese text (KANA
+    nearby). So is a clause that train.txt holds next to its neighbours
     (windows_in_train): the split holds out posts, not text, and reposts,
     board templates, moderators' notices and quotes carry one passage into
-    both sides, where the PTT lexicon and n-gram would have learned it.
-    Only a clause whose neighbours on both sides match is left out, so
-    template text next to what the author filled in can still get through.
+    both sides, where the PTT lexicon and n-gram would have learned it. A
+    clause is left out when a training post has it between the same two
+    clauses, or when training posts have it next to the same clause on one
+    side NEIGHBOUR_MIN times or more: a template's text and what authors
+    fill into it, copied lists and boards' logs. A passage that train.txt
+    holds beside the same clause fewer times than that, and never between
+    the same two, still gets through.
     """
     path = os.path.join(mc.PTT, "test.jsonl")
     if not os.path.exists(path):
@@ -278,6 +348,7 @@ def ptt_candidates(lexicon):
             # out, so that clauses keep their positions in `text`.
             typed = mc.TITLE_MARKS.sub(lambda m: " " * len(m.group()), post["title"]) + "\n" + post["body"]
             inserted = [m.span() for m in PTT_INSERTED.finditer(typed)]
+            bracketed = [m.span() for m in BRACKETED.finditer(typed)]
             # The post's clauses as train.txt has them (modern_corpus.clauses).
             clauses = [m for m in mc.CLAUSE.finditer(typed) if mc.CJK.search(m.group())]
             for i, m in enumerate(clauses):
@@ -285,9 +356,10 @@ def ptt_candidates(lexicon):
                 if not (2 <= len(clause) <= 6 and all(map(cs.is_cjk, clause)) and eg.is_traditional(clause)):
                     continue
                 in_inserted = any(start < m.end() and m.start() < end for start, end in inserted)
+                in_brackets = any(start < m.start() and m.end() < end for start, end in bracketed)
                 if m.start() < len(post["title"]):
                     left_out["in a title"] += 1
-                elif in_inserted or LABEL_END.match(typed, m.end()):
+                elif in_inserted or in_brackets or LABEL_END.match(typed, m.end()):
                     left_out["PTT's text or a label"] += 1
                 elif KANA.search(typed, max(0, m.start() - KANA_BEFORE), m.end() + KANA_AFTER):
                     left_out["in Japanese text"] += 1
@@ -296,37 +368,64 @@ def ptt_candidates(lexicon):
                     after = clauses[i + 1].group() if i + 1 < len(clauses) else None
                     found.append((text, m.start(), clause, (before, clause, after)))
     in_train = windows_in_train({window for *_, window in found})
-    out = [(text, start, lexicon.segment(clause)) for text, start, clause, window in found if window not in in_train]
-    left_out["in train.txt"] = len(found) - len(out)
+    out = []
+    for text, start, clause, window in found:
+        if window in in_train:
+            left_out[in_train[window]] += 1
+        else:
+            out.append((text, start, lexicon.segment(clause)))
     reasons = ", ".join(f"{n} {reason}" for reason, n in left_out.items())
     print(f"   ptt: {len(out)} clauses to draw from; left out {reasons}", flush=True)
     return out
 
 
 def windows_in_train(windows):
-    """The windows that train.txt holds: each window is a clause with the
-    clauses before and after it in its post (None past either end), and
-    each line of train.txt a post's clauses (modern_corpus.clauses). One
-    pass over the file (about 6 s)."""
+    """{window: why it is left out} for the windows that train.txt holds:
+    each window is a clause with the clauses before and after it in its
+    post (None past either end), and each line of train.txt a post's
+    clauses (modern_corpus.clauses). A window is held whole when a post has
+    its clause between the same two clauses, and beside a neighbour when
+    posts have it right after the same clause, or right before the same
+    clause, NEIGHBOUR_MIN times or more (a post's end is no neighbour: many
+    posts end in 謝謝). One pass over the file (about 5 s)."""
     path = os.path.join(mc.PTT, "train.txt")
     if not os.path.exists(path):
         sys.exit(f"{path} missing: run modern_corpus.py prepare (see scripts/fetch_data.sh)")
-    wanted = collections.defaultdict(set)  # clause -> the (before, after) pairs asked about
+    # clause -> the (before, after) pairs asked about, the befores, the afters
+    wanted = collections.defaultdict(lambda: (set(), set(), set()))
     for before, clause, after in windows:
-        wanted[clause].add((before, after))
-    found = set()
+        pairs, befores, afters = wanted[clause]
+        pairs.add((before, after))
+        befores.add(before)
+        afters.add(after)
+    whole = set()
+    after_same = collections.Counter()  # (before, clause) -> times
+    before_same = collections.Counter()  # (clause, after) -> times
     with open(path, encoding="utf-8") as f:
         for line in f:
             post = line.rstrip("\n").split("\t")
             for i, clause in enumerate(post):
-                pairs = wanted.get(clause)
-                if not pairs:
+                asked = wanted.get(clause)
+                if not asked:
                     continue
+                pairs, befores, afters = asked
                 before = post[i - 1] if i else None
                 after = post[i + 1] if i + 1 < len(post) else None
                 if (before, after) in pairs:
-                    found.add((before, clause, after))
-    return found
+                    whole.add((before, clause, after))
+                if before is not None and before in befores:
+                    after_same[before, clause] += 1
+                if after is not None and after in afters:
+                    before_same[clause, after] += 1
+    held = {}
+    for window in windows:
+        before, clause, after = window
+        beside = max(after_same[before, clause], before_same[clause, after])  # 0 for a None neighbour
+        if window in whole:
+            held[window] = "in train.txt"
+        elif beside >= NEIGHBOUR_MIN:
+            held[window] = f"next to the same clause {NEIGHBOUR_MIN}+ times in train.txt"
+    return held
 
 
 def word_spans(words, readings):
@@ -464,37 +563,172 @@ def type_cases(engine, cases, styles, quotable, progress, done):
     return out
 
 
-def describe(ptt_lexicon, ngram_fusion):
-    return (f"PTT lexicon {'on' if ptt_lexicon else 'off'}, "
-            f"n-gram fusion {'on' if ngram_fusion else 'off'}")
+def describe(parts):
+    """{part: whether on} (asked_parts, loaded_parts) as text."""
+    return ", ".join(f"{part} {'on' if on else 'off'}" for part, on in parts.items())
 
 
-def check_in_effect(name, engine, lexicon):
-    """What `engine` loaded of the PTT data, described; exits when that is
-    not what configuration `name` asks for. A missing file is not an error
-    to the engine (load_lexicon then leaves the PTT lexicon out, load_ngram
-    the n-gram), and the configuration would rank like the one before it,
-    its report looking no different."""
-    settings = CONFIGS[name]
-    ptt_words = len(engine.readings) - len(lexicon.readings)  # lexicon: McBopomofo's alone
-    asked = (settings["modern_weight"] > 0, settings["ngram_fusion"])
-    loaded = (ptt_words > 0, engine.ngram is not None)
+def asked_parts(settings):
+    """{part: whether on} for what a configuration's settings (settings_of)
+    ask the engine to load: the PTT lexicon, the n-gram and, with it, the
+    prefix lattice and the lattices' standalone readings."""
+    fusion = settings["ngram_fusion"]
+    consts = settings["const"]
+    return {
+        "PTT lexicon": settings["modern_weight"] > 0,
+        "n-gram fusion": fusion,
+        "prefix lattice": fusion and consts.get("PREFIX_LATTICE", eg.PREFIX_LATTICE),
+        "standalone readings": fusion and consts.get(
+            "LATTICE_STANDALONE_READINGS", eg.LATTICE_STANDALONE_READINGS),
+    }
+
+
+def loaded_parts(engine, lexicon):
+    """{part: whether on} for what `engine` loaded of asked_parts' parts;
+    `lexicon`: McBopomofo's alone."""
+    lattice = engine._lattice
+    return {
+        "PTT lexicon": len(engine.readings) > len(lexicon.readings),
+        "n-gram fusion": engine.ngram is not None,
+        "prefix lattice": engine._prefix_lattice is not None,
+        # 誰 read ㄕㄨㄟˊ, its 讀音, which words rarely spell (_reading_in_use)
+        "standalone readings": lattice is not None and "誰" in lattice.chars.get("ㄕㄨㄟ", ()),
+    }
+
+
+def constants_read_on_load():
+    """{constant: where} for engine.py's constants that it reads as it
+    loads: in a function's default (Engine's exact_top=EXACT_TOP) or at its
+    top level (VARIANT_CANONICAL is built from VARIANT_CLASSES). Setting
+    one afterwards would not change what was read."""
+    with open(eg.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    found = {}
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+    def note_defaults(function, owner):
+        args = function.args
+        positional = args.posonlyargs + args.args
+        pairs = list(zip(positional[len(positional) - len(args.defaults):], args.defaults))
+        pairs += [(arg, d) for arg, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None]
+        for arg, default in pairs:
+            for name in ast.walk(default):
+                if isinstance(name, ast.Name):
+                    found.setdefault(name.id, f"the default of {owner}()'s {arg.arg}")
+
+    # ast.walk reaches a class before its methods, so they are named with it.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for method in node.body:
+                if isinstance(method, functions):
+                    note_defaults(method, f"{node.name}.{method.name}")
+        elif isinstance(node, functions):
+            note_defaults(node, node.name)
+    for node in tree.body:
+        if isinstance(node, functions + (ast.ClassDef,)):
+            continue
+        for name in ast.walk(node):
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Load) and name.id.isupper():
+                found.setdefault(name.id, f"line {node.lineno}")
+    return found
+
+
+def constant_problem(name, on_load):
+    """Why --override or a configuration may not set engine.py's constant
+    `name` (on_load: constants_read_on_load()), or None if it may: it must
+    be one engine.py reads when it ranks, not only as it loads."""
+    if not (name.isupper() and hasattr(eg, name)):
+        return f"engine.py has no constant {name}"
+    if name in on_load:
+        return f"engine.py reads {name} as it loads ({on_load[name]}): setting it later would not change that"
+    return None
+
+
+def parse_overrides(text):
+    """--override's JSON, {"const": {NAME: value}, "engine": {kwarg: value}},
+    checked against engine.py: a constant as constant_problem says, a kwarg
+    one that Engine takes."""
+    try:
+        overrides = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(f"not JSON: {e}")
+    if (not isinstance(overrides, dict) or set(overrides) - {"const", "engine"}
+            or not all(isinstance(v, dict) for v in overrides.values())):
+        raise argparse.ArgumentTypeError('expected {"const": {NAME: value}, "engine": {kwarg: value}}')
+    on_load = constants_read_on_load()
+    for name in overrides.get("const", {}):
+        problem = constant_problem(name, on_load)
+        if problem:
+            raise argparse.ArgumentTypeError(problem)
+    kwargs = inspect.signature(eg.Engine).parameters
+    for kwarg in overrides.get("engine", {}):
+        if kwarg not in kwargs or kwarg == "personal":
+            raise argparse.ArgumentTypeError(f"Engine takes no {kwarg} (it takes {', '.join(list(kwargs)[1:])})")
+    return overrides
+
+
+def settings_of(name, overrides):
+    """Configuration `name`'s settings with what `overrides` changes of
+    them: modern_weight (MODERN_WEIGHT), ngram_fusion, and "const", the
+    engine.py constants either sets."""
+    config = CONFIGS[name]
+    consts = {**config.get("const", {}), **overrides.get("const", {})}
+    return {
+        "modern_weight": consts.get("MODERN_WEIGHT", config["modern_weight"]),
+        "ngram_fusion": overrides.get("engine", {}).get("ngram_fusion", config["ngram_fusion"]),
+        "const": consts,
+    }
+
+
+def check_in_effect(name, engine, lexicon, overrides):
+    """What `engine` loaded (loaded_parts), and the overrides, described;
+    exits when that is not what configuration `name` with `overrides` asks
+    for (asked_parts). A missing file is not an error to the engine
+    (load_lexicon then leaves the PTT lexicon out, load_ngram the n-gram),
+    and the configuration would rank like the one before it, its report
+    looking no different. Of the overridden kwargs, those the engine keeps
+    (top_k, weights, use_lm as its LM, ...) must have the values given."""
+    settings = settings_of(name, overrides)
+    asked, loaded = asked_parts(settings), loaded_parts(engine, lexicon)
     if loaded != asked:
-        sys.exit(f"{name} asks for {describe(*asked)}, but the engine has {describe(*loaded)}. "
-                 f"modern_corpus.py build writes the PTT lexicon ({eg.MODERN}: lexicon.txt, "
-                 f"counts.occ), chartable the n-gram ({eg.NGRAM}); see scripts/fetch_data.sh")
-    return describe(*loaded) + (f" ({ptt_words} words from PTT)" if ptt_words else "")
+        if asked["n-gram fusion"] and engine.lm is None:
+            why = "The n-gram is fused with the LM, and use_lm leaves the engine without one"
+        elif any(asked[part] != loaded[part] for part in ("PTT lexicon", "n-gram fusion")):
+            why = (f"modern_corpus.py build writes the PTT lexicon ({eg.MODERN}: lexicon.txt, counts.occ), "
+                   f"chartable the n-gram ({eg.NGRAM}); see scripts/fetch_data.sh")
+        else:
+            why = "Engine.load_ngram did not build the lattices as engine.py's constants ask"
+        sys.exit(f"{name} asks for {describe(asked)}, but the engine has {describe(loaded)}. {why}")
+    for kwarg, value in overrides.get("engine", {}).items():
+        if kwarg == "use_lm":
+            kept = engine.lm is not None
+        elif hasattr(engine, kwarg):
+            kept = getattr(engine, kwarg)
+        else:
+            continue  # not kept as given (model_id, quantize_bits): nothing to look at
+        if kept != value:
+            sys.exit(f"{name}: Engine was given {kwarg}={value!r} but has {kept!r}")
+    ptt_words = len(engine.readings) - len(lexicon.readings)
+    described = describe(loaded) + (f" ({ptt_words} words from PTT)" if ptt_words else "")
+    return described + (f"; overrides {json.dumps(overrides, ensure_ascii=False)}" if overrides else "")
 
 
 def run_config(name, args, out_path):
-    """Rank every set's cases with configuration `name` (in this process) and
-    write the results to `out_path` as JSON."""
-    settings = CONFIGS[name]
+    """Rank every set's cases with configuration `name` and args.override
+    (in this process) and write the results to `out_path` as JSON."""
+    overrides = args.override
+    settings = settings_of(name, overrides)
     eg.MODERN_WEIGHT = settings["modern_weight"]  # read by load_lexicon when an Engine starts
-    print(f"-- {name}: {describe(settings['modern_weight'] > 0, settings['ngram_fusion'])}"
-          f" (PTT weight {settings['modern_weight']:g})", flush=True)
+    consts = f"; constants {json.dumps(settings['const'])}" if settings["const"] else ""
+    print(f"-- {name}: {describe(asked_parts(settings))}"
+          f" (PTT weight {settings['modern_weight']:g}{consts})", flush=True)
     lexicon = Lexicon()
-    results = {}
+    # Only now, after the lexicon that draws and reads the cases: they never
+    # depend on an override (of STANDALONE_READINGS, say).
+    for const, value in settings["const"].items():
+        setattr(eg, const, value)
+    kwargs = {"ngram_fusion": settings["ngram_fusion"], **overrides.get("engine", {})}
+    results = {"run": {"config": name, "seed": args.seed, "overrides": overrides}}
     progress = ProgressFile("typing_eval", f"typing_eval {name}", args.cases * len(args.sets), "cases")
     for set_index, set_name in enumerate(args.sets):
         personal = eg.PersonalModel(os.devnull + ".none")  # never saved
@@ -516,8 +750,8 @@ def run_config(name, args, out_path):
             candidates = personal_candidates(newer, lexicon.readings)
         cases = sample(candidates, args.cases, args.seed, lexicon)
         quotable = set_name in QUOTABLE_SETS
-        engine = eg.Engine(personal, ngram_fusion=settings["ngram_fusion"])
-        loaded = check_in_effect(name, engine, lexicon)
+        engine = eg.Engine(personal, **kwargs)
+        loaded = check_in_effect(name, engine, lexicon, overrides)
         print(f"   {name} {set_name}: typing {len(cases)} cases; loaded: {loaded}", flush=True)
         engine.english = english
         typed = type_cases(engine, cases, args.styles, quotable, progress, set_index * args.cases)
@@ -540,33 +774,46 @@ def p95(values):
     return statistics.quantiles(values, n=20, method="inclusive")[-1]
 
 
+def sign_test(fixed, broken):
+    """Two-sided exact sign test: the chance of a split of the changed cases
+    at least as uneven as `fixed` against `broken` if each were as likely
+    to go either way."""
+    n = fixed + broken
+    tail = sum(math.comb(n, i) for i in range(min(fixed, broken) + 1)) / 2**n
+    return min(1.0, 2 * tail)
+
+
 def report(set_name, results, configs, styles, seed, examples):
-    """Print one set's table, and for a quotable set a few failures."""
+    """Print one set's table, and for a quotable set a few failures.
+    `results`: configuration (or run) name -> a worker's output; `seed`,
+    None when not known, goes in the header."""
     first = configs[0]
     digests = {results[c][set_name]["digest"] for c in configs}
     if len(digests) > 1:
-        sys.exit(f"{set_name}: the configurations typed different cases ({digests}); a bug")
+        sys.exit(f"{set_name}: the runs typed different cases ({', '.join(sorted(digests))})")
     n = len(results[first][set_name]["styles"][styles[0]]["rank"])
-    print(f"\n== {set_name}: {n} cases (seed {seed}), every keystroke ranked; "
+    drawn = f"seed {seed}, " if seed is not None else ""
+    print(f"\n== {set_name}: {n} cases ({drawn}digest {digests.pop()}), every keystroke ranked; "
           f"{results[first][set_name]['guessed']} hold a word read more than one way beyond tones")
     if not n:
         return
+    width = max(9, *map(len, configs))
     compare = f"vs {first}: fixed"
-    print(f"{'style':9} {'config':9} {'top-1':>7} {'top-4':>7} {'missing':>8} "
-          f"{'key ms p50':>11} {'p95':>6}   {compare} broken")
+    print(f"{'style':9} {'config':{width}} {'top-1':>7} {'top-4':>7} {'missing':>8} "
+          f"{'key ms p50':>11} {'p95':>6}   {compare} broken {'p':>6}")
     for style in styles:
         first_ranks = results[first][set_name]["styles"][style]["rank"]
         for config in configs:
             run = results[config][set_name]["styles"][style]
             ranks, ms = run["rank"], run["ms"]
-            line = (f"{style:9} {config:9} {sum(r == 0 for r in ranks) / n:7.1%} "
+            line = (f"{style:9} {config:{width}} {sum(r == 0 for r in ranks) / n:7.1%} "
                     f"{sum(r is not None and r < PAGE for r in ranks) / n:7.1%} "
                     f"{sum(r is None for r in ranks) / n:8.1%} "
                     f"{statistics.median(ms):11.0f} {p95(ms):6.0f}")
             if config != first:
                 fixed = sum(r == 0 and b != 0 for r, b in zip(ranks, first_ranks))
                 broken = sum(b == 0 and r != 0 for r, b in zip(ranks, first_ranks))
-                line += f"   {fixed:>{len(compare)}} {broken:>6}"
+                line += f"   {fixed:>{len(compare)}} {broken:>6} {sign_test(fixed, broken):>6.2g}"
             print(line)
     if set_name in QUOTABLE_SETS and examples:
         print_examples(set_name, results, configs, styles, examples)
@@ -596,28 +843,90 @@ def print_examples(set_name, results, configs, styles, k):
                 print(f"    …{tail}[{target}] {run['keys'][i]} → {' / '.join(run['top'][i])}")
 
 
+def load_runs(paths):
+    """{label: results} of workers' outputs, each labelled by its file name
+    (by its path when two share a name)."""
+    names = [os.path.splitext(os.path.basename(path))[0] for path in paths]
+    runs = {}
+    for path, name in zip(paths, names):
+        label = name if names.count(name) == 1 else path
+        if label in runs:
+            sys.exit(f"{path} given twice")
+        with open(path, encoding="utf-8") as f:
+            runs[label] = json.load(f)
+    return runs
+
+
+def compare_runs(args):
+    """Report on the workers' outputs args.compare, over the sets and styles
+    that all of them hold (of args.sets and args.styles, when given)."""
+    runs = load_runs(args.compare)
+    for label, results in runs.items():
+        run = results.get("run", {})  # outputs from before it was recorded have none
+        print(f"{label}: config {run.get('config', '?')}, seed {run.get('seed', '?')}, "
+              f"overrides {json.dumps(run.get('overrides', {}), ensure_ascii=False)}")
+    seeds = {results.get("run", {}).get("seed") for results in runs.values()}
+    seed = seeds.pop() if len(seeds) == 1 else None
+    sets = [s for s in (args.sets or SETS) if all(s in results for results in runs.values())]
+    if not sets:
+        sys.exit("no set is in every file")
+    for set_name in sets:
+        held = [set(results[set_name]["styles"]) for results in runs.values()]
+        styles = [st for st in (args.styles or STYLES) if all(st in h for h in held)]
+        if not styles:
+            sys.exit(f"{set_name}: no style is in every file")
+        report(set_name, runs, list(runs), styles, seed, args.examples)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--sets", default=",".join(SETS))
-    ap.add_argument("--styles", default=",".join(STYLES))
+    ap.add_argument("--sets", help=f"default: {','.join(SETS)}")
+    ap.add_argument("--styles", help=f"default: {','.join(STYLES)}")
     ap.add_argument("--configs", default=",".join(CONFIGS),
                     help="the first is the one the others are compared with")
     ap.add_argument("--cases", type=int, default=200, help="cases per set")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--examples", type=int, default=5, help="failures shown per style and config (ptt, gsd)")
-    ap.add_argument("--worker", metavar="CONFIG", help=argparse.SUPPRESS)  # one configuration's process
-    ap.add_argument("--out", help=argparse.SUPPRESS)
+    ap.add_argument("--override", type=parse_overrides, default={}, metavar="JSON",
+                    help='for every configuration, engine.py constants and Engine kwargs: '
+                         '{"const": {"NGRAM_NBEST": 20}, "engine": {"top_k": 80}}')
+    ap.add_argument("--worker", metavar="CONFIG", help="run one configuration in this process, "
+                    "writing its results to --out")
+    ap.add_argument("--out", metavar="JSON", help="where --worker writes")
+    ap.add_argument("--compare", nargs="+", metavar="JSON",
+                    help="report on --worker outputs instead of running, the first compared with the others; "
+                         "over the cases they all typed")
     args = ap.parse_args()
     if args.cases < 1:
         ap.error("--cases must be at least 1")
     for option, known in (("sets", SETS), ("styles", STYLES), ("configs", CONFIGS)):
-        names = getattr(args, option).split(",")
+        names = getattr(args, option)
+        if names is None:
+            continue
+        names = names.split(",")
         unknown = [x for x in names if x not in known]
         if unknown:
             ap.error(f"unknown {option}: {', '.join(unknown)} (known: {', '.join(known)})")
         setattr(args, option, names)
 
+    if args.compare:
+        if len(args.compare) < 2:
+            ap.error("--compare needs two files or more")
+        compare_runs(args)
+        return
+    args.sets = args.sets or list(SETS)
+    args.styles = args.styles or list(STYLES)
+    on_load = constants_read_on_load()
+    for config in args.configs if not args.worker else [args.worker]:
+        for const in CONFIGS.get(config, {}).get("const", {}):
+            problem = constant_problem(const, on_load)
+            if problem:
+                sys.exit(f"configuration {config}: {problem}")
     if args.worker:
+        if args.worker not in CONFIGS:
+            ap.error(f"unknown configuration {args.worker} (known: {', '.join(CONFIGS)})")
+        if not args.out:
+            ap.error("--worker needs --out")
         run_config(args.worker, args, args.out)
         return
 
@@ -629,6 +938,7 @@ def main():
                 sys.executable, os.path.abspath(__file__), "--worker", config, "--out", out,
                 "--sets", ",".join(args.sets), "--styles", ",".join(args.styles),
                 "--cases", str(args.cases), "--seed", str(args.seed),
+                "--override", json.dumps(args.override, ensure_ascii=False),
             ])
             if worker.returncode:
                 sys.exit(worker.returncode)  # it has said why

@@ -9,9 +9,10 @@
             otherwise as written (the dataset has spaces for line breaks), so
             typing_eval.py can type a clause after the real text before it.
             Posts are held out, not text: reposts, templates and quotes put
-            one passage on both sides, which typing_eval.py leaves out only
-            where a clause's neighbours on both sides match too (template
-            text next to what the author filled in can still get through).
+            one passage on both sides. typing_eval.py leaves a clause out
+            of its cases when train.txt has it between the same two
+            clauses, or next to the same clause on one side NEIGHBOUR_MIN
+            times or more (a template's fields, lists, boards' logs).
 
   ngrams    Count every 1..5-character string of the training clauses, in
             SHARDS shards (strings seen once in a shard are dropped).
