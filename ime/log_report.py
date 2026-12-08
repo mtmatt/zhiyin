@@ -9,14 +9,18 @@ out), keys per character, how words were picked, Backspace use, latency, the
 words that ranked worst, the commits redone (another word typed the same right
 after: a wrong pick taken back), the commits deleted in the app right before
 new input (which the daemon unlearns), and the words given up before commit
-(Esc, or every symbol deleted), each with its retry (the next commit within a
-minute, if it starts with the same Zhuyin symbol) and the abandon rate of each
-way of typing, counting only abandons retried so. The report quotes typed
+(Esc, or every symbol deleted), each with its retry (the text it was meant
+to type, found among the words committed within a minute: one its symbols
+spell, or spell with one symbol mistyped or extra) and the abandon rate of
+each way of typing, counting only abandons retried so (a lone symbol given
+up is not; see retry_target for the limits). The report quotes typed
 words, so keep its output private (results/ is not tracked).
 
 With --replay, the commits and abandoned words logged with their context
 (the text they were ranked after) are ranked again by the engine as it is
-now, to show what a change to the ranking would have done to real typing.
+now, to show what a change to the ranking would have done to real typing;
+for an abandoned word, where its retry ranks for the symbols given up (the
+fixed ones, for a typo): on the first page, later, or not a candidate at all.
 It loads the LM (a few seconds) and takes about a tenth of a second a word.
 The personal counts it uses already include the words being replayed, which
 flatters the result a little, and the logged rank came from a ranking with
@@ -40,6 +44,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import char_ngram  # noqa: E402
 import engine as eg  # noqa: E402
 
 LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
@@ -47,7 +52,12 @@ PAGE = 4  # candidates per page (pageSize in ime/macos/InputController.swift)
 PICK_KEYS = set("!@#$%^&*(")
 MOVE_KEYS = {"⇥", "⇤", "↓", "↑"}
 PAGE_KEYS = {"→", "←"}
-RETRY_MS = 60_000  # an abandoned word's retry: the next commit within a minute
+RETRY_MS = 60_000  # an abandoned word's retry: found in the commits within a minute
+RETRY_COMMITS = 6  # ... the first of them at most
+RETRY_CHARS = 8  # ... a run of at most this many characters
+MIN_RETRY_SYMBOLS = 2  # a lone symbol given up is a slip, not a word tried
+MIN_TYPO_SYMBOLS = 4  # fewer abandoned symbols are not matched with one fixed:
+# with one changed, two or three initials match too many unrelated words
 # A commit counts as redone when the next one, within this time, has the same
 # Zhuyin but another word.
 REDO_MS = 30_000
@@ -122,13 +132,18 @@ def load(paths):
 
 
 @functools.cache
-def character_initials():
-    """Character -> the first Zhuyin symbols of its readings (the lexicon's)."""
-    readings = eg.cs.load_readings(
+def lexicon_readings():
+    """Word -> its readings (tuples of syllables), from the lexicon."""
+    return eg.cs.load_readings(
         os.path.join(eg.LEXICON, "BPMFMappings.txt"), os.path.join(eg.LEXICON, "BPMFBase.txt")
     )
+
+
+@functools.cache
+def character_initials():
+    """Character -> the first Zhuyin symbols of its readings (the lexicon's)."""
     out = collections.defaultdict(set)
-    for word, rs in readings.items():
+    for word, rs in lexicon_readings().items():
         if len(word) == 1:
             out[word].update(r[0][0] for r in rs)
     return out
@@ -138,19 +153,98 @@ def first_symbols(char):
     return character_initials().get(char, set())
 
 
+def char_syllables(text):
+    """For each character of `text`, {toneless syllable: 0.0} (the shape
+    engine.Engine._align takes): the text's own readings if the lexicon has
+    it as a word, else each character's readings."""
+    readings = lexicon_readings()
+    out = [{} for _ in text]
+    for reading in readings.get(text, ()):
+        if len(reading) == len(text):
+            for i, syl in enumerate(reading):
+                out[i][char_ngram.toneless(syl)] = 0.0
+    for i, char in enumerate(text):
+        if not out[i]:
+            for reading in readings.get(char, ()):
+                out[i][char_ngram.toneless(reading[0])] = 0.0
+    return out
+
+
+def spells(symbols, text):
+    """Whether toneless `symbols` type `text`, each character as its first
+    symbol, some of its symbols in order or all of them."""
+    syllables = char_syllables(text)
+    return all(syllables) and eg.Engine._align(syllables, symbols) is not None
+
+
+def one_typo_fixes(symbols, text):
+    """`symbols` with one symbol replaced by one of `text`'s, or left out:
+    the keys meant, had one been mistyped or pressed by mistake."""
+    used = {c for syllables in char_syllables(text) for syl in syllables for c in syl}
+    for i in range(len(symbols)):
+        yield symbols[:i] + symbols[i + 1:]
+        for c in used - {symbols[i]}:
+            yield symbols[:i] + c + symbols[i + 1:]
+
+
+def retry_target(symbols, texts):
+    """(text, n, keys) for the text the abandoned toneless `symbols` were meant
+    to type, looked for in `texts` (the words committed after it, oldest
+    first): a run of characters starting at a word's start, up to
+    RETRY_CHARS of them, that the keys spell, the earliest and then the
+    longest; else, for keys of MIN_TYPO_SYMBOLS or more, one they spell
+    with one symbol mistyped or extra. n: the index of the word it starts
+    at; keys: the keys that spell it (fixed, if one was). None if
+    neither."""
+    joined = "".join(texts)
+    starts = [0]
+    for word in texts[:-1]:
+        starts.append(starts[-1] + len(word))
+    runs = [
+        (joined[a:b], n)
+        for n, a in enumerate(starts)
+        # a character takes a key at least (a fix never adds one)
+        for b in range(min(len(joined), a + RETRY_CHARS, a + len(symbols)), a, -1)
+        if not joined[a:b].isascii()
+    ]
+    for run, n in runs:
+        if spells(symbols, run):
+            return run, n, symbols
+    if len(symbols) >= MIN_TYPO_SYMBOLS:
+        for run, n in runs:
+            for fixed in one_typo_fixes(symbols, run):
+                if fixed and spells(fixed, run):
+                    return run, n, fixed
+    return None
+
+
 def retries(abandons, commits):
-    """[(abandon, its retry or None)]: the commit after it within RETRY_MS,
-    if that word starts with the Zhuyin the abandoned one started with (else
-    the user moved on to something else, and the abandon says nothing about
-    the ranking)."""
+    """[(abandon, its retry or None)]: what the abandoned word was meant to
+    be, found in the words committed within RETRY_MS after it (retry_target;
+    the abandoned symbols without tones). A retry is the commit the text
+    found starts at, with "word" set to that text, "keys_meant" to the
+    toneless symbols that spell it, and "typo" to whether one symbol had to
+    be fixed for that (the first RETRY_COMMITS commits are searched). None
+    when none of those words is spelled by the keys (the user moved on to
+    something else, and the abandon says nothing about the ranking), or for
+    fewer than MIN_RETRY_SYMBOLS symbols."""
     times = [c["ts"] for c in commits]
     out = []
     for a in abandons:
         i = bisect.bisect_right(times, a["ts"])
-        nxt = commits[i] if i < len(commits) and times[i] - a["ts"] <= RETRY_MS else None
-        if nxt is not None and a["symbols"][0] not in first_symbols(nxt["word"][0]):
-            nxt = None
-        out.append((a, nxt))
+        after = []
+        while i < len(commits) and commits[i]["ts"] - a["ts"] <= RETRY_MS and len(after) < RETRY_COMMITS:
+            after.append(commits[i])
+            i += 1
+        symbols = char_ngram.toneless(a["symbols"])
+        found = None
+        if after and len(symbols) >= MIN_RETRY_SYMBOLS:
+            found = retry_target(symbols, [c["word"] for c in after])
+        if found is None:
+            out.append((a, None))
+            continue
+        text, n, keys = found
+        out.append((a, dict(after[n], word=text, keys_meant=keys, typo=keys != symbols)))
     return out
 
 
@@ -162,8 +256,10 @@ def abandon_report(pairs, commits):
     how = collections.Counter(HOW.get(a.get("how"), "其他") for a, _ in pairs)
     print(f"共 {len(pairs)} 次（" + "、".join(f"{h} {n}" for h, n in how.most_common()) + "）。")
     retried = [(a, c) for a, c in pairs if c is not None]
+    typos = sum(c["typo"] for _, c in retried)
     print(
-        f"其中 {len(retried)} 次在一分鐘內改送出同一個注音開頭的詞，算進放棄率；"
+        f"其中 {len(retried)} 次在一分鐘內送出的字裡，找得到放棄的注音拼得出的詞"
+        f"（{typos} 次要先改掉一個打錯或多按的符號），算進放棄率；"
         f"其餘 {len(pairs) - len(retried)} 次之後改打別的或沒再打，不算。\n"
     )
     given_up = collections.Counter(attempt_style(a["symbols"], c) for a, c in retried)
@@ -177,15 +273,21 @@ def abandon_report(pairs, commits):
         print(f"| 無法判斷（英文等） | – | {given_up[None]} | – |")
     print()
     print(f"最近 {min(len(pairs), SHOWN_ABANDONS)} 次：\n")
-    print("| 放棄的注音 | 當時第一頁 | 一分鐘內送出 | 打法 | 方式 |")
+    print("| 放棄的注音 | 當時第一頁 | 要打的詞 | 打法 | 方式 |")
     print("| --- | --- | --- | --- | --- |")
     for a, c in pairs[-SHOWN_ABANDONS:]:
         shown = "、".join(a["shown"]) or "–"
         print(
-            f"| {a['symbols']} | {shown} | {c['word'] if c else '–'} "
+            f"| {a['symbols']} | {shown} | {retry_cell(c)} "
             f"| {attempt_style(a['symbols'], c) or '–'} | {HOW.get(a.get('how'), '其他')} |"
         )
     print()
+
+
+def retry_cell(retry):
+    if retry is None:
+        return "–"
+    return retry["word"] + ("（打錯一鍵）" if retry["typo"] else "")
 
 
 def style(entry):
@@ -360,15 +462,34 @@ def replay_report(commits, pairs, shown):
                     print(f"| {c['word']} | {c['symbols']} | {c['rank']} | {r or '不在'} |")
                 print()
     if pairs:
-        then_hits = sum(c["word"] in (a.get("shown") or []) for a, c in pairs)
-        now_hits = 0
-        for a, c in pairs:
-            r = rank_now(a, c["word"])
-            now_hits += r is not None and r <= PAGE
-        print(
-            f"放棄後一分鐘內改送出的 {len(pairs)} 個詞，用當初放棄的注音重排："
-            f"在第一頁的，當時 {then_hits} 個，現在 {now_hits} 個。\n"
-        )
+        # Typed right, the keys as logged (tones and all); with one symbol
+        # fixed, the fixed keys, without tones.
+        for title, group in (
+            ("沒打錯", [(a, c) for a, c in pairs if not c["typo"]]),
+            ("改掉一個打錯的符號後", [(a, c) for a, c in pairs if c["typo"]]),
+        ):
+            if not group:
+                continue
+            then_hits = sum(c["word"] in (a.get("shown") or [])[:PAGE] for a, c in group)
+            now_, later = collections.Counter(), []
+            for a, c in group:
+                keys = c["keys_meant"] if c["typo"] else a["symbols"]
+                r = rank_now(dict(a, symbols=keys), c["word"])
+                if r is not None and r > PAGE:
+                    later.append(r)
+                if r is None:
+                    where = "不在候選"
+                elif r <= PAGE:
+                    where = "第一頁"
+                else:
+                    where = "後面幾頁"
+                now_[where] += 1
+            ranks = f"（第 {'、'.join(map(str, sorted(later)))} 名）" if later else ""
+            print(
+                f"放棄後一分鐘內打出的 {len(group)} 個詞（{title}），用放棄時的注音重排："
+                f"當時在第一頁 {then_hits} 個；現在第一頁 {now_['第一頁']} 個、"
+                f"後面幾頁 {now_['後面幾頁']} 個{ranks}、完全不在候選 {now_['不在候選']} 個。\n"
+            )
 
 
 def main():
