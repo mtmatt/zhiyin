@@ -26,6 +26,12 @@ One JSON object per line in each direction:
   deleted (with "deleted" over 0, "after" not starting with them), new input
   starting within CORRECTION_SECONDS of the commit, takes them back
   (engine.Engine.set_context) and logs {"event": "taken_back", "words": [...]}.
+  Every request with a context also hands the engine its "after", which
+  the candidates are ranked to run into (engine.Engine.set_after); one with
+  a null context leaves it as it was (our own commits go in before the
+  cursor, and what follows it stays). A commit's log line records how many
+  Chinese characters of it the ranking had, as "after_chars" (0: none),
+  never the text.
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -275,11 +281,15 @@ class Service:
             if op == "ping":
                 return {"ok": True}
             ctx = req.get("context")
+            after = req.get("after") if isinstance(req.get("after"), str) else None
+            if ctx is not None:
+                # On every request: the cursor may have moved to where the
+                # same text precedes it.
+                self.engine.set_after(after)
             if ctx is not None and ctx != self._last_ctx:
                 prev_ctx = self.engine.context
                 cut = req.get("cut") if isinstance(req.get("cut"), bool) else None
                 self.engine.observe_context(ctx, cut=cut)
-                after = req.get("after") if isinstance(req.get("after"), str) else None
                 deleted = req.get("deleted") if isinstance(req.get("deleted"), int) else None
                 taken_back = self.engine.set_context(ctx, after=after, deleted=deleted)
                 self._last_ctx = ctx
@@ -302,6 +312,7 @@ class Service:
                     return {"ok": False, "error": "bad word"}
                 # What it was ranked after: the text, and the word for the bigram.
                 context, prev = self.engine.context[-LOG_CONTEXT_CHARS:], self.engine.prev
+                after_chars = len(self.engine.after)  # how much it ran into; the text stays out of the log
                 # A word chosen below the first is remembered for its Zhuyin.
                 log = req.get("log") if isinstance(req.get("log"), dict) else {}
                 symbols = log.get("symbols") if isinstance(log.get("symbols"), str) else None
@@ -317,6 +328,7 @@ class Service:
                         "word": req["word"], **req["log"],
                         # Ours after the front end's fields: the line's month comes from ts.
                         "ts": int(time.time() * 1000), "context": context, "prev": prev,
+                        "after_chars": after_chars,
                     })
                 if self.unsaved >= SAVE_EVERY:
                     snapshot = self.engine.personal.snapshot_for_save()

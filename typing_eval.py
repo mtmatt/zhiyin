@@ -50,14 +50,31 @@ cases missed or broken. --compare gives the same report on workers' saved
 outputs (--worker, --out) over the same cases, the first file against the
 others.
 
+With --edit, each case is typed as an edit in the middle of its sentence:
+the text after the target in its source (AFTER_CHARS characters, as the
+front end sends it) follows the cursor, and the engine ranks with what of
+it is Chinese (engine.RIGHT_NGRAM_WEIGHT, RIGHT_LM_TOP). Only cases that
+Chinese text follows are drawn (so other cases than without --edit, for
+the same seed); for ptt, whose clauses never have any, word spans inside
+longer clauses (see ptt_candidates). Without --edit nothing follows the
+cursor and cases are drawn as before.
+
+The LM runs on MLX or llama.cpp (engine.lm_backend; --backend, --gguf).
+On llama.cpp nothing here imports MLX, so the benchmark runs where MLX
+does not (Linux with an NVIDIA GPU, with a CUDA build of llama-cpp-python).
+Each output records its LM, and --compare refuses runs whose LMs differ
+unless --mixed-lm: a different backend or quantization alone moves ranks.
+
 Usage: .venv/bin/python typing_eval.py [--sets ptt,gsd,personal]
            [--styles full,first,lastfull,mixedT,butlast,tones]
            [--configs base,lexicon,whole,new] [--cases 200] [--seed 0] [--examples 5]
            [--override '{"const": {"NGRAM_NBEST": 20}, "engine": {"top_k": 80}}']
+           [--backend mlx|llama] [--gguf FILE.gguf] [--edit]
        .venv/bin/python typing_eval.py --worker CONFIG --out FILE.json [--sets ...]
-           [--styles ...] [--cases ...] [--seed ...] [--override ...]
+           [--styles ...] [--cases ...] [--seed ...] [--override ...] [--backend ...] [--gguf ...]
+           [--edit]
        .venv/bin/python typing_eval.py --compare FIRST.json OTHER.json...
-           [--sets ...] [--styles ...] [--examples ...]
+           [--sets ...] [--styles ...] [--examples ...] [--mixed-lm]
 """
 
 import argparse
@@ -122,8 +139,14 @@ STYLES = {
 # context: the text before the target (its last CONTEXT_CHARS characters);
 # reading: the target's syllables; prev: the lexicon word the context ends
 # with, or None (see start_typing); guessed: whether a word of the target
-# has readings that differ beyond tones (differs_beyond_tones).
-Case = collections.namedtuple("Case", "context target reading prev guessed")
+# has readings that differ beyond tones (differs_beyond_tones); after: with
+# --edit, the text after the target (its first AFTER_CHARS characters, as
+# the front end sends them), else "".
+Case = collections.namedtuple("Case", "context target reading prev guessed after", defaults=("",))
+# What the front end sends of the text after the cursor (textAfterCursor in
+# ime/macos/InputController.swift); the engine keeps what of it is Chinese
+# (engine.Engine.set_after).
+AFTER_CHARS = 10
 
 
 def differs_beyond_tones(word, readings):
@@ -314,9 +337,12 @@ BRACKETED = re.compile(r"\[[^\[\]]{1,20}\]|【[^【】]{1,20}】|《[^《》]{1,
 NEIGHBOUR_MIN = 3
 
 
-def ptt_candidates(lexicon):
+def ptt_candidates(lexicon, edit=False):
     """Clauses of 2-6 Traditional characters that authors typed in the
-    held-out posts from PTT_FROM_YEAR on.
+    held-out posts from PTT_FROM_YEAR on; with `edit`, word spans inside
+    longer such clauses instead, as gsd's (word_spans), that more of the
+    clause follows (a clause ends at punctuation or a space, so no
+    Chinese text ever follows a whole one).
 
     A post's text is its title, a line break, then its body. Some of it is
     context, never a target: the title (every reply repeats it, and its
@@ -353,7 +379,9 @@ def ptt_candidates(lexicon):
             clauses = [m for m in mc.CLAUSE.finditer(typed) if mc.CJK.search(m.group())]
             for i, m in enumerate(clauses):
                 clause = m.group()
-                if not (2 <= len(clause) <= 6 and all(map(cs.is_cjk, clause)) and eg.is_traditional(clause)):
+                sizes = (4, len(clause)) if edit else (2, 6)  # a span of 3+ with text after it
+                if not (sizes[0] <= len(clause) <= sizes[1] and all(map(cs.is_cjk, clause))
+                        and eg.is_traditional(clause)):
                     continue
                 in_inserted = any(start < m.end() and m.start() < end for start, end in inserted)
                 in_brackets = any(start < m.start() and m.end() < end for start, end in bracketed)
@@ -372,10 +400,14 @@ def ptt_candidates(lexicon):
     for text, start, clause, window in found:
         if window in in_train:
             left_out[in_train[window]] += 1
+        elif edit:
+            out += [(text, start + offset, span) for offset, span in word_spans(lexicon.segment(clause),
+                                                                                lexicon.readings)
+                    if offset + sum(map(len, span)) < len(clause)]
         else:
             out.append((text, start, lexicon.segment(clause)))
     reasons = ", ".join(f"{n} {reason}" for reason, n in left_out.items())
-    print(f"   ptt: {len(out)} clauses to draw from; left out {reasons}", flush=True)
+    print(f"   ptt: {len(out)} {'spans' if edit else 'clauses'} to draw from; left out {reasons}", flush=True)
     return out
 
 
@@ -487,37 +519,53 @@ def learn_older(personal, older, readings):
                 prev = None
 
 
-def sample(candidates, n, seed, lexicon):
+def text_after(text, start, words):
+    """The text after a candidate's target, as the front end sends it
+    (AFTER_CHARS characters)."""
+    end = start + sum(map(len, words))
+    return text[end:end + AFTER_CHARS]
+
+
+def sample(candidates, n, seed, lexicon, edit=False):
     """n cases drawn at random (fixed seed) among the candidates that have a
-    reading."""
+    reading; with `edit`, among those that Chinese text follows too (the
+    rest are skipped), each with that text (Case.after). The same seed
+    draws the same cases without `edit` as before it existed."""
     rng = random.Random(seed)
     cases = []
     for text, start, words in rng.sample(candidates, len(candidates)):
+        after = text_after(text, start, words) if edit else ""
+        if edit and not (after and cs.is_cjk(after[0])):
+            continue
         reading = lexicon.fair_reading(words)
         if reading is None:
             continue
         context = text[:start][-CONTEXT_CHARS:]
         guessed = any(differs_beyond_tones(w, lexicon.readings) for w in words)
-        cases.append(Case(context, "".join(words), reading, lexicon.last_word(context), guessed))
+        cases.append(Case(context, "".join(words), reading, lexicon.last_word(context), guessed, after))
         if len(cases) == n:
             break
     return cases
 
 
 def cases_digest(cases):
-    """A short hash of the cases, to check every configuration typed the same."""
+    """A short hash of the cases, to check every configuration typed the same
+    (the text after them only in --edit, so that other digests stay as
+    they were)."""
     h = hashlib.sha256()
     for case in cases:
-        h.update("\t".join([case.context, case.target, " ".join(case.reading)]).encode() + b"\n")
+        fields = [case.context, case.target, " ".join(case.reading)] + ([case.after] if case.after else [])
+        h.update("\t".join(fields).encode() + b"\n")
     return h.hexdigest()[:16]
 
 
 # ------------------------------------------------------------ typing
 
 
-def start_typing(engine, context, prev):
+def start_typing(engine, context, prev, after=""):
     """Make `engine` rank after `context` alone, with `prev` as the word
-    typed last.
+    typed last, and `after` (the front end's text after the cursor; "" for
+    none) following the cursor.
 
     set_context keeps the engine's context when it already ends with the new
     text (the app showing our own commits) and only feeds what follows an
@@ -534,7 +582,7 @@ def start_typing(engine, context, prev):
     ime/log_report.py's replay sets the logged one).
     """
     engine.set_context("")
-    engine.set_context(context)
+    engine.set_context(context, after=after or None)
     # When the context is empty and so was the engine's, both calls above
     # change nothing and the scores of the style before would stay.
     engine._forget_scores()
@@ -550,7 +598,10 @@ def type_cases(engine, cases, styles, quotable, progress, done):
     out = {style: {field: [] for field in fields} for style in styles}
     for i, case in enumerate(cases):
         for style in styles:
-            start_typing(engine, case.context, case.prev)
+            start_typing(engine, case.context, case.prev, case.after)
+            if case.after and not engine.after:
+                sys.exit("a case's text after the cursor did not reach the engine (Engine.set_after: "
+                         "RIGHT_CONTEXT_CHARS 0?)")
             keys = STYLES[style](case.reading)
             for k in range(1, len(keys) + 1):
                 ranked, timing = engine.rank(keys[:k])
@@ -594,6 +645,39 @@ def loaded_parts(engine, lexicon):
         # 誰 read ㄕㄨㄟˊ, its 讀音, which words rarely spell (_reading_in_use)
         "standalone readings": lattice is not None and "誰" in lattice.chars.get("ㄕㄨㄟ", ()),
     }
+
+
+def right_context_parts(settings, use_lm):
+    """{part: whether on} for the ways the engine ranks with the text after
+    the cursor, by engine.py's constants as set (settings_of's "const" are
+    set before this is called): the n-gram's (RIGHT_NGRAM_WEIGHT, with
+    n-gram fusion) and the LM's (RIGHT_LM_TOP)."""
+    return {
+        "right n-gram": settings["ngram_fusion"] and eg.RIGHT_NGRAM_WEIGHT != 0 and eg.RIGHT_NGRAM_CHARS > 0
+                        and eg.RIGHT_CONTEXT_CHARS > 0,
+        "right LM": use_lm and eg.RIGHT_LM_TOP > 0 and eg.RIGHT_LM_CHARS > 0 and eg.RIGHT_CONTEXT_CHARS > 0,
+    }
+
+
+def lm_label(backend, overrides, gguf=None):
+    """The LM a run ranks with, as text: the backend and its model (and
+    for MLX the quantization, which Engine's kwargs may override). Runs
+    with different labels rank differently for that alone; --compare
+    refuses to set them side by side unless asked."""
+    if backend == "llama":
+        return f"llama {os.path.basename(gguf)}"
+    defaults = inspect.signature(eg.Engine).parameters
+    kwargs = overrides.get("engine", {})
+    model = kwargs.get("model_id", defaults["model_id"].default)
+    bits = kwargs.get("quantize_bits", defaults["quantize_bits"].default)
+    return f"mlx {model} {f'{bits}-bit' if bits else 'full precision'}"
+
+
+def run_lm_label(results):
+    """lm_label of a worker's output; one written before it was recorded
+    ran on MLX, the only backend then."""
+    run = results.get("run", {})
+    return run.get("lm") or lm_label("mlx", run.get("overrides", {}))
 
 
 def constants_read_on_load():
@@ -728,7 +812,23 @@ def run_config(name, args, out_path):
     for const, value in settings["const"].items():
         setattr(eg, const, value)
     kwargs = {"ngram_fusion": settings["ngram_fusion"], **overrides.get("engine", {})}
-    results = {"run": {"config": name, "seed": args.seed, "overrides": overrides}}
+    backend = eg.lm_backend()
+    if backend == "llama" and kwargs.get("use_lm", True) and not os.path.exists(eg.gguf_model()):
+        sys.exit(f"{eg.gguf_model()} missing: the llama backend needs the GGUF model "
+                 f"(ime/quantize_gguf.py; or set BESTJUEIN_GGUF, --gguf)")
+    lm = lm_label(backend, overrides, eg.gguf_model()) if kwargs.get("use_lm", True) else "none"
+    print(f"   LM: {lm}", flush=True)
+    right = right_context_parts(settings, kwargs.get("use_lm", True))
+    if args.edit:
+        print(f"   edit mode, text after the target: {describe(right)}", flush=True)
+        if eg.RIGHT_LM_TOP > 0 and not right["right LM"]:
+            why = ("use_lm leaves the engine without an LM" if not kwargs.get("use_lm", True) else
+                   f"RIGHT_LM_CHARS is {eg.RIGHT_LM_CHARS} and RIGHT_CONTEXT_CHARS {eg.RIGHT_CONTEXT_CHARS}:"
+                   " the LM sees no text after the cursor")
+            sys.exit(f"{name}: RIGHT_LM_TOP is {eg.RIGHT_LM_TOP}, but {why}")
+    elif any(right.values()):
+        print("   (no text after the cursor without --edit: the right context changes nothing)", flush=True)
+    results = {"run": {"config": name, "seed": args.seed, "overrides": overrides, "lm": lm, "edit": args.edit}}
     progress = ProgressFile("typing_eval", f"typing_eval {name}", args.cases * len(args.sets), "cases")
     for set_index, set_name in enumerate(args.sets):
         personal = eg.PersonalModel(os.devnull + ".none")  # never saved
@@ -738,7 +838,7 @@ def run_config(name, args, out_path):
         # those; the older half's for the personal set, like its counts.
         english = {}
         if set_name == "ptt":
-            candidates = ptt_candidates(lexicon)
+            candidates = ptt_candidates(lexicon, args.edit)
         elif set_name == "gsd":
             candidates = gsd_candidates(lexicon)
         else:
@@ -748,7 +848,11 @@ def run_config(name, args, out_path):
             learn_older(personal, older, lexicon.readings)
             english = eg.english_vocabulary("".join(form for form, _ in sent) for sent in older)
             candidates = personal_candidates(newer, lexicon.readings)
-        cases = sample(candidates, args.cases, args.seed, lexicon)
+        if args.edit:
+            followed = sum(bool(after) and cs.is_cjk(after[0]) for after in itertools.starmap(text_after, candidates))
+            print(f"   {set_name}: Chinese text follows {followed} of {len(candidates)} to draw from; "
+                  f"only those are drawn", flush=True)
+        cases = sample(candidates, args.cases, args.seed, lexicon, args.edit)
         quotable = set_name in QUOTABLE_SETS
         engine = eg.Engine(personal, **kwargs)
         loaded = check_in_effect(name, engine, lexicon, overrides)
@@ -757,9 +861,10 @@ def run_config(name, args, out_path):
         typed = type_cases(engine, cases, args.styles, quotable, progress, set_index * args.cases)
         del engine  # its LM, before the next set's loads
         results[set_name] = {"digest": cases_digest(cases), "styles": typed,
-                             "guessed": sum(case.guessed for case in cases)}
+                             "guessed": sum(case.guessed for case in cases),
+                             "after": sum(bool(case.after) for case in cases)}
         if quotable:
-            results[set_name]["cases"] = [[c.context, c.target] for c in cases]
+            results[set_name]["cases"] = [[c.context, c.target] + ([c.after] if c.after else []) for c in cases]
     progress.finish()
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False)
@@ -793,7 +898,9 @@ def report(set_name, results, configs, styles, seed, examples):
         sys.exit(f"{set_name}: the runs typed different cases ({', '.join(sorted(digests))})")
     n = len(results[first][set_name]["styles"][styles[0]]["rank"])
     drawn = f"seed {seed}, " if seed is not None else ""
-    print(f"\n== {set_name}: {n} cases ({drawn}digest {digests.pop()}), every keystroke ranked; "
+    after = results[first][set_name].get("after", 0)  # outputs from before --edit have none
+    edit = f", {after} with Chinese text after them (--edit)" if after else ""
+    print(f"\n== {set_name}: {n} cases ({drawn}digest {digests.pop()}{edit}), every keystroke ranked; "
           f"{results[first][set_name]['guessed']} hold a word read more than one way beyond tones")
     if not n:
         return
@@ -838,9 +945,10 @@ def print_examples(set_name, results, configs, styles, k):
                 continue
             print(f"  {style}, {label}:")
             for i in picked[:k]:
-                context, target = cases[i]
+                context, target, *after = cases[i]
                 tail = context[-12:].replace("\n", " ")
-                print(f"    …{tail}[{target}] {run['keys'][i]} → {' / '.join(run['top'][i])}")
+                head = "".join(after)[:6].replace("\n", " ")
+                print(f"    …{tail}[{target}]{head} {run['keys'][i]} → {' / '.join(run['top'][i])}")
 
 
 def load_runs(paths):
@@ -864,7 +972,12 @@ def compare_runs(args):
     for label, results in runs.items():
         run = results.get("run", {})  # outputs from before it was recorded have none
         print(f"{label}: config {run.get('config', '?')}, seed {run.get('seed', '?')}, "
+              f"LM {run_lm_label(results)}, "
               f"overrides {json.dumps(run.get('overrides', {}), ensure_ascii=False)}")
+    lms = {run_lm_label(results) for results in runs.values()}
+    if len(lms) > 1 and not args.mixed_lm:
+        sys.exit(f"the runs ranked with different LMs ({'; '.join(sorted(lms))}), which alone changes "
+                 f"their ranks: --mixed-lm to compare them anyway")
     seeds = {results.get("run", {}).get("seed") for results in runs.values()}
     seed = seeds.pop() if len(seeds) == 1 else None
     sets = [s for s in (args.sets or SETS) if all(s in results for results in runs.values())]
@@ -896,7 +1009,22 @@ def main():
     ap.add_argument("--compare", nargs="+", metavar="JSON",
                     help="report on --worker outputs instead of running, the first compared with the others; "
                          "over the cases they all typed")
+    ap.add_argument("--edit", action="store_true",
+                    help="type each case as an edit: the text after it in its source follows the cursor "
+                         "(only cases that Chinese text follows are drawn; ptt draws word spans inside clauses)")
+    ap.add_argument("--mixed-lm", action="store_true",
+                    help="let --compare set side by side runs whose LMs differ (backend or model)")
+    ap.add_argument("--backend", choices=("mlx", "llama"),
+                    help="the LM's runtime (sets BESTJUEIN_LM_BACKEND; default: engine.lm_backend(), "
+                         "MLX on a Mac that has it, else llama.cpp)")
+    ap.add_argument("--gguf", metavar="FILE",
+                    help=f"the llama backend's model (sets BESTJUEIN_GGUF; default: {eg.GGUF_MODEL})")
     args = ap.parse_args()
+    # In the environment, so the workers have them too.
+    if args.backend:
+        os.environ["BESTJUEIN_LM_BACKEND"] = args.backend
+    if args.gguf:
+        os.environ["BESTJUEIN_GGUF"] = os.path.abspath(args.gguf)
     if args.cases < 1:
         ap.error("--cases must be at least 1")
     for option, known in (("sets", SETS), ("styles", STYLES), ("configs", CONFIGS)):
@@ -939,7 +1067,7 @@ def main():
                 "--sets", ",".join(args.sets), "--styles", ",".join(args.styles),
                 "--cases", str(args.cases), "--seed", str(args.seed),
                 "--override", json.dumps(args.override, ensure_ascii=False),
-            ])
+            ] + (["--edit"] if args.edit else []))
             if worker.returncode:
                 sys.exit(worker.returncode)  # it has said why
             with open(out, encoding="utf-8") as f:

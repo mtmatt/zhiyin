@@ -4,17 +4,19 @@
 Prints a Markdown report on the commits of the last N whole days (ending at
 local midnight, so a daily run reports yesterday; --now ends at this moment),
 next to the N days before them: how often the first candidate was the word,
-how much of each word was typed (first symbol per character, mixed, or spelled
-out), keys per character, how words were picked, Backspace use, latency, the
-words that ranked worst, the commits redone (another word typed the same right
-after: a wrong pick taken back), the commits deleted in the app right before
-new input (which the daemon unlearns), and the words given up before commit
-(Esc, or every symbol deleted), each with its retry (the text it was meant
-to type, found among the words committed within a minute: one its symbols
-spell, or spell with one symbol mistyped or extra) and the abandon rate of
-each way of typing, counting only abandons retried so (a lone symbol given
-up is not; see retry_target for the limits). The report quotes typed
-words, so keep its output private (results/ is not tracked).
+how often it was typed in the middle of a sentence (Chinese text right after
+the cursor) and how often the first candidate was the word then, how much of
+each word was typed (first symbol per character, mixed, or spelled out), keys
+per character, how words were picked, Backspace use, latency, the words that
+ranked worst, the commits redone (another word typed the same right after: a
+wrong pick taken back), the commits deleted in the app right before new input
+(which the daemon unlearns), and the words given up before commit (Esc, or
+every symbol deleted), each with its retry (the text it was meant to type,
+found among the words committed within a minute: one its symbols spell, or
+spell with one symbol mistyped or extra) and the abandon rate of each way of
+typing, counting only abandons retried so (a lone symbol given up is not; see
+retry_target for the limits). The report quotes typed words, so keep its
+output private (results/ is not tracked).
 
 With --replay, the commits and abandoned words logged with their context
 (the text they were ranked after) are ranked again by the engine as it is
@@ -367,6 +369,12 @@ def summary(entries, wrong):
     keys = sum(len(keys_of(e)) for e in entries)
     backspaces = sum(keys_of(e).count("⌫") for e in entries)
     ms = sorted(e["ms"] for e in entries if isinstance(e.get("ms"), (int, float)))
+    # Logged since the daemon ranks with the text after the cursor: how many
+    # Chinese characters of it there were (0: none), not the text. The
+    # commits typed so, mid-sentence, and the first candidate's hits among
+    # them, tell whether that text helps.
+    logged = [e for e in entries if isinstance(e.get("after_chars"), int)]
+    mid = [e.get("rank") or 0 for e in logged if e["after_chars"] > 0]
     picks = collections.Counter()
     for e in entries:
         k = keys_of(e)
@@ -395,6 +403,8 @@ def summary(entries, wrong):
         "退格／送出": f"{backspaces / n:.2f}" if n else "–",
         "延遲中位數 ms": f"{statistics.median(ms):.0f}" if ms else "–",
         "延遲 p95 ms": f"{p95(ms):.0f}" if ms else "–",
+        "游標後接著中文（句中插入）": pct(len(mid), len(logged)),
+        "首選命中（句中插入）": pct(sum(r == 1 for r in mid), len(mid)),
     }
     return rows, picks
 

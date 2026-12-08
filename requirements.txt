@@ -1,1 +1,7 @@
-mlx-lm>=0.32
+mlx-lm>=0.32; sys_platform == "darwin"
+# The llama.cpp LM backend (engine.lm_backend), where MLX is missing: Linux
+# and Windows, or BESTJUEIN_LM_BACKEND=llama on a Mac (there, install it by
+# hand: this line skips macOS). pip builds it for the CPU; for an NVIDIA GPU,
+# build it with CUDA instead:
+#   CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python==0.3.38
+llama-cpp-python==0.3.38; sys_platform != "darwin"

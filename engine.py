@@ -18,8 +18,10 @@ by the LM; the rest follow by corpus frequency. P_lm of a Chinese word is
 first adjusted by a character n-gram of Taiwanese writing, by how common the
 readings typed are for its characters where the word leaves them open and,
 for Zhuyin typed without tones, by a model of how the keys were typed (see
-NGRAM_WEIGHT). Every commit updates the personal counts, which are saved as
-JSON.
+NGRAM_WEIGHT). When the user types in the middle of a sentence, the n-gram
+also scores how each word runs into the Chinese text after the cursor, and
+the LM can re-rank the first few by it (RIGHT_NGRAM_WEIGHT, RIGHT_LM_TOP).
+Every commit updates the personal counts, which are saved as JSON.
 
 Self-test (correctness and latency, no UI):
   .venv/bin/python engine.py --selftest 200
@@ -360,6 +362,36 @@ VARIANT_CLASSES = (
 VARIANT_NGRAM_WEIGHT = 1.0
 # Each class's characters -> its first: candidates that map alike are variants.
 VARIANT_CANONICAL = str.maketrans({ch: cls[0] for cls in VARIANT_CLASSES for ch in cls[1:]})
+
+# Right context: the text after the cursor, when the user types in the
+# middle of a sentence (the front end sends up to 10 characters of it). Only
+# the Chinese characters right after the cursor count, at most
+# RIGHT_CONTEXT_CHARS of them (Engine.set_after): none when it starts with
+# punctuation, a space or Latin text. Without it, ranking is as before.
+RIGHT_CONTEXT_CHARS = 6
+# With n-gram fusion, a Chinese candidate's LM score also gains
+# RIGHT_NGRAM_WEIGHT · the n-gram's log-probability of the first
+# RIGHT_NGRAM_CHARS characters after the cursor following the candidate (and
+# the context before it), in _ngram_adjustments, beside NGRAM_WEIGHT's term:
+# how well the candidate joins what follows. The same log-probability counts
+# among variant spellings (裡面 over 里面). 0 leaves it out. Tuned on
+# typing_eval --edit, seed 1, 100 cases per set, styles full, first and
+# butlast: of 0.3, 0.6 and 1.0, 0.6 ranked the most targets first; 1
+# character after the cursor did worse than 2. On the held-out seed 0 (150
+# cases per set) it moved 48 targets into first place and 18 out of it, against 0 (sign
+# test p = 0.0003), with no measurable cost per keystroke.
+RIGHT_NGRAM_WEIGHT = 0.6
+RIGHT_NGRAM_CHARS = 2
+# After ranking, the first RIGHT_LM_TOP candidates are ranked again among
+# themselves, each with its score plus RIGHT_LM_WEIGHT · the LM's log P(the
+# first RIGHT_LM_CHARS characters after the cursor | context + candidate)
+# (Engine._right_lm_logps); the rest keep their order. It costs a tree pass
+# over the text after the cursor for each of them on every keystroke, and
+# beyond page one (EXACT_TOP) the exact scores of those still bounded. 0
+# leaves it out.
+RIGHT_LM_TOP = 0
+RIGHT_LM_WEIGHT = 1.0
+RIGHT_LM_CHARS = 4
 
 
 def is_traditional(word):
@@ -784,10 +816,41 @@ class PersonalModel:
                     prev = None
 
 
-def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS):
-    """The context LM, from the local Hugging Face cache without asking the
-    network whether it changed (about 1 s faster, and works offline); online
-    only when it is not cached yet."""
+GGUF_MODEL = os.path.join(HERE, "data", "models", "qwen3-0.6b-base-q4_k_m.gguf")
+
+
+def lm_backend():
+    """Which runtime the LM uses: BESTJUEIN_LM_BACKEND if set ("mlx" or
+    "llama"), else MLX on a Mac where it is installed (Apple silicon), else
+    llama.cpp (MLX on Linux runs on the CPU only)."""
+    choice = os.environ.get("BESTJUEIN_LM_BACKEND")
+    if choice:
+        if choice not in ("mlx", "llama"):
+            raise ValueError(f'BESTJUEIN_LM_BACKEND is {choice!r}: "mlx" or "llama"')
+        return choice
+    if sys.platform != "darwin":
+        return "llama"
+    try:
+        import mlx.core  # noqa: F401
+        return "mlx"
+    except ImportError:
+        return "llama"
+
+
+def gguf_model():
+    """The GGUF file the llama.cpp backend loads: BESTJUEIN_GGUF, else GGUF_MODEL."""
+    return os.environ.get("BESTJUEIN_GGUF") or GGUF_MODEL
+
+
+def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS, backend=None):
+    """The context LM on `backend` (default lm_backend()). With MLX, from the
+    local Hugging Face cache without asking the network whether it changed
+    (about 1 s faster, and works offline); online only when it is not cached
+    yet. With llama.cpp, from the GGUF file gguf_model(), quantized as that
+    file is (model_id, mlx_cache_mb and quantize_bits do not apply)."""
+    if (backend or lm_backend()) == "llama":
+        import llama_lm
+        return llama_lm.LlamaContextLM(gguf_model())
     import huggingface_hub.constants as hub
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -904,6 +967,13 @@ class Engine:
         self._ngram_left = ""
         self._ngram_logps = {}
         self._alignments = {}
+        # The Chinese text right after the cursor (set_after), and the
+        # n-gram's and the LM's scores of it after a candidate: {(candidate,
+        # text): log-probability}, until the context changes. Keyed by the
+        # text too, so a score never outlives the text it is of.
+        self.after = ""
+        self._right_ngram_logps = {}
+        self._right_lm_logps_memo = {}
         # key0 (first symbol of each char) -> [(word, reading)], every lexicon
         # word in Traditional characters: a word with no corpus frequency still
         # shows, ranked low; simplified and rare forms never do.
@@ -1073,6 +1143,7 @@ class Engine:
             left = ch + left
         self._ngram_left = left
         self._ngram_logps.clear()
+        self._right_ngram_logps.clear()
         self._lattice.set_left(left)
         if self._prefix_lattice is not None:
             self._prefix_lattice.set_left(left)
@@ -1509,6 +1580,28 @@ class Engine:
             logp = self._ngram_logps[text] = self.ngram.logp(text, self._ngram_left)
         return logp
 
+    def _right_ngram_text(self):
+        """What RIGHT_NGRAM_WEIGHT's term scores: the first RIGHT_NGRAM_CHARS
+        characters after the cursor; "" when the term is off."""
+        return self.after[:RIGHT_NGRAM_CHARS] if RIGHT_NGRAM_WEIGHT and RIGHT_NGRAM_CHARS > 0 else ""
+
+    def _right_ngram_logp(self, word, right):
+        """The n-gram's log-probability of `right`, the text after the
+        cursor, right after the context and `word` (remembered until the
+        context changes)."""
+        logp = self._right_ngram_logps.get((word, right))
+        if logp is None:
+            logp = self.ngram.logp(right, self._ngram_left + word)
+            self._right_ngram_logps[word, right] = logp
+        return logp
+
+    def _spelling_logp(self, word, right):
+        """The n-gram's log-probability of a variant spelling in its place:
+        after the context, and with `right` (the text after the cursor, or
+        "") following it."""
+        logp = self._ngram_logp(word)
+        return logp + self._right_ngram_logp(word, right) if right else logp
+
     def _ngram_adjustments(self, scored, cands, symbols):
         """{word: nats added to its LM log-probability} for the scored words
         in Chinese: NGRAM_WEIGHT · its n-gram log-probability, plus for words
@@ -1518,7 +1611,9 @@ class Engine:
         log P(keys | word) (_typing_logp), for input with tones alone
         (_reading_prior_logp), as the n-gram, blind to readings, would
         otherwise favour a common character typed in a reading it rarely
-        has (和 for ㄏㄨㄛˋ).
+        has (和 for ㄏㄨㄛˋ). With text after the cursor (set_after), also
+        RIGHT_NGRAM_WEIGHT · the n-gram's log-probability of its first
+        RIGHT_NGRAM_CHARS characters after the word (_right_ngram_logp).
 
         All are then shifted alike so that those with an exact LM score
         when rank() calls this keep the probability mass the LM gave them
@@ -1542,11 +1637,14 @@ class Engine:
         candidate."""
         toneless_input = not any(sym in TONE_SYMBOLS for sym in symbols)
         typed = "".join(symbols)
+        right = self._right_ngram_text()
         adjust = {}
         for w in scored:
             if not cs.is_cjk(w[0]):
                 continue
             nats = NGRAM_WEIGHT * self._ngram_logp(w)
+            if right:
+                nats += RIGHT_NGRAM_WEIGHT * self._right_ngram_logp(w, right)
             if cands[w] == 0:
                 if toneless_input:
                     nats += self._typing_logp(w, typed)
@@ -1725,17 +1823,18 @@ class Engine:
                 return None
         return best.get(n)
 
-    def _variant_groups(self, words):
+    def _variant_groups(self, words, right):
         """{word: (its variant spellings among `words`, itself included,
         their best n-gram log-probability)} for the words that have some
-        (see VARIANT_CLASSES)."""
+        (see VARIANT_CLASSES); with `right`, the text after the cursor that
+        follows them (_spelling_logp)."""
         by_canonical = collections.defaultdict(list)
         for w in words:
             by_canonical[w.translate(VARIANT_CANONICAL)].append(w)
         groups = {}
         for spellings in by_canonical.values():
             if len(spellings) > 1:
-                best_ngram = max(self._ngram_logp(w) for w in spellings)
+                best_ngram = max(self._spelling_logp(w, right) for w in spellings)
                 for w in spellings:
                     groups[w] = (spellings, best_ngram)
         return groups
@@ -1778,7 +1877,8 @@ class Engine:
         # With n-gram fusion: nats added to each scored word's LM score, and
         # its variant spellings (see _ngram_adjustments, VARIANT_CLASSES).
         adjust = self._ngram_adjustments(scored, cands, symbols) if self._fusing else {}
-        variants = self._variant_groups(scored) if self._fusing else {}
+        right = self._right_ngram_text() if self._fusing else ""
+        variants = self._variant_groups(scored, right) if self._fusing else {}
 
         def lm_score(w, allow_bounds):
             """w's LM log-probability, or until scored its bound if allowed
@@ -1800,7 +1900,7 @@ class Engine:
                 return own
             group, best_ngram = variants[w]
             best = max(s for s in (lm_score(v, allow_bounds) for v in group) if s is not None)
-            return best + VARIANT_NGRAM_WEIGHT * (self._ngram_logp(w) - best_ngram)
+            return best + VARIANT_NGRAM_WEIGHT * (self._spelling_logp(w, right) - best_ngram)
 
         def key(w, allow_bounds=True):
             # Typed-in-order matches first; within them the LM mixture, then
@@ -1833,6 +1933,7 @@ class Engine:
             lm_ms += time.perf_counter() - t
 
         ranked = sorted(cands, key=key, reverse=True)
+        final_bounds = True  # whether the order holds bounds (for the right LM's keys below)
         top = len(ranked) if self.exact_top is None else min(self.exact_top, len(ranked))
 
         def spellings(w):
@@ -1924,12 +2025,67 @@ class Engine:
                 # (進度 for ㄐㄉ went from 3rd to 33rd).
                 score_now(bounded_reaching_page(cut_cost))
                 ranked = sorted(cands, key=lambda w: key(w, allow_bounds=False), reverse=True)
+                final_bounds = False
             else:
                 score_now(eligible)
                 ranked = sorted(cands, key=key, reverse=True)
+        right_lm = self.after[:RIGHT_LM_CHARS] if self.lm and RIGHT_LM_TOP > 0 and RIGHT_LM_CHARS > 0 else ""
+        if right_lm:
+            # The first RIGHT_LM_TOP again, by their keys with the LM's
+            # log P(text after the cursor | context + word) added to the
+            # mixture's score (only those the LM scored: the others keep
+            # their keys, and stable sorting keeps equal keys in order).
+            # Only page one's keys are sure to be exact: below it, an order
+            # sorted with bounds may hold a word by its first-token upper
+            # bound, which would carry the right LM's term up past exact
+            # scores. Those are scored first, so every key here is exact.
+            head = ranked[:RIGHT_LM_TOP]
+            if final_bounds:
+                score_now(list(dict.fromkeys(v for w in head for v in spellings(w) if v in self._lm_bounds)))
+            t = time.perf_counter()
+            keys = {w: key(w, allow_bounds=False) for w in head}
+            rescored = [w for w in head if keys[w][1] == 1]
+            for w, lp in zip(rescored, self._right_lm_logps(rescored, right_lm)):
+                cost, tier, score, freq = keys[w]
+                keys[w] = (cost, tier, score + RIGHT_LM_WEIGHT * lp, freq)
+            ranked = sorted(head, key=keys.__getitem__, reverse=True) + ranked[RIGHT_LM_TOP:]
+            lm_ms += time.perf_counter() - t
         t3 = time.perf_counter()
         ms = lambda x: 1000 * x  # noqa: E731
         return ranked, {"total": ms(t3 - t0), "lm": ms(lm_ms), "scored": len(scored)}
+
+    def _right_lm_logps(self, words, right):
+        """The LM's log P(`right` | context + word) for each of `words`
+        (remembered until the context changes): the tokens of `right`
+        scored after the word's own, through the prefixes after the
+        context that both backends evaluate as one tree (_eval_prefixes,
+        cached in _prefix_lp, as rank() scores candidates), so the words'
+        own prefixes are mostly cached already. The word and `right` are
+        tokenized apart: every word is followed by the same tokens, which
+        keeps their scores comparable, though a token across the boundary
+        is never tried. Without a tree pass (no context fed yet: rare), the
+        LM's score of each word with `right`, tokenized together, less the
+        word's alone, which costs two passes."""
+        memo = self._right_lm_logps_memo
+        todo = [w for w in dict.fromkeys(words) if (w, right) not in memo]
+        if todo:
+            lm = self.lm
+            if lm.has_tree_kernel():
+                tail = lm.encode(right)
+                seqs = {w: lm.encode(w) + tail for w in todo}
+                lm._eval_prefixes(list(dict.fromkeys(
+                    tuple(s[:d]) for s in seqs.values() for d in range(len(s) - len(tail), len(s))
+                )))
+                pfx = lm._prefix_lp
+                for w, s in seqs.items():
+                    memo[w, right] = sum(
+                        float(pfx[tuple(s[:d])][s[d]]) for d in range(len(s) - len(tail), len(s))
+                    )
+            else:
+                both = lm.score_tree([w + right for w in todo])
+                for w, lp, lp_word in zip(todo, both, lm.score_tree(todo)):
+                    memo[w, right] = lp - lp_word
+        return [memo[w, right] for w in words]
 
     # ------------------------------------------------------------ commits
 
@@ -1939,6 +2095,7 @@ class Engine:
         conditions the n-gram on the context's end (_ngram_context_changed)."""
         self._lm_scores.clear()
         self._lm_bounds.clear()
+        self._right_lm_logps_memo.clear()
         self._beam_states.clear()
         self._beam_steps.clear()
         if self.lm:
@@ -2063,6 +2220,20 @@ class Engine:
         self.prev = None
         self._append_context(text)
 
+    def set_after(self, after):
+        """The text after the cursor in the app (None if it does not say):
+        its Chinese characters up to the first other one (punctuation, a
+        space, Latin text), at most RIGHT_CONTEXT_CHARS of them, are what
+        the candidates should run into (RIGHT_NGRAM_WEIGHT, RIGHT_LM_TOP).
+        Scores of it are remembered by the text, so nothing needs
+        forgetting when it changes."""
+        right = ""
+        for ch in (after or "")[:max(0, RIGHT_CONTEXT_CHARS)]:
+            if not cs.is_cjk(ch):
+                break
+            right += ch
+        self.after = right
+
     def set_context(self, text, after=None, deleted=None):
         """Align the LM's context with the text before the cursor in the app.
 
@@ -2076,8 +2247,10 @@ class Engine:
         re-primed. The previous word is kept only if the text still ends with
         it. `after`: the first few characters after the cursor, if the app
         says; when it starts with our missing entries, the cursor was moved
-        back over them, and the LM is re-primed. Returns the words taken back.
+        back over them, and the LM is re-primed; the candidates are ranked
+        to run into it too (set_after). Returns the words taken back.
         """
+        self.set_after(after)
         text = text[-CLIENT_CONTEXT_CHARS:]
         if self.context.endswith(text) and (text or not self.context):
             return []
