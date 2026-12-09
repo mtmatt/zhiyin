@@ -90,7 +90,9 @@ n-gram loaded.
   new process (TIS caches input sources per process), does so again 5 s
   later, and then starts the input method, which macOS does not always
   restart by itself after an upgrade. On a first install macOS may still list 知音 only after the
-  user logs out and back in; the installer's last page says so.
+  user logs out and back in; the installer's last page says so. After an upgrade, an app that was already open may still talk to the
+  stopped input method and take no input until 知音 is selected again in it
+  (or the app is restarted); the last page says that too.
 
 On a Mac that also runs this repository: the installed app keeps its counts
 in `~/Library/Application Support/Zhiyin/model.json`, not in the checkout's
