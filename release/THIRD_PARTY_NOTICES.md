@@ -40,31 +40,31 @@ of every Python package is in its `*.dist-info` folder under
   OpenSSL (Apache-2.0), SQLite (public domain), zlib, bzip2, xz, libffi
   and expat, under their own permissive licenses, listed in that project).
 
-| Package                                                      | License                       |
-| ------------------------------------------------------------ | ----------------------------- |
-| mlx, mlx-metal, mlx-lm                                       | MIT                           |
-| numpy                                                        | BSD-3-Clause (and bundled)    |
-| transformers, tokenizers, safetensors, huggingface-hub       | Apache-2.0                    |
-| hf-xet                                                       | Apache-2.0                    |
-| sentencepiece                                                | Apache-2.0                    |
-| protobuf                                                     | BSD-3-Clause                  |
-| pyyaml                                                       | MIT                           |
-| jinja2, markupsafe, click                                    | BSD-3-Clause                  |
-| regex                                                        | Apache-2.0 (and CNRI-Python)  |
-| tqdm                                                         | MPL-2.0 and MIT               |
-| packaging                                                    | Apache-2.0 or BSD-2-Clause    |
-| typer, annotated-doc                                         | MIT                           |
-| rich, markdown-it-py, mdurl, shellingham                     | MIT / ISC                     |
-| pygments                                                     | BSD-2-Clause                  |
-| pydantic, pydantic-core, annotated-types, typing-inspection  | MIT                           |
-| typing-extensions                                            | PSF-2.0                       |
-| filelock                                                     | Unlicense / MIT               |
-| fsspec                                                       | BSD-3-Clause                  |
-| httpx2, httpcore2                                            | BSD-3-Clause                  |
-| h11                                                          | MIT                           |
-| anyio                                                        | MIT                           |
-| idna                                                         | BSD-3-Clause                  |
-| truststore                                                   | MIT                           |
+| Package                                                     | License                      |
+| ----------------------------------------------------------- | ---------------------------- |
+| mlx, mlx-metal, mlx-lm                                      | MIT                          |
+| numpy                                                       | BSD-3-Clause (and bundled)   |
+| transformers, tokenizers, safetensors, huggingface-hub      | Apache-2.0                   |
+| hf-xet                                                      | Apache-2.0                   |
+| sentencepiece                                               | Apache-2.0                   |
+| protobuf                                                    | BSD-3-Clause                 |
+| pyyaml                                                      | MIT                          |
+| jinja2, markupsafe, click                                   | BSD-3-Clause                 |
+| regex                                                       | Apache-2.0 (and CNRI-Python) |
+| tqdm                                                        | MPL-2.0 and MIT              |
+| packaging                                                   | Apache-2.0 or BSD-2-Clause   |
+| typer, annotated-doc                                        | MIT                          |
+| rich, markdown-it-py, mdurl, shellingham                    | MIT / ISC                    |
+| pygments                                                    | BSD-2-Clause                 |
+| pydantic, pydantic-core, annotated-types, typing-inspection | MIT                          |
+| typing-extensions                                           | PSF-2.0                      |
+| filelock                                                    | Unlicense / MIT              |
+| fsspec                                                      | BSD-3-Clause                 |
+| httpx2, httpcore2                                           | BSD-3-Clause                 |
+| h11                                                         | MIT                          |
+| anyio                                                       | MIT                          |
+| idna                                                        | BSD-3-Clause                 |
+| truststore                                                  | MIT                          |
 
 The licenses in this table are as each package declares them; the files in
 its `*.dist-info` folder are authoritative.

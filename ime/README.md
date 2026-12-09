@@ -220,12 +220,12 @@ The engine runs either from this checkout or from the installed app
 (`release/build_app.sh` copies it into `Zhiyin.app/Contents/Resources/engine/`),
 and `engine.py` decides where its files are:
 
-| | Checkout | Installed app (`engine.BUNDLED`) |
-| --- | --- | --- |
-| Read-only data (`engine.DATA`) | `data/` | `Contents/Resources/data/` |
-| Personal counts (`engine.PERSONAL`) | `data/personal/model.json` | `~/Library/Application Support/Zhiyin/model.json` |
-| Typing log, when on (`engine.DEFAULT_LOG`) | `data/personal/ime_log.jsonl` | `~/Library/Application Support/Zhiyin/ime_log.jsonl` |
-| Settings, socket, `server.log` | `~/Library/Application Support/Zhiyin/` | the same |
+|                                            | Checkout                                | Installed app (`engine.BUNDLED`)                     |
+| ------------------------------------------ | --------------------------------------- | ---------------------------------------------------- |
+| Read-only data (`engine.DATA`)             | `data/`                                 | `Contents/Resources/data/`                           |
+| Personal counts (`engine.PERSONAL`)        | `data/personal/model.json`              | `~/Library/Application Support/Zhiyin/model.json`    |
+| Typing log, when on (`engine.DEFAULT_LOG`) | `data/personal/ime_log.jsonl`           | `~/Library/Application Support/Zhiyin/ime_log.jsonl` |
+| Settings, socket, `server.log`             | `~/Library/Application Support/Zhiyin/` | the same                                             |
 
 A run is bundled when `ZHIYIN_BUNDLED=1` is set (the app and its login agent
 set it) or when the file `BUNDLED`, which `build_app.sh` writes, is beside
