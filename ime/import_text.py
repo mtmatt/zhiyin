@@ -48,7 +48,7 @@ LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 URL = re.compile(r"https?://[!-~]+")  # ASCII only: never the Chinese right after it
 PARAGRAPH = re.compile(r"\n\s*\n")
 RUNS = re.compile(r"[㐀-鿿豈-﫿]+|[^㐀-鿿豈-﫿]+")  # as in context_eval.read_messages
-AGENT = "org.bestjuein.engine"
+AGENT = "org.zhiyin.engine"
 
 
 def plain(text):

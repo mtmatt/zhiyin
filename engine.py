@@ -53,11 +53,29 @@ LEXICON = os.path.join(HERE, "data", "mcbopomofo")
 # McBopomofo's when present: its words, and its counts scaled to the same
 # total times MODERN_WEIGHT added to McBopomofo's.
 MODERN = os.path.join(HERE, "data", "corpora", "ptt")
-MODERN_WEIGHT = float(os.environ.get("BESTJUEIN_MODERN_WEIGHT", "1"))  # 0 leaves them out
+MODERN_WEIGHT = float(os.environ.get("ZHIYIN_MODERN_WEIGHT", "1"))  # 0 leaves them out
 PERSONAL = os.path.join(HERE, "data", "personal", "model.json")
-SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
+SUPPORT = os.path.expanduser("~/Library/Application Support/Zhiyin")
+# Where SUPPORT was before the input method was renamed 知音 (adopt_old_support).
+OLD_SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
 CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "..."} when syncing
 MESSAGES = os.path.join(HERE, "data", "personal", "messages.jsonl")
+
+
+def adopt_old_support():
+    """Move the files that outlive a restart (the sync setting, this machine's
+    id, the shared-counts mark) from OLD_SUPPORT into SUPPORT, where SUPPORT
+    has none of its own: without them a machine that synced would fall back
+    to data/personal/model.json under a new id. storage() and machine_id()
+    run it first, so no entry point reads either before it."""
+    if not os.path.isdir(OLD_SUPPORT):
+        return
+    os.makedirs(SUPPORT, mode=0o700, exist_ok=True)
+    for name in ("config.json", "machine-id", "shared-counts"):
+        old, new = os.path.join(OLD_SUPPORT, name), os.path.join(SUPPORT, name)
+        if os.path.exists(old) and not os.path.exists(new):
+            os.replace(old, new)
+
 
 # Standard Dachen (大千) layout. Space is the first tone.
 DACHEN = {
@@ -827,13 +845,13 @@ GGUF_MODEL = os.path.join(HERE, "data", "models", "qwen3-0.6b-base-q4_k_m.gguf")
 
 
 def lm_backend():
-    """Which runtime the LM uses: BESTJUEIN_LM_BACKEND if set ("mlx" or
+    """Which runtime the LM uses: ZHIYIN_LM_BACKEND if set ("mlx" or
     "llama"), else MLX on a Mac where it is installed (Apple silicon), else
     llama.cpp (MLX on Linux runs on the CPU only)."""
-    choice = os.environ.get("BESTJUEIN_LM_BACKEND")
+    choice = os.environ.get("ZHIYIN_LM_BACKEND")
     if choice:
         if choice not in ("mlx", "llama"):
-            raise ValueError(f'BESTJUEIN_LM_BACKEND is {choice!r}: "mlx" or "llama"')
+            raise ValueError(f'ZHIYIN_LM_BACKEND is {choice!r}: "mlx" or "llama"')
         return choice
     if sys.platform != "darwin":
         return "llama"
@@ -845,8 +863,8 @@ def lm_backend():
 
 
 def gguf_model():
-    """The GGUF file the llama.cpp backend loads: BESTJUEIN_GGUF, else GGUF_MODEL."""
-    return os.environ.get("BESTJUEIN_GGUF") or GGUF_MODEL
+    """The GGUF file the llama.cpp backend loads: ZHIYIN_GGUF, else GGUF_MODEL."""
+    return os.environ.get("ZHIYIN_GGUF") or GGUF_MODEL
 
 
 def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS, backend=None):
@@ -2365,6 +2383,7 @@ class Storage(collections.namedtuple("Storage", "path shared_dir machine")):
 def storage():
     """The configured Storage: data/personal/model.json, or with sync on (see
     ime/sync.py) this machine's model-<machine>.json in the shared folder."""
+    adopt_old_support()
     shared = None
     if os.path.exists(CONFIG):
         with open(CONFIG, encoding="utf-8") as f:
@@ -2389,6 +2408,7 @@ def machine_id():
     It is remade if the hardware changed (a Mac restored from another's
     backup must not share that one's file).
     """
+    adopt_old_support()
     path = os.path.join(SUPPORT, "machine-id")
     hw = hardware_uuid()
     if os.path.exists(path):

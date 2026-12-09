@@ -87,7 +87,7 @@ if CommandLine.arguments.count > 2 {
             return true
         }
         tinted.draw(in: iconRect)
-        let label = "首碼注音" as NSString
+        let label = "知音" as NSString
         label.draw(
             at: NSPoint(x: iconRect.maxX + 6 * scale / 2, y: band.midY - 7 * scale / 2),
             withAttributes: [.font: NSFont.systemFont(ofSize: 11 * scale / 2), .foregroundColor: ink])

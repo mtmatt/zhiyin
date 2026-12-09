@@ -6,13 +6,17 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LABEL=org.bestjuein.engine
+LABEL=org.zhiyin.engine
+OLD_LABEL=org.bestjuein.engine
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-SUPPORT="$HOME/Library/Application Support/BestJuein"
+SUPPORT="$HOME/Library/Application Support/Zhiyin"
 DOMAIN="gui/$(id -u)"
 
 case "${1:-install}" in
 install)
+  # The agent from before the rename to 知音: its daemon would keep running.
+  launchctl bootout "$DOMAIN/$OLD_LABEL" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/$OLD_LABEL.plist"
   mkdir -p "$HOME/Library/LaunchAgents" "$SUPPORT"
   TMP="$(mktemp)"
   cat > "$TMP" <<XML

@@ -9,7 +9,7 @@ import Foundation
 final class EngineClient {
     static let shared = EngineClient()
 
-    private let queue = DispatchQueue(label: "org.bestjuein.engine")
+    private let queue = DispatchQueue(label: "org.zhiyin.engine")
     private let generationLock = NSLock()
     private var generation = 0  // bumped per keystroke; older rank requests are skipped
     private var fd: Int32 = -1
@@ -22,10 +22,10 @@ final class EngineClient {
     private init() {
         let info = Bundle.main.infoDictionary ?? [:]
         let support = (NSHomeDirectory() as NSString)
-            .appendingPathComponent("Library/Application Support/BestJuein")
+            .appendingPathComponent("Library/Application Support/Zhiyin")
         socketPath = (support as NSString).appendingPathComponent("engine.sock")
         serverLog = (support as NSString).appendingPathComponent("server.log")
-        serverCommand = info["BestJueinServerCommand"] as? [String] ?? []
+        serverCommand = info["ZhiyinServerCommand"] as? [String] ?? []
     }
 
     /// Marks every earlier `request` as stale and returns the new generation.

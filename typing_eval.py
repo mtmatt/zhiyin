@@ -815,7 +815,7 @@ def run_config(name, args, out_path):
     backend = eg.lm_backend()
     if backend == "llama" and kwargs.get("use_lm", True) and not os.path.exists(eg.gguf_model()):
         sys.exit(f"{eg.gguf_model()} missing: the llama backend needs the GGUF model "
-                 f"(ime/quantize_gguf.py; or set BESTJUEIN_GGUF, --gguf)")
+                 f"(ime/quantize_gguf.py; or set ZHIYIN_GGUF, --gguf)")
     lm = lm_label(backend, overrides, eg.gguf_model()) if kwargs.get("use_lm", True) else "none"
     print(f"   LM: {lm}", flush=True)
     right = right_context_parts(settings, kwargs.get("use_lm", True))
@@ -1015,16 +1015,16 @@ def main():
     ap.add_argument("--mixed-lm", action="store_true",
                     help="let --compare set side by side runs whose LMs differ (backend or model)")
     ap.add_argument("--backend", choices=("mlx", "llama"),
-                    help="the LM's runtime (sets BESTJUEIN_LM_BACKEND; default: engine.lm_backend(), "
+                    help="the LM's runtime (sets ZHIYIN_LM_BACKEND; default: engine.lm_backend(), "
                          "MLX on a Mac that has it, else llama.cpp)")
     ap.add_argument("--gguf", metavar="FILE",
-                    help=f"the llama backend's model (sets BESTJUEIN_GGUF; default: {eg.GGUF_MODEL})")
+                    help=f"the llama backend's model (sets ZHIYIN_GGUF; default: {eg.GGUF_MODEL})")
     args = ap.parse_args()
     # In the environment, so the workers have them too.
     if args.backend:
-        os.environ["BESTJUEIN_LM_BACKEND"] = args.backend
+        os.environ["ZHIYIN_LM_BACKEND"] = args.backend
     if args.gguf:
-        os.environ["BESTJUEIN_GGUF"] = os.path.abspath(args.gguf)
+        os.environ["ZHIYIN_GGUF"] = os.path.abspath(args.gguf)
     if args.cases < 1:
         ap.error("--cases must be at least 1")
     for option, known in (("sets", SETS), ("styles", STYLES), ("configs", CONFIGS)):

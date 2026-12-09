@@ -1,9 +1,9 @@
-# 首碼注音 (macOS input method)
+# 知音 (macOS input method)
 
 Two parts:
 
 - `server.py` — the ranking daemon (Python, MLX). Wraps `engine.Engine`
-  behind a Unix socket at `~/Library/Application Support/BestJuein/engine.sock`
+  behind a Unix socket at `~/Library/Application Support/Zhiyin/engine.sock`
   (folder mode 0700, so only this user can connect). Logs to `server.log` in
   that folder. Personal counts: `data/personal/model.json`, or with sync on
   this machine's file in the shared folder (see below); each commit is
@@ -29,24 +29,39 @@ personal counts.
 ime/macos/build.sh
 ```
 
-The app lands in `ime/macos/build/Shouma.app`, ad-hoc signed. The daemon
+The app lands in `ime/macos/build/Zhiyin.app`, ad-hoc signed. The daemon
 command (this checkout's `.venv` Python and `ime/server.py`) is written into
 its Info.plist at build time, so rebuild after moving the checkout.
 
 ## Install
 
 ```bash
-cp -R ime/macos/build/Shouma.app ~/Library/Input\ Methods/
+cp -R ime/macos/build/Zhiyin.app ~/Library/Input\ Methods/
 ```
 
 Then System Settings → Keyboard → Text Input → Input Sources → Edit → `+` →
-Chinese, Traditional → 首碼注音. If it does not appear, log out and back in.
+Chinese, Traditional → 知音. If it does not appear, log out and back in.
 
 After a rebuild, replace the copy and restart the input method:
 
 ```bash
-pkill -x Shouma; rm -rf ~/Library/Input\ Methods/Shouma.app && cp -R ime/macos/build/Shouma.app ~/Library/Input\ Methods/
+pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app && cp -R ime/macos/build/Zhiyin.app ~/Library/Input\ Methods/
 ```
+
+### Upgrading from 首碼注音
+
+The input method used to be called 首碼注音 (`Shouma.app`, launchd agent
+`org.bestjuein.engine`, folder `~/Library/Application Support/BestJuein`).
+To move over, quit the old one and remove it, then install as above:
+
+```bash
+pkill -x Shouma; pkill -f ime/server.py; rm -rf ~/Library/Input\ Methods/Shouma.app
+```
+
+`ime/agent.sh install` removes the old launchd agent. The daemon moves the
+sync setting and this machine's id from the old folder on its first start, so
+synced counts keep their file. It refuses to start while a daemon from before
+the rename still runs. In Input Sources, remove 首碼注音 and add 知音.
 
 ## Start the daemon at login (optional)
 
@@ -54,7 +69,7 @@ pkill -x Shouma; rm -rf ~/Library/Input\ Methods/Shouma.app && cp -R ime/macos/b
 ime/agent.sh install
 ```
 
-installs a launchd agent (`~/Library/LaunchAgents/org.bestjuein.engine.plist`)
+installs a launchd agent (`~/Library/LaunchAgents/org.zhiyin.engine.plist`)
 that starts the ranking daemon at login and again if it crashes, so it is
 ready before the first keystroke; `ime/agent.sh uninstall` removes it. Without
 it the input method starts the daemon on first use. Either way the daemon
@@ -113,7 +128,7 @@ With the input method on two Macs, put the personal counts in a folder both
 sync (iCloud Drive, for example):
 
 ```bash
-.venv/bin/python ime/sync.py enable ~/Library/Mobile\ Documents/com~apple~CloudDocs/BestJuein
+.venv/bin/python ime/sync.py enable ~/Library/Mobile\ Documents/com~apple~CloudDocs/Zhiyin
 ```
 
 Each machine then writes only its own `model-<machine>.json` there and adds
@@ -173,5 +188,5 @@ ime/agent.sh uninstall
 if you installed the launchd agent (or it starts the daemon again at login), and
 
 ```bash
-pkill -x Shouma; pkill -f ime/server.py; rm -rf ~/Library/Input\ Methods/Shouma.app
+pkill -x Zhiyin; pkill -f ime/server.py; rm -rf ~/Library/Input\ Methods/Zhiyin.app
 ```

@@ -15,7 +15,7 @@
 
 ```sh
 cd ~/Programming/best-juein
-colab/bundle.sh ~/Desktop/bestjuein-colab.tar.gz
+colab/bundle.sh ~/Desktop/zhiyin-colab.tar.gz
 ```
 
 大約 1 分鐘（大部分花在 `slim_ptt.py` 的驗證），產生約 24 MB 的檔案，內容是：
@@ -48,11 +48,11 @@ colab/bundle.sh ~/Desktop/bestjuein-colab.tar.gz
 
 兩種方式擇一：
 
-- **直接上傳**：在左側「檔案」窗格上傳 `bestjuein-colab.tar.gz`，檔案會放在 `/content/`。斷線後檔案和結果都會消失。
+- **直接上傳**：在左側「檔案」窗格上傳 `zhiyin-colab.tar.gz`，檔案會放在 `/content/`。斷線後檔案和結果都會消失。
 - **Google 雲端硬碟**（建議，尤其是 400 MB 的 `--with-gguf` 版本）：
-  1. 先把檔案放到 `我的雲端硬碟/bestjuein/`。
+  1. 先把檔案放到 `我的雲端硬碟/zhiyin/`。
   2. 在筆記本第 2 步把 `USE_DRIVE = True`。
-  3. 結果會寫到 `我的雲端硬碟/bestjuein/results/`，斷線也不會遺失。
+  3. 結果會寫到 `我的雲端硬碟/zhiyin/results/`，斷線也不會遺失。
 
 ## 4. 執行
 
@@ -84,7 +84,7 @@ colab/bundle.sh ~/Desktop/bestjuein-colab.tar.gz
    - seed 0 只用來做最後的確認，**不要**看了 seed 0 的結果再回頭改設定。
 9. **單獨量延遲**（可選）：一次只跑一組，各 30 例。第 6 步是 10 組同時跑、互搶資源，延遲會偏高。
    - 和第 8 步一樣，「全部執行」時預設不跑：選好設定後把 `RUN_LATENCY = True`，再執行這一格。
-10. **打包下載**：產生 `bestjuein-results.zip` 並下載。裡面有：
+10. **打包下載**：產生 `zhiyin-results.zip` 並下載。裡面有：
     - 每組的 JSON 和 log；
     - `ENV.json`，記錄 GPU、llama-cpp-python 版本、模型雜湊與 `BUNDLE.json`。
 
@@ -92,7 +92,7 @@ colab/bundle.sh ~/Desktop/bestjuein-colab.tar.gz
 
 ```sh
 cd ~/Programming/best-juein
-mkdir -p results/colab && unzip ~/Downloads/bestjuein-results.zip -d results/colab
+mkdir -p results/colab && unzip ~/Downloads/zhiyin-results.zip -d results/colab
 ```
 
 `results/` 已經被 git 忽略。接著：

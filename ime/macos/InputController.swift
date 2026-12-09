@@ -59,8 +59,8 @@ private enum Key {
 /// through as typed, lowercase and uppercase); it is
 /// reported to the daemon, which learns it as a candidate term. Under Caps
 /// Lock keys pass straight through (terms typed so are learned from context).
-@objc(BestJueinInputController)
-final class BestJueinInputController: IMKInputController {
+@objc(ZhiyinInputController)
+final class ZhiyinInputController: IMKInputController {
     private static let panel = CandidatePanel()
 
     private var symbols: [String] = []

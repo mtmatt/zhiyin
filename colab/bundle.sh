@@ -3,7 +3,7 @@
 # one tarball for Google Colab (colab/right_context_eval.ipynb unpacks it).
 #
 # Usage: colab/bundle.sh [OUT.tar.gz] [--with-gguf q4_k_m|f16] [--with-personal]
-#   OUT.tar.gz       where to write it (default: bestjuein-colab.tar.gz here)
+#   OUT.tar.gz       where to write it (default: zhiyin-colab.tar.gz here)
 #   --with-gguf Q    add data/models/qwen3-0.6b-base-Q.gguf, the very file the
 #                    Mac's llama.cpp runs use (q4_k_m 397 MB, f16 1.2 GB).
 #                    Without it the notebook builds the Q4_K_M file on Colab
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
     *) OUT="$1"; shift ;;
   esac
 done
-OUT="${OUT:-bestjuein-colab.tar.gz}"
+OUT="${OUT:-zhiyin-colab.tar.gz}"
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 case "$GGUF" in ""|q4_k_m|f16) ;; *) echo "--with-gguf: q4_k_m or f16, not '$GGUF'" >&2; exit 2 ;; esac
 
@@ -51,7 +51,7 @@ fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
-ROOT="$STAGE/bestjuein"
+ROOT="$STAGE/zhiyin"
 mkdir -p "$ROOT"
 
 echo "== code ($REPO)"
@@ -137,7 +137,7 @@ print(f"   {sum(map(os.path.getsize, code)) / 2**20:8.1f} MB  code ({len(code)} 
 EOF
 
 mkdir -p "$(dirname "$OUT")"
-COPYFILE_DISABLE=1 tar -czf "$OUT" -C "$STAGE" bestjuein
+COPYFILE_DISABLE=1 tar -czf "$OUT" -C "$STAGE" zhiyin
 echo "== wrote $OUT ($(du -h "$OUT" | cut -f1 | tr -d ' '))"
 if [ "$PERSONAL" = 1 ]; then
   echo "   It holds your messages (data/personal/messages.jsonl): keep it off shared drives." >&2

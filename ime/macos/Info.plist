@@ -5,13 +5,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_TW</string>
 	<key>CFBundleExecutable</key>
-	<string>Shouma</string>
+	<string>Zhiyin</string>
 	<key>CFBundleIdentifier</key>
-	<string>org.bestjuein.inputmethod.Shouma</string>
+	<string>org.zhiyin.inputmethod.Zhiyin</string>
 	<key>CFBundleName</key>
-	<string>首碼注音</string>
+	<string>知音</string>
 	<key>CFBundleDisplayName</key>
-	<string>首碼注音</string>
+	<string>知音</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -25,11 +25,11 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>InputMethodConnectionName</key>
-	<string>org.bestjuein.inputmethod.Shouma_Connection</string>
+	<string>org.zhiyin.inputmethod.Zhiyin_Connection</string>
 	<key>InputMethodServerControllerClass</key>
-	<string>BestJueinInputController</string>
+	<string>ZhiyinInputController</string>
 	<key>TISInputSourceID</key>
-	<string>org.bestjuein.inputmethod.Shouma</string>
+	<string>org.zhiyin.inputmethod.Zhiyin</string>
 	<key>TISIntendedLanguage</key>
 	<string>zh-Hant</string>
 	<key>tsInputMethodCharacterRepertoireKey</key>
@@ -40,7 +40,7 @@
 	<string>icon.tiff</string>
 	<key>TISIconIsTemplate</key>
 	<true/>
-	<key>BestJueinServerCommand</key>
+	<key>ZhiyinServerCommand</key>
 	<array>
 		<string>__PYTHON__</string>
 		<string>__SERVER__</string>

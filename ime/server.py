@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Ranking daemon for the 首碼注音 input method.
+"""Ranking daemon for the 知音 input method.
 
 Serves engine.Engine over a Unix socket that only this user can reach
-(~/Library/Application Support/BestJuein/engine.sock, directory mode 0700).
+(~/Library/Application Support/Zhiyin/engine.sock, directory mode 0700).
 One JSON object per line in each direction:
 
   {"op": "rank", "symbols": "ㄨㄇ", "context": "text before cursor" | null}
@@ -58,8 +58,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import engine as eg  # noqa: E402
 
-SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
-SOCKET = os.path.join(SUPPORT, "engine.sock")
+SOCKET = os.path.join(eg.SUPPORT, "engine.sock")
 LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
 # Every character of the most crowded syllable (ㄧˋ: 132, rare ones past
 # the 130th) must be reachable once its Zhuyin is typed in full.
@@ -399,6 +398,16 @@ def main():
     # Everything this daemon writes (personal counts, log, socket) holds what
     # the user typed: readable by this user only.
     os.umask(0o077)
+    # A daemon from before the rename to 知音 still running would keep its own
+    # socket and save over the same personal counts as this one.
+    old_lock = os.path.join(eg.OLD_SUPPORT, "engine.sock.lock")
+    if os.path.exists(old_lock):
+        with open(old_lock, "a+") as held:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log(f"a daemon from before the rename is running ({old_lock}); exiting")
+                return
     for path in (args.personal or eg.storage().path, LOG):
         if os.path.exists(path):
             os.chmod(path, 0o600)
