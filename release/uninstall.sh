@@ -37,6 +37,7 @@ if [ -x "$APP/Contents/MacOS/Zhiyin" ]; then
   "$APP/Contents/MacOS/Zhiyin" --unregister || true
 fi
 launchctl bootout "gui/$(id -u)/org.zhiyin.engine.app" 2>/dev/null || true
+launchctl bootout "gui/$(id -u)/org.zhiyin.register" 2>/dev/null || true
 pkill -x Zhiyin && echo "stopped the input method"
 if pkill -TERM -f 'Zhiyin\.app/Contents/Resources/engine/ime/server\.py'; then
   echo "stopped the ranking daemon (it saves your counts first)"

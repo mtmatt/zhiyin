@@ -82,9 +82,15 @@ n-gram loaded.
   a background item. (The app registering its own agent with SMAppService
   answered "not found" for an app in `/Library/Input Methods`.) It then runs
   `Zhiyin --register` as that user, which registers and enables the input
-  source. On a first install macOS usually lists 知音 only after the user
-  logs out and back in (`--register` then exits 2); the installer's last page
-  says so. An upgrade needs no new login.
+  source. The installer then swaps the app in and registers it with Launch
+  Services, after postinstall, and that drops the input source again; so
+  postinstall also loads a one-shot job in the user's session,
+  `org.zhiyin.register` (`Contents/Resources/org.zhiyin.register.plist`),
+  whose `Zhiyin --register-later` waits 10 s, runs `Zhiyin --register` in a
+  new process (TIS caches input sources per process), does so again 5 s
+  later, and then starts the input method, which macOS does not always
+  restart by itself after an upgrade. On a first install macOS may still list 知音 only after the
+  user logs out and back in; the installer's last page says so.
 
 On a Mac that also runs this repository: the installed app keeps its counts
 in `~/Library/Application Support/Zhiyin/model.json`, not in the checkout's
@@ -122,6 +128,7 @@ setup again.
 | `Resources/engine/`                     | The checkout's layout: `zhiyin/engine.py`, `zhiyin/lm.py`, `zhiyin/char_ngram.py`, `zhiyin/collision_stats.py`, `ime/server.py`, `ime/sync.py`, `ime/settings.py`, and the `BUNDLED` mark beside `zhiyin/` (see `engine.BUNDLED`). |
 | `Resources/data/`                       | McBopomofo, the PTT lexicon, counts and n-gram table, `models/qwen3-0.6b-base-mlx-4bit/`.                                                                                                                                          |
 | `Resources/org.zhiyin.engine.app.plist` | The login agent, which postinstall copies to `/Library/LaunchAgents/`.                                                                                                                                                             |
+| `Resources/org.zhiyin.register.plist` | The one-shot job postinstall loads to enable 知音 again after the install. |
 
 The user's own files stay in `~/Library/Application Support/Zhiyin/`:
 `model.json` (learned counts), `config.json` (settings), `server.log`, the

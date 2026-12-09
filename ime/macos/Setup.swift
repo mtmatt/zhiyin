@@ -24,11 +24,9 @@ enum Setup {
     /// at the console: registers this bundle with the Text Input Sources
     /// system and enables its input sources, so 知音 is in the input menu
     /// without a visit to System Settings. A bundle macOS has not seen
-    /// before (a first install, or a new location) is often not enabled
-    /// until the user logs out and in: TISEnableInputSource then answers
-    /// noErr and changes nothing, so this checks the result. Returns 0 when
-    /// every input source is enabled, 2 when one is waiting for a new
-    /// login, 1 on any other failure.
+    /// before (a first install) may still be listed only after the user
+    /// logs out and in. Returns 0 when registering and enabling answered
+    /// noErr, 1 otherwise.
     static func register() -> Int32 {
         let bundle = Bundle.main
         guard let bundleID = bundle.bundleIdentifier else {
@@ -41,7 +39,7 @@ enum Setup {
         let sources = inputSources(bundleID)
         if sources.isEmpty {
             print("no input source of \(bundleID) is registered yet: log out and back in")
-            return 2
+            return 1
         }
         var failed = false
         for source in sources {
@@ -56,31 +54,43 @@ enum Setup {
             print("TISEnableInputSource(\(id)): \(result)")
             failed = failed || result != noErr
         }
-        if failed { return 1 }
-        // TIS applies changes asynchronously: a list read at once can still
-        // show the old state, and replacing the app on disk (an upgrade) can
-        // make it drop this bundle's sources a few seconds later. Watch for
-        // about 6 s, registering and enabling again whenever they are gone,
-        // and succeed only if the last four readings (2 s) were all good.
-        var good = 0
-        for _ in 0..<12 {
-            Thread.sleep(forTimeInterval: 0.5)
-            let now = inputSources(bundleID)
-            if now.isEmpty {
-                good = 0
-                _ = TISRegisterInputSource(bundle.bundleURL as CFURL)
-                inputSources(bundleID).forEach { _ = TISEnableInputSource($0) }
-                continue
-            }
-            let waiting = now.filter {
-                (property($0, kTISPropertyInputSourceIsEnableCapable) as? Bool ?? false)
-                    && !(property($0, kTISPropertyInputSourceIsEnabled) as? Bool ?? false)
-            }
-            good = waiting.isEmpty ? good + 1 : 0
+        return failed ? 1 : 0
+    }
+
+    /// `Zhiyin --register-later`: the one-shot launchd job postinstall
+    /// starts in the user's login session (org.zhiyin.register). The
+    /// installer swaps the app in and registers it with Launch Services only
+    /// after postinstall has run, and that drops the input sources a
+    /// --register made moments before. So this waits for the installer to
+    /// finish, then runs `Zhiyin --register` twice, a few seconds apart,
+    /// each in a new process: TIS caches the input sources per process, so a
+    /// second pass in this one would still see its own first enable and skip
+    /// it. Last, it starts the input method, which macOS does not always
+    /// start again by itself after an upgrade stopped it.
+    static func registerLater() -> Int32 {
+        var status: Int32 = 0
+        for wait in [10.0, 5.0] {
+            Thread.sleep(forTimeInterval: wait)
+            status = max(status, run(Bundle.main.executablePath ?? "", ["--register"]))
         }
-        if good >= 4 { return 0 }
-        print("not enabled yet: 知音 appears in the input menu after logging out and back in")
-        return 2
+        _ = run("/usr/bin/open", ["-g", Bundle.main.bundlePath])
+        return status
+    }
+
+    /// Runs a program and waits for it; its exit status, or 1 if it could
+    /// not be started.
+    private static func run(_ path: String, _ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        do {
+            try process.run()
+        } catch {
+            print("\(path): \(error.localizedDescription)")
+            return 1
+        }
+        process.waitUntilExit()
+        return process.terminationStatus
     }
 
     /// `Zhiyin --unregister`, run by release/uninstall.sh as the user:

@@ -7,8 +7,11 @@
 #    user's login, and starts it now for the user at the console.
 # 2. As that user (in their login session, where the input sources live),
 #    runs `Zhiyin --register`: registers the input method and enables it.
-#    On a first install macOS often lists 知音 only after the user logs out
-#    and in; the installer's last page says so.
+#    The installer later swaps the app in, which drops the input source
+#    again, so this also starts a one-shot job that enables it once more
+#    after the install (org.zhiyin.register). On a first install macOS may
+#    still list 知音 only after the user logs out and in; the installer's
+#    last page says so.
 set -u
 APP="/Library/Input Methods/Zhiyin.app"
 LABEL=org.zhiyin.engine.app
@@ -46,9 +49,21 @@ fi
 # the new one when it is next needed.
 pkill -x Zhiyin 2>/dev/null
 launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" "$APP/Contents/MacOS/Zhiyin" --register
-case $? in
-  0) log "registered and enabled 知音 for $USER_NAME" ;;
-  2) log "registered 知音 for $USER_NAME; it is listed after logging out and back in" ;;
-  *) log "could not enable 知音 for $USER_NAME: log out and in, or add it in System Settings → Keyboard → Input Sources" ;;
-esac
+if [ $? = 0 ]; then
+  log "registered and enabled 知音 for $USER_NAME"
+else
+  log "could not register 知音 for $USER_NAME yet"
+fi
+# The installer swaps the app in and registers it with Launch Services only
+# after this script, which drops the input source just enabled. A one-shot
+# job in the user's session (org.zhiyin.register) waits for that, then
+# registers and enables 知音 again (Zhiyin --register-later).
+REGISTER="$APP/Contents/Resources/org.zhiyin.register.plist"
+launchctl bootout "gui/$USER_ID/org.zhiyin.register" 2>/dev/null
+if launchctl bootstrap "gui/$USER_ID" "$REGISTER" 2>/dev/null \
+   || { sleep 1; launchctl bootstrap "gui/$USER_ID" "$REGISTER" 2>/dev/null; }; then
+  log "scheduled enabling 知音 again for $USER_NAME once the install has finished"
+else
+  log "could not schedule enabling 知音 again: if it is not in the input menu, log out and back in"
+fi
 exit 0

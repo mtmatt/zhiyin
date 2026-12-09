@@ -6,10 +6,12 @@ import InputMethodKit
 // serve key events until the system stops the input method.
 //
 // Run with one of these arguments it does that job instead and exits (see
-// Setup.swift): --register (the installer: enable 知音), --unregister (the
-// uninstaller), --run-daemon (the login agent).
+// Setup.swift): --register (enable 知音), --register-later (the installer's
+// one-shot job), --unregister (the uninstaller), --run-daemon (the login
+// agent).
 let modes: [String: () -> Int32] = [
     "--register": Setup.register,
+    "--register-later": Setup.registerLater,
     "--unregister": Setup.unregister,
     "--run-daemon": Setup.runDaemon,
 ]

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  A one-shot job, not a login agent: build_app.sh copies it into
+  Zhiyin.app/Contents/Resources/, and the package's postinstall loads it
+  from there into the console user's login session. It runs the app's
+  register-later mode (ime/macos/Setup.swift) once, which waits until the
+  installer has finished swapping the app in (that drops the input source)
+  and then registers and enables 知音 again and starts the input method. It is gone at logout; the next
+  install unloads it before loading it again.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.zhiyin.register</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Input Methods/Zhiyin.app/Contents/MacOS/Zhiyin</string>
+		<string>--register-later</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

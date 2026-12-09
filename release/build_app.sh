@@ -99,8 +99,8 @@ plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$PLIST"
 plutil -lint "$PLIST" >/dev/null
 swift "$MAC/make_icon.swift" "$RES/icon.tiff"
-cp "$HERE/LaunchAgents/org.zhiyin.engine.app.plist" "$RES/"
-plutil -lint "$RES/org.zhiyin.engine.app.plist" >/dev/null
+cp "$HERE/LaunchAgents/org.zhiyin.engine.app.plist" "$HERE/LaunchAgents/org.zhiyin.register.plist" "$RES/"
+plutil -lint "$RES/org.zhiyin.engine.app.plist" "$RES/org.zhiyin.register.plist" >/dev/null
 
 # --- Python ----------------------------------------------------------------
 TARBALL="$CACHE/$(basename "$PYTHON_URL")"
