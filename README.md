@@ -41,27 +41,27 @@
 
 ## 結構
 
-| 檔案                                                            | 作用                                                                     |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `zhiyin/engine.py`                                              | 候選產生、排序、學習（輸入法和原型共用）                                 |
-| `zhiyin/lm.py`                                                  | 語言模型（MLX）依前文為候選打分；依詞頻斷詞                              |
-| `zhiyin/char_ngram.py`                                          | PTT 字 n-gram 和兩種 lattice：和語言模型一起排序，補不打聲調時的候選     |
-| `zhiyin/collision_stats.py`                                     | 讀詞庫；只打首注音時的碰撞統計                                           |
-| `zhiyin/llama_lm.py`                                            | 沒有 MLX 時改用 llama.cpp 的語言模型                                     |
-| `zhiyin/progress.py`                                            | 長時間工作的進度檔（`results/progress/*.json`）                          |
-| `ime/server.py`                                                 | 排序服務：透過只有本人可存取的 Unix socket 提供 `zhiyin/engine.py`       |
-| `ime/settings.py`、`ime/sync.py`                                | 設定（打字紀錄開關）、在多台 Mac 之間同步個人詞頻                        |
-| `ime/macos/`                                                    | InputMethodKit 前端（Swift）；安裝方式見 [ime/README.md](ime/README.md)  |
-| `release/`                                                      | 建置、簽署、公證安裝包（見 [release/README.md](release/README.md)）      |
-| `evals/typing_eval.py`                                          | 逐鍵打字評測：不同設定在同一批題目上的命中率與延遲                       |
-| `evals/context_eval.py`、`personal_eval.py`、`english_eval.py`  | 前文、個人詞頻、英文術語的評測                                           |
-| `evals/speed_eval.py`                                           | 排序延遲、第一頁是否與全部精算一致、按反兩鍵的容錯                       |
-| `tools/fetch_data.sh`                                           | 下載詞庫、評測語料和 PTT 文章，建現代詞庫和字 n-gram 表                  |
-| `tools/modern_corpus.py`                                        | 從 PTT 文章建現代詞庫（新詞與詞頻）和字 n-gram 表                        |
-| `tools/quantize_mlx.py`、`tools/quantize_gguf.py`               | 把語言模型存成量化好的 MLX 資料夾、GGUF 檔                               |
-| `tools/proto.py`                                                | 終端機原型，可比較不同選字鍵                                             |
-| `tools/extract_personal.py`                                     | 從本機 Claude 對話紀錄抽出自己打的中文訊息，作為個人語料                 |
-| `colab/`                                                        | 在 Colab 的 GPU 上跑評測（見 [colab/README.md](colab/README.md)）        |
+| 檔案                                                           | 作用                                                                    |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `zhiyin/engine.py`                                             | 候選產生、排序、學習（輸入法和原型共用）                                |
+| `zhiyin/lm.py`                                                 | 語言模型（MLX）依前文為候選打分；依詞頻斷詞                             |
+| `zhiyin/char_ngram.py`                                         | PTT 字 n-gram 和兩種 lattice：和語言模型一起排序，補不打聲調時的候選    |
+| `zhiyin/collision_stats.py`                                    | 讀詞庫；只打首注音時的碰撞統計                                          |
+| `zhiyin/llama_lm.py`                                           | 沒有 MLX 時改用 llama.cpp 的語言模型                                    |
+| `zhiyin/progress.py`                                           | 長時間工作的進度檔（`results/progress/*.json`）                         |
+| `ime/server.py`                                                | 排序服務：透過只有本人可存取的 Unix socket 提供 `zhiyin/engine.py`      |
+| `ime/settings.py`、`ime/sync.py`                               | 設定（打字紀錄開關）、在多台 Mac 之間同步個人詞頻                       |
+| `ime/macos/`                                                   | InputMethodKit 前端（Swift）；安裝方式見 [ime/README.md](ime/README.md) |
+| `release/`                                                     | 建置、簽署、公證安裝包（見 [release/README.md](release/README.md)）     |
+| `evals/typing_eval.py`                                         | 逐鍵打字評測：不同設定在同一批題目上的命中率與延遲                      |
+| `evals/context_eval.py`、`personal_eval.py`、`english_eval.py` | 前文、個人詞頻、英文術語的評測                                          |
+| `evals/speed_eval.py`                                          | 排序延遲、第一頁是否與全部精算一致、按反兩鍵的容錯                      |
+| `tools/fetch_data.sh`                                          | 下載詞庫、評測語料和 PTT 文章，建現代詞庫和字 n-gram 表                 |
+| `tools/modern_corpus.py`                                       | 從 PTT 文章建現代詞庫（新詞與詞頻）和字 n-gram 表                       |
+| `tools/quantize_mlx.py`、`tools/quantize_gguf.py`              | 把語言模型存成量化好的 MLX 資料夾、GGUF 檔                              |
+| `tools/proto.py`                                               | 終端機原型，可比較不同選字鍵                                            |
+| `tools/extract_personal.py`                                    | 從本機 Claude 對話紀錄抽出自己打的中文訊息，作為個人語料                |
+| `colab/`                                                       | 在 Colab 的 GPU 上跑評測（見 [colab/README.md](colab/README.md)）       |
 
 `zhiyin/` 不是 Python 套件：每個腳本自己把 `zhiyin/` 加進 `sys.path`，所以都從 repo 根目錄直接執行，例如 `.venv/bin/python evals/typing_eval.py`。建置的產物都在 `build/`（`build/macos/`、`build/dist/`、`build/cache/`），評測輸出和進度檔在 `results/`。
 
