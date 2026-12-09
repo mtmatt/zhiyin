@@ -1,18 +1,18 @@
 #!/bin/bash
-# Packages the signed dist/Zhiyin.app (sign.sh) as dist/Zhiyin-<version>.pkg,
-# signed with the Developer ID Installer identity: it installs the app to
-# /Library/Input Methods/ (not relocatable: macOS looks for input methods
-# there), runs scripts/preinstall and scripts/postinstall, and refuses to
-# install on an Intel Mac or a macOS older than the app's
-# LSMinimumSystemVersion.
+# Packages the signed build/dist/Zhiyin.app (sign.sh) as
+# build/dist/Zhiyin-<version>.pkg, signed with the Developer ID Installer
+# identity: it installs the app to /Library/Input Methods/ (not relocatable:
+# macOS looks for input methods there), runs scripts/preinstall and
+# scripts/postinstall, and refuses to install on an Intel Mac or a macOS
+# older than the app's LSMinimumSystemVersion.
 #
-# Usage: release/pkg.sh [APP]   (default: dist/Zhiyin.app)
+# Usage: release/pkg.sh [APP]   (default: build/dist/Zhiyin.app)
 # INSTALLER_IDENTITY overrides the signing identity.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-APP="${1:-$ROOT/dist/Zhiyin.app}"
+APP="${1:-$ROOT/build/dist/Zhiyin.app}"
 IDENTITY="${INSTALLER_IDENTITY:-Developer ID Installer: ShangJhe Li (B42C376LP8)}"
 PKG_ID=org.zhiyin.inputmethod.pkg
 
@@ -23,7 +23,7 @@ security find-identity -v | grep -qF "\"$IDENTITY\"" \
   || die "no valid identity \"$IDENTITY\" in the keychain"
 VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
 MIN_MACOS="$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")"
-OUT="$ROOT/dist/Zhiyin-$VERSION.pkg"
+OUT="$ROOT/build/dist/Zhiyin-$VERSION.pkg"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

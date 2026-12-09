@@ -19,9 +19,9 @@ user has typed it before. The LM scores the top-K by corpus frequency of each
 step plus every word the user has typed before.
 
 Usage:
-  .venv/bin/python personal_eval.py dump --messages data/personal/messages.jsonl \
+  .venv/bin/python evals/personal_eval.py dump --messages data/personal/messages.jsonl \
       --out results/personal_dump.jsonl.gz [lexicon flags]
-  .venv/bin/python personal_eval.py analyze --dump results/personal_dump.jsonl.gz \
+  .venv/bin/python evals/personal_eval.py analyze --dump results/personal_dump.jsonl.gz \
       [lexicon flags]
 """
 
@@ -35,9 +35,11 @@ import os
 import random
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # context_eval, beside this file
 import collision_stats as cs  # noqa: E402
 import context_eval as ce  # noqa: E402
+from lm import ContextLM, make_segmenter, read_messages  # noqa: E402
 from progress import ProgressFile  # noqa: E402
 
 DATA = "data/mcbopomofo"
@@ -56,7 +58,7 @@ def load_lexicon(args):
 def dump(args):
     occ, readings = load_lexicon(args)
     sim = cs.Simulator(readings, occ, args.page)
-    older, newer = ce.read_messages(args.messages, ce.make_segmenter(readings, occ))
+    older, newer = read_messages(args.messages, make_segmenter(readings, occ))
     if args.limit:  # a quick trial: that many messages from each half
         older, newer = older[: args.limit], newer[: args.limit]
     sents = older + newer
@@ -70,7 +72,7 @@ def dump(args):
             for r in readings[word]:
                 extra_index[tuple(s[0] for s in r)].append((word, r))
 
-    lm = ce.ContextLM(args.model, args.chunk, args.mlx_cache_mb)
+    lm = ContextLM(args.model, args.chunk, args.mlx_cache_mb)
     total = ce.count_targets(sents, readings)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with ProgressFile("personal_eval", "personal_eval dump", total, "詞") as progress, gzip.open(

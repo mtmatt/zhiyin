@@ -7,7 +7,7 @@ gguf), from the Qwen/Qwen3-0.6B-Base snapshot:
     python convert_hf_to_gguf.py SNAPSHOT_DIR --outtype f16 \
         --outfile data/models/qwen3-0.6b-base-f16.gguf
 
-Usage: .venv/bin/python ime/quantize_gguf.py [SRC] [DST]
+Usage: .venv/bin/python tools/quantize_gguf.py [SRC] [DST]
 (default: data/models/qwen3-0.6b-base-f16.gguf -> engine.GGUF_MODEL)
 """
 

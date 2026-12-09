@@ -191,7 +191,7 @@ private final class ReplyBox {
 /// user site-packages, not even the script's folder on sys.path, which
 /// server.py adds itself) and writes no bytecode (-B; -I would ignore
 /// PYTHONDONTWRITEBYTECODE): the bundle is read-only and signed.
-/// ZHIYIN_BUNDLED tells engine.py to keep the user's files in
+/// ZHIYIN_BUNDLED tells zhiyin/engine.py to keep the user's files in
 /// ~/Library/Application Support/Zhiyin; the HF_* variables keep the model
 /// libraries off the network.
 struct DaemonCommand {

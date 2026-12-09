@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds, signs, packages and notarizes a release of 知音:
 #   build_app.sh -> sign.sh -> pkg.sh -> notarize.sh
-# leaving dist/Zhiyin-<version>.pkg, then prints the command that would
+# leaving build/dist/Zhiyin-<version>.pkg, then prints the command that would
 # publish it on GitHub (not run: publishing is the maintainer's call).
 #
 # Usage: release/release.sh [VERSION]   (default: release/VERSION)
@@ -10,11 +10,11 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 VERSION="${1:-$(tr -d '[:space:]' < "$HERE/VERSION")}"
-PKG="$ROOT/dist/Zhiyin-$VERSION.pkg"
+PKG="$ROOT/build/dist/Zhiyin-$VERSION.pkg"
 
 "$HERE/build_app.sh" "$VERSION"
-"$HERE/sign.sh" "$ROOT/dist/Zhiyin.app"
-"$HERE/pkg.sh" "$ROOT/dist/Zhiyin.app"
+"$HERE/sign.sh" "$ROOT/build/dist/Zhiyin.app"
+"$HERE/pkg.sh" "$ROOT/build/dist/Zhiyin.app"
 "$HERE/notarize.sh" "$PKG"
 
 SHA="$(shasum -a 256 "$PKG" | awk '{print $1}')"
@@ -28,5 +28,5 @@ commit it was built from and upload the package:
 
   git tag v$VERSION && git push origin v$VERSION
   gh release create v$VERSION "$PKG" --title "知音 $VERSION" \\
-    --notes "Apple silicon, macOS $(plutil -extract LSMinimumSystemVersion raw "$ROOT/dist/Zhiyin.app/Contents/Info.plist") 以上。SHA-256: $SHA"
+    --notes "Apple silicon, macOS $(plutil -extract LSMinimumSystemVersion raw "$ROOT/build/dist/Zhiyin.app/Contents/Info.plist") 以上。SHA-256: $SHA"
 MSG

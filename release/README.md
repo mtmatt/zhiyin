@@ -1,7 +1,7 @@
 # Releasing 知音
 
 A release is a signed, notarized installer package,
-`dist/Zhiyin-<version>.pkg`, for Apple silicon Macs on macOS 14 or later. It
+`build/dist/Zhiyin-<version>.pkg`, for Apple silicon Macs on macOS 14 or later. It
 installs `Zhiyin.app` to `/Library/Input Methods/` with everything it runs:
 its own Python, the packages in `requirements-runtime.txt`, the lexicons, the
 PTT n-gram table and the LM already quantized. It reaches no network.
@@ -31,11 +31,11 @@ Releases are built on the maintainer's Mac, not in CI.
    and `PYTHON_SHA256` to its hash from that release's `SHA256SUMS`. The build
    stops until both are set, and checks the download against the hash.
 4. **uv** (`brew install uv`), which installs the pinned wheels.
-5. **Data**: `scripts/fetch_data.sh` (lexicons, McBopomofo's license, the
+5. **Data**: `tools/fetch_data.sh` (lexicons, McBopomofo's license, the
    PTT tables), then the quantized LM:
 
    ```bash
-   .venv/bin/python ime/quantize_mlx.py
+   .venv/bin/python tools/quantize_mlx.py
    ```
 
    It writes `data/models/qwen3-0.6b-base-mlx-4bit/` on the CPU and checks
@@ -56,7 +56,7 @@ runs the four steps below, each of which can also run alone, and prints the
 
 | Script         | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `build_app.sh` | Builds the Swift binary (arm64, `-O`) and assembles `dist/Zhiyin.app`: Info.plist without `ZhiyinServerCommand` and with the version, Python with the pinned wheels (pruned, bytecode precompiled), the engine, the data, the licenses, `uninstall.sh`. Fails if a wheel or binary needs a newer macOS than `MIN_MACOS` (default 14.0; mlx has no macOS 13 wheels), if anything installed is not pinned, or if any file of `data/personal/` ended up inside. Ends with an import smoke test of the bundled engine (CPU only). |
+| `build_app.sh` | Builds the Swift binary (arm64, `-O`) and assembles `build/dist/Zhiyin.app`: Info.plist without `ZhiyinServerCommand` and with the version, Python with the pinned wheels (pruned, bytecode precompiled; the download and the wheels cached in `build/cache/`), the engine, the data, the licenses, `uninstall.sh`. Fails if a wheel or binary needs a newer macOS than `MIN_MACOS` (default 14.0; mlx has no macOS 13 wheels), if anything installed is not pinned, or if any file of `data/personal/` ended up inside. Ends with a smoke test of the bundled engine and of `ime/server.py`, `sync.py` and `settings.py` starting (CPU only). |
 | `sign.sh`      | Signs every Mach-O file inside the app, deepest first, then the app: Developer ID Application, hardened runtime, secure timestamp; the Python executable with `python.entitlements` (see the comments there). Verifies with `codesign --verify --deep --strict`.                                                                                                                                                                                                                                                              |
 | `pkg.sh`       | `pkgbuild` (not relocatable, to `/Library/Input Methods`, with `scripts/preinstall` and `scripts/postinstall`), then `productbuild` with arm64 and the minimum macOS required, signed with Developer ID Installer.                                                                                                                                                                                                                                                                                                            |
 | `notarize.sh`  | `notarytool submit --wait` with the `zhiyin-notary` profile (printing Apple's log if rejected), `stapler staple`, `spctl -a -t install`.                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -115,13 +115,13 @@ setup again.
 
 ## Runtime layout
 
-| Path in `Zhiyin.app/Contents/` | What                                                                                                                                                                                    |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MacOS/Zhiyin`                 | The input method. `--register`, `--unregister`, `--run-daemon` run the installer's, the uninstaller's and the login agent's jobs instead (`ime/macos/Setup.swift`).                     |
-| `Resources/python/`            | CPython 3.12 and the runtime packages. Started as `python3 -I -B engine/ime/server.py`, with `ZHIYIN_BUNDLED=1`, `ZHIYIN_DATA=Resources/data` and `HF_HUB_OFFLINE=1`.                   |
-| `Resources/engine/`            | `engine.py`, `context_eval.py`, `char_ngram.py`, `collision_stats.py`, `progress.py`, `ime/server.py`, `ime/sync.py`, `ime/settings.py`, and the `BUNDLED` mark (see `engine.BUNDLED`). |
-| `Resources/data/`              | McBopomofo, the PTT lexicon, counts and n-gram table, `models/qwen3-0.6b-base-mlx-4bit/`.                                                                                               |
-| `Resources/org.zhiyin.engine.app.plist` | The login agent, which postinstall copies to `/Library/LaunchAgents/`. |
+| Path in `Zhiyin.app/Contents/`          | What                                                                                                                                                                                    |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MacOS/Zhiyin`                          | The input method. `--register`, `--unregister`, `--run-daemon` run the installer's, the uninstaller's and the login agent's jobs instead (`ime/macos/Setup.swift`).                     |
+| `Resources/python/`                     | CPython 3.12 and the runtime packages. Started as `python3 -I -B engine/ime/server.py`, with `ZHIYIN_BUNDLED=1`, `ZHIYIN_DATA=Resources/data` and `HF_HUB_OFFLINE=1`.                   |
+| `Resources/engine/`                     | The checkout's layout: `zhiyin/engine.py`, `zhiyin/lm.py`, `zhiyin/char_ngram.py`, `zhiyin/collision_stats.py`, `ime/server.py`, `ime/sync.py`, `ime/settings.py`, and the `BUNDLED` mark beside `zhiyin/` (see `engine.BUNDLED`). |
+| `Resources/data/`                       | McBopomofo, the PTT lexicon, counts and n-gram table, `models/qwen3-0.6b-base-mlx-4bit/`.                                                                                               |
+| `Resources/org.zhiyin.engine.app.plist` | The login agent, which postinstall copies to `/Library/LaunchAgents/`.                                                                                                                  |
 
 The user's own files stay in `~/Library/Application Support/Zhiyin/`:
 `model.json` (learned counts), `config.json` (settings), `server.log`, the

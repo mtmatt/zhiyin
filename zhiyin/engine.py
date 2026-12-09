@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Candidate engine for abbreviated Zhuyin input, as measured in personal_eval.py.
+"""Candidate engine for abbreviated Zhuyin input, as measured in evals/personal_eval.py.
 
 The user types (Dachen keyboard) each character as its first Zhuyin symbol
 followed by any of its remaining symbols in order: the first symbol only, the
@@ -12,7 +12,7 @@ its first symbol: see PREFIX_LATTICE), ranked by
 
     P = 0.7·P_lm(w | text so far) + 0.1·P_personal(w) + 0.2·P_personal(w | previous word)
 
-(the cache-LM mixture that won in personal_eval.py). Only the top-K by
+(the cache-LM mixture that won in evals/personal_eval.py). Only the top-K by
 personal/corpus frequency plus every word the user has typed before are scored
 by the LM; the rest follow by corpus frequency. P_lm of a Chinese word is
 first adjusted by a character n-gram of Taiwanese writing, by how common the
@@ -24,7 +24,7 @@ the LM can re-rank the first few by it (RIGHT_NGRAM_WEIGHT, RIGHT_LM_TOP).
 Every commit updates the personal counts, which are saved as JSON.
 
 Self-test (correctness and latency, no UI):
-  .venv/bin/python engine.py --selftest 200
+  .venv/bin/python zhiyin/engine.py --selftest 200
 """
 
 import argparse
@@ -45,30 +45,34 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import char_ngram  # noqa: E402
 import collision_stats as cs  # noqa: E402
-import context_eval as ce  # noqa: E402
+from lm import ContextLM, make_segmenter, read_messages  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The folder holding this one (zhiyin/) and ime/: the checkout, or the app's
+# Contents/Resources/engine.
+ROOT = os.path.dirname(HERE)
 # Two ways to run: from this checkout (a "repo run", the developer's setup),
-# or from the installed app (a "bundled run": release/build_app.sh copies the
-# Python files to Zhiyin.app/Contents/Resources/engine and the data they read
-# to Contents/Resources/data, both read-only and signed). A bundled run is
-# one with ZHIYIN_BUNDLED=1 in the environment (the app and its login agent
-# set it) or with the BUNDLED_MARK file that build_app.sh writes beside this
-# file (so the bundled ime/sync.py works when run by hand). It keeps the
-# user's own files in SUPPORT instead of data/personal/.
-BUNDLED_MARK = os.path.join(HERE, "BUNDLED")
+# or from the installed app (a "bundled run": release/build_app.sh copies
+# zhiyin/ and ime/'s Python files to Zhiyin.app/Contents/Resources/engine and
+# the data they read to Contents/Resources/data, both read-only and signed).
+# A bundled run is one with ZHIYIN_BUNDLED=1 in the environment (the app and
+# its login agent set it) or with the BUNDLED_MARK file that build_app.sh
+# writes in ROOT, beside zhiyin/ (so the bundled ime/sync.py works when run
+# by hand). It keeps the user's own files in SUPPORT instead of
+# data/personal/.
+BUNDLED_MARK = os.path.join(ROOT, "BUNDLED")
 BUNDLED = os.environ.get("ZHIYIN_BUNDLED") == "1" or os.path.exists(BUNDLED_MARK)
 # Where the read-only data lives (lexicons, the n-gram table, the LM):
-# ZHIYIN_DATA if set, else data/ beside this file; in the app, data/ beside
-# its folder (Resources/data beside Resources/engine). A checkout never
-# looks one folder up: a sibling data/ there is someone else's.
+# ZHIYIN_DATA if set, else the checkout's data/; in the app, data/ beside
+# ROOT (Resources/data beside Resources/engine). A checkout never looks
+# above ROOT: a sibling data/ there is someone else's.
 DATA = os.environ.get("ZHIYIN_DATA") or (
-    os.path.join(os.path.dirname(HERE), "data")
-    if BUNDLED and not os.path.isdir(os.path.join(HERE, "data"))
-    else os.path.join(HERE, "data")
+    os.path.join(os.path.dirname(ROOT), "data")
+    if BUNDLED and not os.path.isdir(os.path.join(ROOT, "data"))
+    else os.path.join(ROOT, "data")
 )
 LEXICON = os.path.join(DATA, "mcbopomofo")
-# Words and counts from modern writing (modern_corpus.py build), merged with
+# Words and counts from modern writing (tools/modern_corpus.py build), merged with
 # McBopomofo's when present: its words, and its counts scaled to the same
 # total times MODERN_WEIGHT added to McBopomofo's.
 MODERN = os.path.join(DATA, "corpora", "ptt")
@@ -80,7 +84,7 @@ CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "...", "log": ...}
 # The user's own files, unless sync moves the counts (storage()): the
 # checkout's data/personal/ for a repo run (never under ZHIYIN_DATA, which
 # may point at a copy of the public data only), SUPPORT for a bundled run.
-PERSONAL_DIR = SUPPORT if BUNDLED else os.path.join(HERE, "data", "personal")
+PERSONAL_DIR = SUPPORT if BUNDLED else os.path.join(ROOT, "data", "personal")
 PERSONAL = os.path.join(PERSONAL_DIR, "model.json")
 MESSAGES = os.path.join(PERSONAL_DIR, "messages.jsonl")
 # The typing log (ime/server.py, ime/log_report.py), written only when turned
@@ -278,7 +282,7 @@ LM_KEEP = 8  # joined texts it offers per split
 # throughout (abbreviated input, or a syllable not finished yet), these
 # instead (None: LM_BEAM, LM_KEEP); for keys typed in full a wider beam only
 # costs time, on the splits that misread them (ㄨㄛ|ㄇ|ㄣ for ㄨㄛㄇㄣ). Of the
-# targets that typing_eval.py's abbreviated styles never offered (seed 1), a
+# targets that evals/typing_eval.py's abbreviated styles never offered (seed 1), a
 # fifth were cut by the beam of 8. At 16 (seed 1, 150 cases per set), its
 # styles first, lastfull and mixedT gained 1.2 points of top-1 (24 cases
 # fixed, 5 broken), but a keystroke of abbreviated input took 35-40 ms more
@@ -324,7 +328,7 @@ TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it 
 # (VARIANT_CLASSES), and by the reading prior below; for Zhuyin typed
 # without tones, also by a model of how the keys were typed, and the best
 # texts the n-gram reads the keys as (its lattices) join the candidates.
-# Top-1 in typing_eval.py (seed 0, 300 cases per set), configs base /
+# Top-1 in evals/typing_eval.py (seed 0, 300 cases per set), configs base /
 # lexicon -> the n-gram's first version (whole-syllable lattice only):
 #             typed in full, no tones    with tones
 #   messages  81.0 / 80.3 -> 89.0%       89.7 / 89.7 -> 93.3%
@@ -341,7 +345,7 @@ NGRAM_PER_SYLLABLE = 40  # characters it tries per syllable, commonest in PTT fi
 # whole syllable or its first symbol, scored by the n-gram and the typing
 # model's per-character terms (CHAR_WHOLE). Abbreviated input is rarely one
 # lexicon word, and the joins (_compose, _lm_compose) follow a few splits by
-# frequency or the LM: in typing_eval.py's styles first, lastfull and
+# frequency or the LM: in evals/typing_eval.py's styles first, lastfull and
 # mixedT (seed 1), the target was no candidate at all for 30-55% of cases,
 # and this lattice offers a quarter of those. Its best texts join the
 # candidates: PREFIX_NBEST for abbreviated keys (that no split reads as whole
@@ -404,7 +408,7 @@ ALIGNMENT_MEMO_LIMIT = 50000  # (word, typed keys) pairs whose alignment is reme
 # The readings a character has on its own, where its use in words points
 # elsewhere: the prior gives each of them 0, every other reading
 # log(STANDALONE_OTHER_SHARE). The first is its commonest on its own, the
-# one typing_eval.py's typist types. Three kinds belong here: particles (的
+# one evals/typing_eval.py's typist types. Three kinds belong here: particles (的
 # alone is ㄉㄜ˙, though 目的 has ㄉㄧˋ; 了 is ㄌㄜ˙, though 了解 has
 # ㄌㄧㄠˇ); characters whose reading alone differs from their commonest in
 # words (爪 is ㄓㄨㄚˇ alone, ㄓㄠˇ in most of its words, 爪牙); and a
@@ -899,7 +903,7 @@ class PersonalModel:
 
     def bootstrap(self, messages_path, readings, occ):
         """Seed the counts from the user's past messages (segmented by the lexicon)."""
-        older, newer = ce.read_messages(messages_path, ce.make_segmenter(readings, occ))
+        older, newer = read_messages(messages_path, make_segmenter(readings, occ))
         for sent in older + newer:
             prev = None
             for form, _ in sent:
@@ -913,7 +917,7 @@ class PersonalModel:
 GGUF_MODEL = os.path.join(DATA, "models", "qwen3-0.6b-base-q4_k_m.gguf")
 LM_ID = "Qwen/Qwen3-0.6B-Base"
 # The same LM saved already quantized to QUANTIZE_BITS for MLX by
-# ime/quantize_mlx.py (weights identical to quantizing at load time); the
+# tools/quantize_mlx.py (weights identical to quantizing at load time); the
 # release ships it, so the installed app never reaches the network.
 MLX_MODEL = os.path.join(DATA, "models", "qwen3-0.6b-base-mlx-4bit")
 
@@ -959,15 +963,15 @@ def load_lm(model_id=LM_ID, mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS, backe
     hub.HF_HUB_OFFLINE = True  # read at import time; set it for this process too
     if model_id == LM_ID and quantize_bits == QUANTIZE_BITS and os.path.isdir(MLX_MODEL):
         # Saved quantized: ContextLM sees QuantizedLinear layers and leaves them.
-        return ce.ContextLM(MLX_MODEL, 64, mlx_cache_mb, quantize_bits=quantize_bits)
+        return ContextLM(MLX_MODEL, 64, mlx_cache_mb, quantize_bits=quantize_bits)
     try:
-        return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
+        return ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
     except LocalEntryNotFoundError:  # not in the cache: fetch it once
         if BUNDLED:  # the app promises no network: a missing model is a broken install
             raise FileNotFoundError(f"{MLX_MODEL} is missing; reinstall 知音") from None
         os.environ.pop("HF_HUB_OFFLINE", None)
         hub.HF_HUB_OFFLINE = False
-        return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
+        return ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
 
 
 def load_lexicon(modern_weight=None):
@@ -1156,7 +1160,7 @@ class Engine:
         # learned whole and indexed like lexicon words: phrase -> (pieces,
         # readings). Seeded from the personal counts.
         self._phrases = {}
-        self._segment = ce.make_segmenter(self.readings, self.occ)
+        self._segment = make_segmenter(self.readings, self.occ)
         self.index_learned_phrases()
         # Terms counted when typed, with the commit number they were typed at,
         # whose occurrence the text before the cursor has not shown yet: that
@@ -2531,7 +2535,7 @@ def selftest(n_words, use_lm):
     """Type the newest messages word by word; report top-1 rate and latency."""
     personal = PersonalModel(os.devnull + ".none")  # start empty: no leakage
     engine = Engine(personal, use_lm=use_lm)
-    older, newer = ce.read_messages(MESSAGES, ce.make_segmenter(engine.readings, engine.occ))
+    older, newer = read_messages(MESSAGES, make_segmenter(engine.readings, engine.occ))
     for sent in older:  # learn the older half, then type the newer half
         prev = None
         for form, _ in sent:

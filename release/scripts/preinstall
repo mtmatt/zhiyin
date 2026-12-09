@@ -15,8 +15,10 @@
 #    ~/Library/Input Methods/. The checkout, its data and
 #    ~/Library/Application Support/Zhiyin are left alone.
 #    It also unloads the release app's own login agent for that user.
-# 3. Removes the previous release app, so no file of an older version (an
-#    old Python package's module) outlives the upgrade.
+# The previous release app is left in place: the package replaces it as a
+# whole (BundleOverwriteAction "upgrade" in release/pkg.sh deletes files the
+# new version lacks), and deleting it here made macOS drop 知音 from the
+# input sources after postinstall had found it enabled.
 set -u
 APP="/Library/Input Methods/Zhiyin.app"
 log() { echo "Zhiyin preinstall: $*"; }
@@ -92,7 +94,4 @@ case "$USER_NAME" in
     ;;
 esac
 
-if [ -d "$APP" ]; then
-  rm -rf "$APP" && log "removed the previous $APP"
-fi
 exit 0

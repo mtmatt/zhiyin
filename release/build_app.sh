@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assembles the release build of 知音, dist/Zhiyin.app (unsigned: sign.sh
+# Assembles the release build of 知音, build/dist/Zhiyin.app (unsigned: sign.sh
 # signs it), for Apple silicon and macOS MIN_MACOS or later:
 #
 #   Contents/MacOS/Zhiyin              the input method (Swift, -O, arm64)
@@ -12,8 +12,9 @@
 #   Contents/Resources/org.zhiyin.engine.app.plist
 #                                      the login agent, which postinstall
 #                                      puts in /Library/LaunchAgents
-#   Contents/Resources/engine/         engine.py and the modules it imports,
-#                                      ime/server.py, sync.py, settings.py
+#   Contents/Resources/engine/         zhiyin/engine.py and the modules it
+#                                      imports, ime/server.py, sync.py,
+#                                      settings.py, and the BUNDLED mark
 #   Contents/Resources/data/           the lexicons, the PTT n-gram table and
 #                                      the LM already quantized (MLX)
 #   Contents/Resources/                LICENSE, THIRD_PARTY_NOTICES.md,
@@ -23,17 +24,17 @@
 #
 # Usage: release/build_app.sh [VERSION]   (default: release/VERSION)
 # Needs: Xcode's swiftc, uv, network for the first download of Python and
-# of the wheels (both cached in release/cache/), and the quantized model
-# (ime/quantize_mlx.py).
+# of the wheels (both cached in build/cache/), and the quantized model
+# (tools/quantize_mlx.py).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 VERSION="${1:-$(tr -d '[:space:]' < "$HERE/VERSION")}"
 MIN_MACOS="${MIN_MACOS:-14.0}"  # mlx publishes wheels for macOS 14 and later
-DIST="$ROOT/dist"
+DIST="$ROOT/build/dist"
 APP="$DIST/Zhiyin.app"
-CACHE="$HERE/cache"
+CACHE="$ROOT/build/cache"
 RES="$APP/Contents/Resources"
 
 # CPython for the app: a python-build-standalone "install_only_stripped"
@@ -44,7 +45,7 @@ RES="$APP/Contents/Resources"
 PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only_stripped.tar.gz"  # e.g. .../releases/download/<tag>/cpython-3.12.<n>+<tag>-aarch64-apple-darwin-install_only_stripped.tar.gz
 PYTHON_SHA256="141b69743c3d14686cce46e5264152f8f906ae31d41b2d8e2987542606ce24c9"
 
-# The LM folder ime/quantize_mlx.py writes (engine.MLX_MODEL).
+# The LM folder tools/quantize_mlx.py writes (engine.MLX_MODEL).
 MLX_MODEL_NAME=qwen3-0.6b-base-mlx-4bit
 
 die() { echo "build_app.sh: $*" >&2; exit 1; }
@@ -58,7 +59,7 @@ command -v uv >/dev/null || die "uv is needed (https://docs.astral.sh/uv/)"
 
 # The data the engine reads at run time (engine.LEXICON, engine.MODERN,
 # engine.NGRAM, engine.MLX_MODEL); not new_words.tsv, ngrams.pkl or the
-# posts, which only modern_corpus.py and the evaluations read.
+# posts, which only tools/modern_corpus.py and the evaluations read.
 DATA_FILES=(
   mcbopomofo/BPMFBase.txt
   mcbopomofo/BPMFMappings.txt
@@ -68,12 +69,12 @@ DATA_FILES=(
   corpora/ptt/char3.pkl
 )
 for f in "${DATA_FILES[@]}"; do
-  [ -f "$ROOT/data/$f" ] || die "data/$f is missing: run scripts/fetch_data.sh"
+  [ -f "$ROOT/data/$f" ] || die "data/$f is missing: run tools/fetch_data.sh"
 done
 [ -f "$ROOT/data/mcbopomofo/LICENSE.txt" ] \
-  || die "data/mcbopomofo/LICENSE.txt is missing (the lexicon's MIT license must ship with it): run scripts/fetch_data.sh"
+  || die "data/mcbopomofo/LICENSE.txt is missing (the lexicon's MIT license must ship with it): run tools/fetch_data.sh"
 [ -f "$ROOT/data/models/$MLX_MODEL_NAME/config.json" ] \
-  || die "data/models/$MLX_MODEL_NAME is missing: run .venv/bin/python ime/quantize_mlx.py"
+  || die "data/models/$MLX_MODEL_NAME is missing: run .venv/bin/python tools/quantize_mlx.py"
 [ -f "$ROOT/data/models/$MLX_MODEL_NAME/LICENSE" ] \
   || die "data/models/$MLX_MODEL_NAME/LICENSE is missing: the model's license must ship with it"
 
@@ -157,19 +158,24 @@ find "$STDLIB" -type d \( -name tests -o -name test \) -prune -exec rm -rf {} +
 find "$RES/python" \( -name __pycache__ -type d -prune -exec rm -rf {} + \) -o \( -name '*.py[co]' -delete \)
 
 # --- The engine --------------------------------------------------------------
-# engine.py imports char_ngram, collision_stats and context_eval (which
-# imports progress) at load; llama_lm only for the llama.cpp backend, which
-# the app does not use.
+# The checkout's layout, so each script finds the others as it does there:
+# engine/zhiyin/ holds zhiyin/engine.py and what it imports at load
+# (char_ngram, collision_stats, lm; llama_lm only for the llama.cpp backend,
+# which the app does not use), and engine/ime/ the daemon and the user's
+# tools, which put ../zhiyin on sys.path. The app runs engine/ime/server.py
+# (DaemonCommand in ime/macos/EngineClient.swift; the installer and the
+# uninstaller stop it by that path).
 ENGINE="$RES/engine"
-mkdir -p "$ENGINE/ime"
-for f in engine.py context_eval.py collision_stats.py char_ngram.py progress.py; do
-  cp "$ROOT/$f" "$ENGINE/"
+mkdir -p "$ENGINE/zhiyin" "$ENGINE/ime"
+for f in engine.py lm.py collision_stats.py char_ngram.py; do
+  cp "$ROOT/zhiyin/$f" "$ENGINE/zhiyin/"
 done
 for f in server.py sync.py settings.py; do
   cp "$ROOT/ime/$f" "$ENGINE/ime/"
 done
-# engine.BUNDLED_MARK: the user's files in Application Support even when
-# these scripts are run by hand, without the app's environment.
+# engine.BUNDLED_MARK (engine/BUNDLED, beside zhiyin/): the user's files in
+# Application Support even when these scripts are run by hand, without the
+# app's environment.
 echo "Zhiyin $VERSION" > "$ENGINE/BUNDLED"
 
 # Bytecode, compiled now: the bundle is read-only (the app runs python -B),
@@ -223,13 +229,15 @@ while IFS= read -r -d '' f; do
 done < <(find "$APP" -type f -print0)
 
 # Smoke test, on the CPU, in an empty home folder: the engine and the model
-# libraries import from the bundle alone (no model is loaded).
+# libraries import from the bundle alone (no model is loaded); the BUNDLED
+# mark alone, without ZHIYIN_BUNDLED and ZHIYIN_DATA, makes a bundled run
+# reading Resources/data; and the scripts in engine/ime/ find engine/zhiyin/.
 SMOKE_HOME="$WORK/home"
 mkdir -p "$SMOKE_HOME"
 env -i HOME="$SMOKE_HOME" ZHIYIN_BUNDLED=1 ZHIYIN_DATA="$RES/data" HF_HUB_OFFLINE=1 \
   "$PY" -I -B -c "
 import os, sys
-sys.path.insert(0, '$ENGINE')
+sys.path.insert(0, '$ENGINE/zhiyin')
 import engine, mlx.core, mlx_lm, transformers  # noqa
 assert engine.BUNDLED and engine.DATA == '$RES/data', engine.DATA
 assert engine.PERSONAL.startswith('$SMOKE_HOME/'), engine.PERSONAL
@@ -237,6 +245,17 @@ assert engine.log_path() is None
 assert os.path.isdir(engine.MLX_MODEL) and os.path.exists(engine.NGRAM)
 print('smoke test: engine', engine.DATA, '| mlx', mlx.core.__version__)
 "
+env -i HOME="$SMOKE_HOME" "$PY" -I -B -c "
+import os, sys
+sys.path.insert(0, '$ENGINE/zhiyin')
+import engine
+assert engine.BUNDLED and os.path.samefile(engine.DATA, '$RES/data'), engine.DATA
+print('smoke test: the BUNDLED mark alone makes a bundled run')
+"
+for f in server.py sync.py settings.py; do
+  env -i HOME="$SMOKE_HOME" "$PY" -I -B "$ENGINE/ime/$f" --help >/dev/null \
+    || die "the bundled ime/$f does not start"
+done
 xattr -cr "$APP"
 du -sh "$APP"
 echo "built $APP (unsigned; next: release/sign.sh)"

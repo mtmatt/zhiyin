@@ -2,7 +2,7 @@
 """Run typing_eval workers for a grid of settings, several at once, and sum
 up their outputs: what colab/right_context_eval.ipynb runs on Colab.
 
-Each run is one `typing_eval.py --worker` process with its own --override,
+Each run is one `evals/typing_eval.py --worker` process with its own --override,
 writing OUT_DIR/<name>.json (its log in OUT_DIR/logs/<name>.log). A run
 whose output already exists is skipped, so after Colab drops the runtime
 the same call picks up where it stopped; but only when the output records
@@ -33,8 +33,8 @@ import subprocess
 import sys
 import time
 
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, HERE)
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the checkout (or the bundle)
+sys.path.insert(0, os.path.join(HERE, "evals"))
 import typing_eval as te  # noqa: E402
 
 BASELINE = "top0"
@@ -43,6 +43,8 @@ STYLES = ("full", "first", "butlast")
 # (0.4 GB), KV cache for llama_lm.N_CTX, the compute buffer for MAX_SEQ
 # outputs (0.55 GB) and the CUDA context; rounded up.
 GB_PER_RUN = 2.5
+# The folders whose Python files decide a run's results (code_digest).
+CODE_DIRS = ("zhiyin", "evals", "tools")
 
 
 def run_name(top, weight):
@@ -63,11 +65,12 @@ def grid(tops, weights, const=None):
 
 def code_digest():
     """SHA-256 of what decides a run's results besides its settings: the
-    repository's Python files and, in a bundle, BUNDLE.json's record of the
-    data files."""
+    Python files of zhiyin/, evals/ and tools/ and, in a bundle,
+    BUNDLE.json's record of the data files."""
     h = hashlib.sha256()
-    for path in sorted(glob.glob(os.path.join(HERE, "*.py"))):
-        h.update(os.path.basename(path).encode() + b"\0")
+    paths = [path for folder in CODE_DIRS for path in glob.glob(os.path.join(HERE, folder, "*.py"))]
+    for path in sorted(paths):
+        h.update(os.path.relpath(path, HERE).encode() + b"\0")
         with open(path, "rb") as f:
             h.update(f.read())
     manifest = os.path.join(HERE, "BUNDLE.json")
@@ -116,7 +119,7 @@ def default_parallel(n_runs):
 
 def worker_command(name, override, out_dir, sets, styles, cases, seed, config="new", backend="llama", gguf=None,
                    edit=True):
-    cmd = [sys.executable, os.path.join(HERE, "typing_eval.py"), "--worker", config,
+    cmd = [sys.executable, os.path.join(HERE, "evals", "typing_eval.py"), "--worker", config,
            "--out", os.path.join(out_dir, f"{name}.json.partial"),
            "--sets", ",".join(sets), "--styles", ",".join(styles),
            "--cases", str(cases), "--seed", str(seed),

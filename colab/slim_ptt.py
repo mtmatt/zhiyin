@@ -29,7 +29,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "zhiyin"))
+sys.path.insert(0, os.path.join(HERE, "tools"))
+sys.path.insert(0, os.path.join(HERE, "evals"))
 import modern_corpus as mc  # noqa: E402
 import typing_eval as te  # noqa: E402
 

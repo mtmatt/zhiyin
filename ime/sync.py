@@ -33,7 +33,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
 import engine as eg  # noqa: E402
 
 LOCK = os.path.join(eg.SUPPORT, "engine.sock.lock")  # held by ime/server.py, with its pid

@@ -7,9 +7,9 @@
             by tabs, and data/corpora/ptt/test.jsonl, one held-out post per
             line as {"year", "title", "body"}: its text with URLs removed,
             otherwise as written (the dataset has spaces for line breaks), so
-            typing_eval.py can type a clause after the real text before it.
+            evals/typing_eval.py can type a clause after the real text before it.
             Posts are held out, not text: reposts, templates and quotes put
-            one passage on both sides. typing_eval.py leaves a clause out
+            one passage on both sides. evals/typing_eval.py leaves a clause out
             of its cases when train.txt has it between the same two
             clauses, or next to the same clause on one side NEIGHBOUR_MIN
             times or more (a template's fields, lists, boards' logs).
@@ -36,12 +36,12 @@
             char_ngram.TABLE_NAME in data/corpora/ptt (a pickled dict,
             string -> count).
 
-Usage: .venv/bin/python modern_corpus.py prepare|ngrams|discover|build|chartable
+Usage: .venv/bin/python tools/modern_corpus.py prepare|ngrams|discover|build|chartable
            [--processes N]
 
 ngrams and build run their shards in up to N processes at once (default:
 default_processes(), from the machine's memory); N does not change what they
-write. scripts/fetch_data.sh runs the five steps, skipping those whose
+write. tools/fetch_data.sh runs the five steps, skipping those whose
 outputs are newer than their inputs.
 """
 
@@ -56,13 +56,13 @@ import pickle
 import re
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the checkout
+sys.path.insert(0, os.path.join(ROOT, "zhiyin"))
 import char_ngram  # noqa: E402
 import collision_stats as cs  # noqa: E402
-import context_eval as ce  # noqa: E402
+from lm import make_segmenter  # noqa: E402
 
-PTT = os.path.join(HERE, "data", "corpora", "ptt")
+PTT = os.path.join(ROOT, "data", "corpora", "ptt")
 
 URL = re.compile(r"(?:https?://|www\.)\S+")
 # What counts as Chinese here (CJK Unified Ideographs and Extension A): one
@@ -256,7 +256,7 @@ def discover(min_entropy=1.5):
 
 def _lexicon():
     """McBopomofo's lexicon: word -> readings, and word -> count."""
-    lex = os.path.join(HERE, "data", "mcbopomofo")
+    lex = os.path.join(ROOT, "data", "mcbopomofo")
     readings = cs.load_readings(os.path.join(lex, "BPMFMappings.txt"), os.path.join(lex, "BPMFBase.txt"))
     occ = cs.load_occ(os.path.join(lex, "phrase.occ"))
     return readings, occ
@@ -343,7 +343,7 @@ def build(processes):
     readings, occ = _lexicon()
     with open(os.path.join(PTT, "new_words.tsv"), encoding="utf-8") as f:
         new = [line.split("\t")[0] for line in f]
-    new_readings = new_word_readings(new, readings, occ, ce.make_segmenter(readings, occ))
+    new_readings = new_word_readings(new, readings, occ, make_segmenter(readings, occ))
     with open(os.path.join(PTT, "ngrams.pkl"), "rb") as f:
         g = pickle.load(f)
     # Segmentation weights: the n-gram count of each lexicon or new word

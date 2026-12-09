@@ -1,18 +1,22 @@
 # Personal data: messages, personal counts, typing logs. Never commit.
 data/personal/
 
-# Downloaded third-party data (see scripts/fetch_data.sh)
+# Downloaded third-party data (see tools/fetch_data.sh)
 data/
 
-# Evaluation outputs: some quote personal messages
+# Evaluation outputs (some quote personal messages) and jobs' progress
+# files (results/progress/)
 results/
 
-# Local state and builds
+# Local state
 .venv/
-.progress/
 __pycache__/
+# Builds and their downloads: build/macos/ (ime/macos/build.sh),
+# build/dist/ and build/cache/ (release/build_app.sh)
+build/
+# Where builds went before build/
+.progress/
 ime/macos/build/
-# Release builds (release/build_app.sh) and their downloads
 dist/
 release/cache/
 .DS_Store

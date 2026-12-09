@@ -9,10 +9,10 @@
 # which asks for an app-specific password (appleid.apple.com → Sign-In and
 # Security → App-Specific Passwords). Nothing secret is in this repository.
 #
-# Usage: release/notarize.sh dist/Zhiyin-<version>.pkg
+# Usage: release/notarize.sh build/dist/Zhiyin-<version>.pkg
 set -euo pipefail
 
-PKG="${1:?usage: release/notarize.sh dist/Zhiyin-<version>.pkg}"
+PKG="${1:?usage: release/notarize.sh build/dist/Zhiyin-<version>.pkg}"
 PROFILE="${NOTARY_PROFILE:-zhiyin-notary}"
 die() { echo "notarize.sh: $*" >&2; exit 1; }
 [ -f "$PKG" ] || die "$PKG not found"

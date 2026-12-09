@@ -13,7 +13,7 @@ typed word by word with its real preceding text.
    swap tolerance on and off, and checks that correctly typed words rank the
    same either way.
 
-Usage: .venv/bin/python speed_eval.py [--words N]
+Usage: .venv/bin/python evals/speed_eval.py [--words N]
 """
 
 import argparse
@@ -23,10 +23,10 @@ import statistics
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
 import collision_stats as cs  # noqa: E402
-import context_eval as ce  # noqa: E402
 import engine as eg  # noqa: E402
+from lm import make_segmenter, read_messages  # noqa: E402
 from progress import ProgressFile  # noqa: E402
 
 
@@ -47,7 +47,7 @@ def main():
 
     personal = eg.PersonalModel(os.devnull + ".none")  # never saved
     engine = eg.Engine(personal)
-    older, newer = ce.read_messages(eg.MESSAGES, ce.make_segmenter(engine.readings, engine.occ))
+    older, newer = read_messages(eg.MESSAGES, make_segmenter(engine.readings, engine.occ))
     for sent in older:
         prev = None
         for form, _ in sent:

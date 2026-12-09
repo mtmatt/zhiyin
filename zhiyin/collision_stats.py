@@ -16,7 +16,7 @@ Any file with "<phrase> <count>" lines can replace phrase.occ, e.g. counts
 built from your own writing.
 
 Usage:
-  python3 -I collision_stats.py --mappings BPMFMappings.txt \
+  python3 -I zhiyin/collision_stats.py --mappings BPMFMappings.txt \
       --base BPMFBase.txt --occ phrase.occ [--worst 20] [--page 9]
 """
 
@@ -43,7 +43,7 @@ def normalize_syllable(token):
 
     The first tone, unmarked in McBopomofo's data, gets TONE1; a syllable
     that already ends in TONE1 (one normalized before, as in the lexicon
-    modern_corpus.py writes) comes back unchanged.
+    tools/modern_corpus.py writes) comes back unchanged.
     """
     if token.startswith("˙"):  # neutral tone is sometimes written first
         token = token[1:] + "˙"

@@ -4,7 +4,7 @@
 The daemon otherwise loads Qwen/Qwen3-0.6B-Base from the Hugging Face cache
 (downloading it once) and quantizes it to engine.QUANTIZE_BITS bits on every
 start. This does that once, through the same function
-(context_eval.load_mlx_model: mlx_lm.load, then nn.quantize with group size
+(lm.load_mlx_model: mlx_lm.load, then nn.quantize with group size
 64 and the default predicate, every Linear and Embedding layer), and saves
 the result to engine.MLX_MODEL with mlx_lm's save_model and save_config
 ("quantization": {"group_size": 64, "bits": 4} in config.json, so
@@ -24,7 +24,7 @@ with what the daemon makes on the GPU today.
 The first run downloads the model (about 1.2 GB) if the Hugging Face cache
 lacks it; nothing else uses the network.
 
-Usage: .venv/bin/python ime/quantize_mlx.py [--out DIR] [--device cpu|gpu] [--verify] [--force]
+Usage: .venv/bin/python tools/quantize_mlx.py [--out DIR] [--device cpu|gpu] [--verify] [--force]
 """
 
 import argparse
@@ -32,9 +32,9 @@ import os
 import shutil
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import context_eval as ce  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
 import engine as eg  # noqa: E402
+from lm import load_mlx_model  # noqa: E402
 
 GROUP_SIZE = 64  # ContextLM's default, which engine.load_lm keeps
 # Copied unchanged from the snapshot: the tokenizer as mlx_lm loads it, the
@@ -63,7 +63,7 @@ def convert(src, out, bits):
     """Quantize `src` (a snapshot folder) as the daemon does and save it to `out`."""
     from mlx_lm.utils import save_config, save_model
 
-    model, _, config = ce.load_mlx_model(src, bits, GROUP_SIZE, return_config=True)
+    model, _, config = load_mlx_model(src, bits, GROUP_SIZE, return_config=True)
     tmp = out + ".tmp"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
@@ -90,8 +90,8 @@ def verify(src, out, bits):
     from mlx.utils import tree_flatten
 
     ok = True
-    runtime, tok_a = ce.load_mlx_model(src, bits, GROUP_SIZE)
-    saved, tok_b = ce.load_mlx_model(out, bits, GROUP_SIZE)  # already quantized: left as is
+    runtime, tok_a = load_mlx_model(src, bits, GROUP_SIZE)
+    saved, tok_b = load_mlx_model(out, bits, GROUP_SIZE)  # already quantized: left as is
 
     def kinds(model):
         return {name: type(m).__name__ for name, m in model.named_modules()

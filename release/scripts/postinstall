@@ -41,6 +41,10 @@ else
   log "the ranking daemon of $USER_NAME starts at the first keystroke"
 fi
 
+# An input method still running is the old version (preinstall stopped it,
+# but macOS may have started it again meanwhile): stop it, and macOS starts
+# the new one when it is next needed.
+pkill -x Zhiyin 2>/dev/null
 launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" "$APP/Contents/MacOS/Zhiyin" --register
 case $? in
   0) log "registered and enabled 知音 for $USER_NAME" ;;

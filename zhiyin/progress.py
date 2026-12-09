@@ -1,4 +1,7 @@
-"""Report a long job's progress as .progress/<name>.json for the job-progress mod.
+"""Report a long job's progress as results/progress/<name>.json for the job-progress mod.
+
+The folder is PROGRESS_DIR if set (colab/run_grid.py gives each worker its
+own), else the checkout's results/progress/, wherever the job runs from.
 
 The file is replaced atomically (temp file + rename), so a reader never sees a
 half-written file. Updates are throttled to one write per `min_interval` s.
@@ -9,10 +12,13 @@ import os
 import tempfile
 import time
 
+# The checkout's results/progress/ (this file is in zhiyin/).
+DEFAULT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "results", "progress")
+
 
 class ProgressFile:
     def __init__(self, name, label, total=0, unit="", directory=None, min_interval=1.0):
-        self.directory = directory or os.environ.get("PROGRESS_DIR", ".progress")
+        self.directory = directory or os.environ.get("PROGRESS_DIR", DEFAULT_DIR)
         self.path = os.path.join(self.directory, f"{name}.json")
         self.state = {
             "label": label,

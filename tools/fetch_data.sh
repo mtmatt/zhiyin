@@ -42,7 +42,7 @@ step() {
   done
   if [ -n "$stale" ]; then
     echo "modern_corpus.py $name"
-    "$ROOT/.venv/bin/python" "$ROOT/modern_corpus.py" "$name"
+    "$ROOT/.venv/bin/python" "$ROOT/tools/modern_corpus.py" "$name"
   else
     echo "modern_corpus.py $name: up to date"
   fi
@@ -66,8 +66,8 @@ fi
 
 P="$ROOT/data/corpora/ptt"
 M="$ROOT/data/mcbopomofo"
-CODE="$ROOT/modern_corpus.py" # an input of every step: a change to it may change any output
-TABLE=$(cd "$ROOT" && .venv/bin/python -c 'import char_ngram; print(char_ngram.TABLE_NAME)')
+CODE="$ROOT/tools/modern_corpus.py" # an input of every step: a change to it may change any output
+TABLE=$(cd "$ROOT/zhiyin" && ../.venv/bin/python -c 'import char_ngram; print(char_ngram.TABLE_NAME)')
 step prepare "$P/train.txt" "$P/test.jsonl" -- "$P/ppt_pretrain.json" "$CODE"
 step ngrams "$P/ngrams.pkl" -- "$P/train.txt" "$CODE"
 step discover "$P/new_words.tsv" -- "$P/ngrams.pkl" "$M/BPMFMappings.txt" "$M/BPMFBase.txt" "$CODE"

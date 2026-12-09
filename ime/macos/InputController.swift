@@ -23,7 +23,7 @@ private let punctuation: [String: String] = [
 ]
 private let pageSize = 4  // more is more to read
 private let maxSymbols = 40  // past this, ranking a word takes most of a second
-private let contextChars = 200  // text before the cursor sent; CLIENT_CONTEXT_CHARS in engine.py
+private let contextChars = 200  // text before the cursor sent; CLIENT_CONTEXT_CHARS in zhiyin/engine.py
 private let shiftDigits = Array("!@#$%^&*(".prefix(pageSize)).map(String.init)
 
 /// The user's choices, from the input menu (both off by default).
@@ -46,7 +46,7 @@ private enum Key {
     static let leftShift: UInt16 = 56, rightShift: UInt16 = 60
 }
 
-/// One per client text view. Keys follow proto.py's AB mode: type Zhuyin
+/// One per client text view. Keys follow tools/proto.py's AB mode: type Zhuyin
 /// (first symbol per character, or more), Enter commits the highlighted
 /// candidate, Shift+1..4 commits the Nth of the page, Tab/↓ and Shift-Tab/↑
 /// move the highlight, →/← turn the page, Esc cancels, Backspace deletes a

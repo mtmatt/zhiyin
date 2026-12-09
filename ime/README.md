@@ -36,7 +36,7 @@ exists, remove it with its `Contents/Resources/uninstall.sh` before installing
 from this checkout; `ime/agent.sh install` refuses until then, and
 `ime/macos/build.sh` warns.
 
-Do not run `proto.py` while the input method is in use: both write the
+Do not run `tools/proto.py` while the input method is in use: both write the
 personal counts.
 
 ## Build
@@ -45,14 +45,14 @@ personal counts.
 ime/macos/build.sh
 ```
 
-The app lands in `ime/macos/build/Zhiyin.app`, ad-hoc signed. The daemon
+The app lands in `build/macos/Zhiyin.app`, ad-hoc signed. The daemon
 command (this checkout's `.venv` Python and `ime/server.py`) is written into
 its Info.plist at build time, so rebuild after moving the checkout.
 
 ## Install
 
 ```bash
-cp -R ime/macos/build/Zhiyin.app ~/Library/Input\ Methods/
+cp -R build/macos/Zhiyin.app ~/Library/Input\ Methods/
 ```
 
 Then System Settings → Keyboard → Text Input → Input Sources → Edit → `+` →
@@ -61,7 +61,7 @@ Chinese, Traditional → 知音. If it does not appear, log out and back in.
 After a rebuild, replace the copy and restart the input method:
 
 ```bash
-pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app && cp -R ime/macos/build/Zhiyin.app ~/Library/Input\ Methods/
+pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app && cp -R build/macos/Zhiyin.app ~/Library/Input\ Methods/
 ```
 
 ### Upgrading from 首碼注音
@@ -91,7 +91,7 @@ ready before the first keystroke; `ime/agent.sh uninstall` removes it. Without
 it the input method starts the daemon on first use. Either way the daemon
 answers about a second after starting, ranking by frequency until the LM has
 loaded (one to two seconds more), then with the PTT character n-gram too
-(about a third of a second after that; only if `scripts/fetch_data.sh` built
+(about a third of a second after that; only if `tools/fetch_data.sh` built
 it in `data/corpora/ptt/`); `server.log` records each step's time.
 
 ## Keys
@@ -200,7 +200,7 @@ were typed after, with the engine as it is now: what a ranking change would
 have done to real typing. It quotes what you typed, so keep its output out of
 the repository (`results/` is ignored). To compare ranking settings on fixed
 cases instead (held-out PTT posts, Wikipedia, your own messages), see
-`typing_eval.py` in the top README.
+`evals/typing_eval.py` in the top README.
 
 ## Learning from your own writing
 
@@ -217,8 +217,9 @@ It stops the ranking daemon while saving.
 ## Installed app vs. checkout
 
 The engine runs either from this checkout or from the installed app
-(`release/build_app.sh` copies it into `Zhiyin.app/Contents/Resources/engine/`),
-and `engine.py` decides where its files are:
+(`release/build_app.sh` copies `zhiyin/` and `ime/` into
+`Zhiyin.app/Contents/Resources/engine/`), and `zhiyin/engine.py` decides where
+its files are:
 
 |                                            | Checkout                                | Installed app (`engine.BUNDLED`)                     |
 | ------------------------------------------ | --------------------------------------- | ---------------------------------------------------- |
@@ -229,9 +230,10 @@ and `engine.py` decides where its files are:
 
 A run is bundled when `ZHIYIN_BUNDLED=1` is set (the app and its login agent
 set it) or when the file `BUNDLED`, which `build_app.sh` writes, is beside
-`engine.py`. `ZHIYIN_DATA=DIR` points the read-only data at another folder
-in either kind of run, without moving the personal files. With sync on, both
-use the same file in the shared folder.
+the `zhiyin/` folder holding `engine.py` (`Resources/engine/BUNDLED`).
+`ZHIYIN_DATA=DIR` points the read-only data at another folder in either kind
+of run, without moving the personal files. With sync on, both use the same
+file in the shared folder.
 
 The installed app loads the LM already quantized, from
 `data/models/qwen3-0.6b-base-mlx-4bit/` (`engine.MLX_MODEL`), with no network.
@@ -239,11 +241,11 @@ From a checkout, `engine.load_lm` uses that folder too when it exists, and
 otherwise the Hugging Face cache, quantizing at load as before. It is made by
 
 ```bash
-.venv/bin/python ime/quantize_mlx.py [--device cpu|gpu] [--verify]
+.venv/bin/python tools/quantize_mlx.py [--device cpu|gpu] [--verify]
 ```
 
 which quantizes exactly as the daemon does (the same function,
-`context_eval.load_mlx_model`) and checks that the saved model loads into
+`lm.load_mlx_model`) and checks that the saved model loads into
 identical weights. It runs on the CPU by default, beside the input method;
 CPU and GPU quantization could round a few weights differently, so
 `--verify --device gpu` compares the folder with the GPU's quantization the

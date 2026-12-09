@@ -1,17 +1,17 @@
 #!/bin/bash
-# Signs dist/Zhiyin.app (from build_app.sh) for notarization: every Mach-O
-# file inside it first, deepest first (the Python extension modules and
-# libraries, then the Python executable with release/python.entitlements),
+# Signs build/dist/Zhiyin.app (from build_app.sh) for notarization: every
+# Mach-O file inside it first, deepest first (the Python extension modules
+# and libraries, then the Python executable with release/python.entitlements),
 # then the app itself, all with the hardened runtime and a secure timestamp.
 #
-# Usage: release/sign.sh [APP]   (default: dist/Zhiyin.app)
+# Usage: release/sign.sh [APP]   (default: build/dist/Zhiyin.app)
 # APP_IDENTITY overrides the signing identity (a Developer ID Application
 # certificate in the login keychain).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-APP="${1:-$ROOT/dist/Zhiyin.app}"
+APP="${1:-$ROOT/build/dist/Zhiyin.app}"
 IDENTITY="${APP_IDENTITY:-Developer ID Application: ShangJhe Li (B42C376LP8)}"
 ENTITLEMENTS="$HERE/python.entitlements"
 MAIN="$APP/Contents/MacOS/Zhiyin"

@@ -32,12 +32,12 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "zhiyin"))
 sys.path.insert(0, HERE)
 import collision_stats as cs  # noqa: E402
-import context_eval as ce  # noqa: E402
 import engine as eg  # noqa: E402
 import sync  # noqa: E402
+from lm import make_segmenter  # noqa: E402
 
 FRONT_MATTER = re.compile(r"\A(---|\+\+\+)\n.*?\n\1\n", re.S)
 CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
@@ -47,7 +47,7 @@ IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 URL = re.compile(r"https?://[!-~]+")  # ASCII only: never the Chinese right after it
 PARAGRAPH = re.compile(r"\n\s*\n")
-RUNS = re.compile(r"[㐀-鿿豈-﫿]+|[^㐀-鿿豈-﫿]+")  # as in context_eval.read_messages
+RUNS = re.compile(r"[㐀-鿿豈-﫿]+|[^㐀-鿿豈-﫿]+")  # as in lm.read_messages
 AGENT = "org.zhiyin.engine"
 
 
@@ -160,7 +160,7 @@ def main():
         return
 
     occ, readings = eg.load_lexicon()
-    segment = ce.make_segmenter(readings, occ)
+    segment = make_segmenter(readings, occ)
     if args.dry_run:
         personal = eg.load_personal(messages=None)  # no seeding, no saving
         total = sum(learn(personal, p, segment, readings) for _, ps in found for p in ps)

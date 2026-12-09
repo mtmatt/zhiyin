@@ -10,7 +10,7 @@ Reported: how often the English word is first / on the first page / not in
 the list at all, and how often an English word takes first place from a
 Chinese word (a false alarm), with examples.
 
-Usage: .venv/bin/python english_eval.py [--limit N]
+Usage: .venv/bin/python evals/english_eval.py [--limit N]
 """
 
 import argparse
@@ -21,10 +21,10 @@ import re
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
 import collision_stats as cs  # noqa: E402
-import context_eval as ce  # noqa: E402
 import engine as eg  # noqa: E402
+from lm import make_segmenter  # noqa: E402
 from progress import ProgressFile  # noqa: E402
 
 TOKEN = re.compile(r"[㐀-鿿豈-﫿]+|[A-Za-z][A-Za-z0-9]*|.", re.S)
@@ -45,7 +45,7 @@ def main():
             tmp.write(json.dumps(r, ensure_ascii=False) + "\n")
     engine.english = eg.load_english(tmp.name)
     os.unlink(tmp.name)
-    segment = ce.make_segmenter(engine.readings, engine.occ)
+    segment = make_segmenter(engine.readings, engine.occ)
 
     def tokens(text):
         for run in TOKEN.findall(text):

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Builds ime/macos/build/Zhiyin.app (知音), ad-hoc signed. Installing is
+# Builds build/macos/Zhiyin.app (知音), ad-hoc signed. Installing is
 # separate: copy the app into ~/Library/Input Methods/ (see ime/README.md).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-APP="$HERE/build/Zhiyin.app"
+APP="$ROOT/build/macos/Zhiyin.app"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

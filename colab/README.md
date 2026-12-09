@@ -1,6 +1,6 @@
 # Colab 評測：游標後文字的第二層（LM 重排）
 
-第二層（`RIGHT_LM_TOP`、`RIGHT_LM_WEIGHT`）要用 LM 對前幾名候選重新打分，評測很吃 GPU。Mac 上跑會讓輸入法變慢，所以改在 Google Colab 的 A100 上跑。Colab 是 NVIDIA GPU 加 Linux，不能用 MLX，因此一律用 llama.cpp 後端（`typing_eval.py --backend llama`）。
+第二層（`RIGHT_LM_TOP`、`RIGHT_LM_WEIGHT`）要用 LM 對前幾名候選重新打分，評測很吃 GPU。Mac 上跑會讓輸入法變慢，所以改在 Google Colab 的 A100 上跑。Colab 是 NVIDIA GPU 加 Linux，不能用 MLX，因此一律用 llama.cpp 後端（`evals/typing_eval.py --backend llama`）。
 
 這個資料夾的檔案：
 
@@ -30,7 +30,7 @@ colab/bundle.sh ~/Desktop/zhiyin-colab.tar.gz
   - UD GSD。
 - **不含**模型，也**不含**你的個人資料。
 
-**第一層的設定**：bundle 用的是打包當下 `engine.py` 裡的預設值。第一層調好之後再打包，或在筆記本裡用 `LAYER1` 指定。
+**第一層的設定**：bundle 用的是打包當下 `zhiyin/engine.py` 裡的預設值。第一層調好之後再打包，或在筆記本裡用 `LAYER1` 指定。
 
 ### 選項
 
@@ -63,7 +63,7 @@ colab/bundle.sh ~/Desktop/zhiyin-colab.tar.gz
 3. **安裝 llama-cpp-python 0.3.38（CUDA）**：先試預編好的 CUDA wheel，大約 1 分鐘。不行的話從原始碼編譯，大約 15–30 分鐘。**不要**自己執行 `pip install -r requirements.txt`：在 Linux 上它會裝成只用 CPU 的版本。
 4. **準備模型**：
    - bundle 裡有 GGUF 就直接用。
-   - 沒有的話，從 Hugging Face 下載 `Qwen/Qwen3-0.6B-Base`。版本固定為 Mac 上用的 `da87bfb`，約 1.2 GB。接著用 llama-cpp-python 0.3.38 原始碼附的 `convert_hf_to_gguf.py` 轉成 f16，再用 `ime/quantize_gguf.py` 量化成 Q4_K_M。這和 Mac 上做模型的方法相同。
+   - 沒有的話，從 Hugging Face 下載 `Qwen/Qwen3-0.6B-Base`。版本固定為 Mac 上用的 `da87bfb`，約 1.2 GB。接著用 llama-cpp-python 0.3.38 原始碼附的 `convert_hf_to_gguf.py` 轉成 f16，再用 `tools/quantize_gguf.py` 量化成 Q4_K_M。這和 Mac 上做模型的方法相同。
    - 最後印出這個檔和 Mac 的檔是不是同一個（比對 SHA-256）。
 5. **確認用到 CUDA**：log 裡要有 `offloaded 29/29 layers to GPU`。接著用 3 個例子小試跑一次，印出每鍵延遲。
 6. **seed 1 網格**：`RIGHT_LM_TOP` ∈ {0, 4, 8, 16} × `RIGHT_LM_WEIGHT` ∈ {0.5, 1, 2}，共 10 組。`top0` 是第二層關閉的基準。
@@ -103,9 +103,9 @@ mkdir -p results/colab && unzip ~/Downloads/zhiyin-results.zip -d results/colab
 .venv/bin/python colab/run_grid.py --summary results/colab/seed0
 
 # typing_eval 的完整報表，附出錯的例子；第一個檔是基準
-.venv/bin/python typing_eval.py --compare results/colab/seed1/top0.json \
+.venv/bin/python evals/typing_eval.py --compare results/colab/seed1/top0.json \
     results/colab/seed1/top4_w1.json results/colab/seed1/top8_w1.json results/colab/seed1/top16_w1.json
-.venv/bin/python typing_eval.py --compare results/colab/seed0/top0.json results/colab/seed0/<選定的組>.json
+.venv/bin/python evals/typing_eval.py --compare results/colab/seed0/top0.json results/colab/seed0/<選定的組>.json
 ```
 
 `--compare` 只讀 JSON，不用 GPU，不會影響正在用的輸入法。
@@ -150,7 +150,7 @@ mkdir -p results/colab && unzip ~/Downloads/zhiyin-results.zip -d results/colab
 
 - Mac 的輸入法用的是 MLX 的 4-bit 量化模型，Colab 用的是 llama.cpp 的 Q4_K_M。兩者的量化方式和運算都不同，光是換後端，名次就會有些差異。
 - 因此**只拿同一後端的結果互相比**：每個第二層設定都和同一次 Colab 上的 `RIGHT_LM_TOP=0`（`top0`）比，看修好與弄壞的例數。這個差距才是第二層本身的效果。
-- `typing_eval.py --compare` 遇到 LM 不同的檔案會拒絕比較，除非加上 `--mixed-lm`。但 LM 標籤只寫檔名，Colab 和 Mac 的 llama 結果標籤會一樣。只有 `ENV.json` 的 `same_gguf_as_mac` 是 `true` 時，才能把 Colab 的結果和 Mac 上 llama.cpp 跑的結果放在一起比。
+- `evals/typing_eval.py --compare` 遇到 LM 不同的檔案會拒絕比較，除非加上 `--mixed-lm`。但 LM 標籤只寫檔名，Colab 和 Mac 的 llama 結果標籤會一樣。只有 `ENV.json` 的 `same_gguf_as_mac` 是 `true` 時，才能把 Colab 的結果和 Mac 上 llama.cpp 跑的結果放在一起比。
 - 延遲也一樣：A100 加 CUDA 和 Mac 加 Metal 的毫秒數不同，只看第二層比 `top0` 多花多少。
 
 ## 疑難排解
@@ -158,5 +158,5 @@ mkdir -p results/colab && unzip ~/Downloads/zhiyin-results.zip -d results/colab
 - **wheel 和原始碼編譯都失敗**：把錯誤訊息貼回來。`--with-gguf` 只省掉轉檔，沒有 CUDA 版的 llama-cpp-python 就跑不了。
 - **第 4 步轉檔失敗**（Colab 內建的 torch 或 transformers 版本不合）：改用 `--with-gguf q4_k_m` 重新打包。
 - **記憶體不足或很慢**：在第 6 步把 `PARALLEL` 調小，例如 6，再重新執行。已完成的組不會重跑。
-- **CPU 互搶**：每組的 llama.cpp 預設開「核心數 ÷ 2」個執行緒（`llama_lm.py`），10 組同時跑會遠超過 12 核。模型全在 GPU 上時這些執行緒大多閒著，但如果第 6 步每組的進度比第 5 步小試跑的速度慢上好幾倍，就中斷這格，把 `PARALLEL` 改成 4–6 再執行。
+- **CPU 互搶**：每組的 llama.cpp 預設開「核心數 ÷ 2」個執行緒（`zhiyin/llama_lm.py`），10 組同時跑會遠超過 12 核。模型全在 GPU 上時這些執行緒大多閒著，但如果第 6 步每組的進度比第 5 步小試跑的速度慢上好幾倍，就中斷這格，把 `PARALLEL` 改成 4–6 再執行。
 - **斷線**：重新從第 1 步執行。用雲端硬碟的話，已完成的組會保留並跳過；直接上傳的話要重傳 bundle。

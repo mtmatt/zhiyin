@@ -48,7 +48,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "zhiyin"))
 import char_ngram  # noqa: E402
 import engine as eg  # noqa: E402
 

@@ -1,6 +1,6 @@
 """The context LM on llama.cpp (llama-cpp-python), for machines without MLX.
 
-LlamaContextLM offers what engine.Engine uses of context_eval.ContextLM: a
+LlamaContextLM offers what engine.Engine uses of lm.ContextLM: a
 context kept in the KV cache (reset, feed), the next-token distribution after
 it (_last_lp_np), and next-token distributions after the context plus any
 token prefixes (_eval_prefixes, cached in _prefix_lp), from which candidates

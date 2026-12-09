@@ -7,7 +7,7 @@
 #   --with-gguf Q    add data/models/qwen3-0.6b-base-Q.gguf, the very file the
 #                    Mac's llama.cpp runs use (q4_k_m 397 MB, f16 1.2 GB).
 #                    Without it the notebook builds the Q4_K_M file on Colab
-#                    from Qwen/Qwen3-0.6B-Base, as ime/quantize_gguf.py says.
+#                    from Qwen/Qwen3-0.6B-Base, as tools/quantize_gguf.py says.
 #   --with-personal  add data/personal/messages.jsonl for the personal set.
 #                    That is the user's own text, uploaded to Google: it asks
 #                    for "yes" first and is never on by default.

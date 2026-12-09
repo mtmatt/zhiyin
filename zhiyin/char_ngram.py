@@ -10,7 +10,7 @@ engine.PREFIX_LATTICE). The LM, trained mostly on Simplified text, misses
 Taiwanese spellings and phrasings that the PTT counts know, and abbreviated
 input is rarely a lexicon word or a join of the few that the engine tries.
 
-The table (TABLE_NAME, written by modern_corpus.py chartable) is a pickled
+The table (TABLE_NAME, written by tools/modern_corpus.py chartable) is a pickled
 dict from text to count: every string of 1 to ORDER characters seen at least
 modern_corpus.CHAR_MIN_COUNT times in the PTT training clauses, and every
 single character. CPU only.
@@ -26,7 +26,7 @@ import collision_stats as cs
 ORDER = 3  # characters per n-gram: the table holds strings up to this long
 # The table's file in data/corpora/ptt, named by ORDER: a table built for
 # another order is never read as this one (the engine runs without the
-# n-gram until modern_corpus.py chartable builds it).
+# n-gram until tools/modern_corpus.py chartable builds it).
 TABLE_NAME = f"char{ORDER}.pkl"
 BACKOFF = 0.4  # stupid backoff's factor for each character of history dropped
 UNSEEN_COUNT = 0.5  # count given a character the table has never seen

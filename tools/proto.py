@@ -18,7 +18,7 @@ PageDown/PageUp turn the page; Ctrl-Q quits (the personal counts are saved).
 Every commit is logged to data/personal/proto_log.jsonl (keys pressed, the
 rank picked, latency) so the three schemes can be compared afterwards.
 
-Usage: .venv/bin/python proto.py [--mode AB|A|B|C] [--no-lm]
+Usage: .venv/bin/python tools/proto.py [--mode AB|A|B|C] [--no-lm]
 """
 
 import argparse
@@ -30,7 +30,7 @@ import sys
 import time
 import unicodedata
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
 import engine as eg  # noqa: E402
 
 MODES = ["AB", "A", "B", "C"]
@@ -53,7 +53,7 @@ COMMON_HELP = (
 SHIFT_DIGITS = "!@#$%^&*("
 PUNCT = {"<": "，", ">": "。", "?": "？", ":": "：", '"': "、"}
 PAGE = 9
-LOG = os.path.join(eg.HERE, "data", "personal", "proto_log.jsonl")
+LOG = os.path.join(eg.ROOT, "data", "personal", "proto_log.jsonl")
 ENTER = ("\n", "\r", curses.KEY_ENTER)
 BACKSPACE = ("\x7f", "\x08", curses.KEY_BACKSPACE)
 CTRL_Q, CTRL_C, CTRL_T, ESC = "\x11", "\x03", "\x14", "\x1b"

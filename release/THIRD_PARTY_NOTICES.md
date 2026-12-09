@@ -15,7 +15,7 @@ of every Python package is in its `*.dist-info` folder under
   in `data/mcbopomofo/LICENSE.txt`.
 - **Word list, word counts and character n-gram table derived from PTT**
   (`data/corpora/ptt/`: `lexicon.txt`, `counts.occ`, `char3.pkl`), built by
-  `modern_corpus.py` from the dataset
+  `tools/modern_corpus.py` from the dataset
   [yuhuanstudio/PTT-pretrain-zhtw](https://huggingface.co/datasets/yuhuanstudio/PTT-pretrain-zhtw)
   (revision `3b42347ee67a350a2109e3416c896c4700eeaa9d`), posts from PTT
   (<https://www.ptt.cc>). They hold no post text: words and their readings,
@@ -30,7 +30,7 @@ of every Python package is in its `*.dist-info` folder under
 - **Qwen3-0.6B-Base** (<https://huggingface.co/Qwen/Qwen3-0.6B-Base>),
   Copyright Alibaba Cloud, under the Apache License 2.0 (full text in
   `data/models/qwen3-0.6b-base-mlx-4bit/LICENSE`). Modified: its weights are
-  quantized to 4 bits (MLX, group size 64) by `ime/quantize_mlx.py`.
+  quantized to 4 bits (MLX, group size 64) by `tools/quantize_mlx.py`.
 
 ## Python and packages
 

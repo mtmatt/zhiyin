@@ -12,7 +12,7 @@ dropped, as are messages over MAX_CHARS (pasted material). Messages with fewer t
 duplicates are removed. Output: JSONL with {"ts": epoch_ms, "text": ...},
 sorted by time.
 
-Usage: python3 -I extract_personal.py --out data/personal/messages.jsonl
+Usage: python3 -I tools/extract_personal.py --out data/personal/messages.jsonl
 """
 
 import argparse

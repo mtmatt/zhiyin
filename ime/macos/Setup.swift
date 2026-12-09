@@ -57,16 +57,30 @@ enum Setup {
             failed = failed || result != noErr
         }
         if failed { return 1 }
-        // Read the state again: a fresh list, not the sources fetched above.
-        let waiting = inputSources(bundleID).filter {
-            (property($0, kTISPropertyInputSourceIsEnableCapable) as? Bool ?? false)
-                && !(property($0, kTISPropertyInputSourceIsEnabled) as? Bool ?? false)
+        // TIS applies changes asynchronously: a list read at once can still
+        // show the old state, and replacing the app on disk (an upgrade) can
+        // make it drop this bundle's sources a few seconds later. Watch for
+        // about 6 s, registering and enabling again whenever they are gone,
+        // and succeed only if the last four readings (2 s) were all good.
+        var good = 0
+        for _ in 0..<12 {
+            Thread.sleep(forTimeInterval: 0.5)
+            let now = inputSources(bundleID)
+            if now.isEmpty {
+                good = 0
+                _ = TISRegisterInputSource(bundle.bundleURL as CFURL)
+                inputSources(bundleID).forEach { _ = TISEnableInputSource($0) }
+                continue
+            }
+            let waiting = now.filter {
+                (property($0, kTISPropertyInputSourceIsEnableCapable) as? Bool ?? false)
+                    && !(property($0, kTISPropertyInputSourceIsEnabled) as? Bool ?? false)
+            }
+            good = waiting.isEmpty ? good + 1 : 0
         }
-        if !waiting.isEmpty {
-            print("not enabled yet: 知音 appears in the input menu after logging out and back in")
-            return 2
-        }
-        return 0
+        if good >= 4 { return 0 }
+        print("not enabled yet: 知音 appears in the input menu after logging out and back in")
+        return 2
     }
 
     /// `Zhiyin --unregister`, run by release/uninstall.sh as the user:

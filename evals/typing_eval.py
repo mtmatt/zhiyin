@@ -6,7 +6,7 @@ each style, every keystroke ranked as the input method does, and its rank
 after the last key is what counts.
 
 Sets:
-  ptt       held-out PTT posts from 2016 on (modern_corpus.py prepare): whole
+  ptt       held-out PTT posts from 2016 on (tools/modern_corpus.py prepare): whole
             clauses of 2-6 Traditional characters that the author typed,
             after the post's text before them, leaving out labels and what
             the training posts hold too: passages they repeat whole, and a
@@ -65,15 +65,15 @@ does not (Linux with an NVIDIA GPU, with a CUDA build of llama-cpp-python).
 Each output records its LM, and --compare refuses runs whose LMs differ
 unless --mixed-lm: a different backend or quantization alone moves ranks.
 
-Usage: .venv/bin/python typing_eval.py [--sets ptt,gsd,personal]
+Usage: .venv/bin/python evals/typing_eval.py [--sets ptt,gsd,personal]
            [--styles full,first,lastfull,mixedT,butlast,tones]
            [--configs base,lexicon,whole,new] [--cases 200] [--seed 0] [--examples 5]
            [--override '{"const": {"NGRAM_NBEST": 20}, "engine": {"top_k": 80}}']
            [--backend mlx|llama] [--gguf FILE.gguf] [--edit]
-       .venv/bin/python typing_eval.py --worker CONFIG --out FILE.json [--sets ...]
+       .venv/bin/python evals/typing_eval.py --worker CONFIG --out FILE.json [--sets ...]
            [--styles ...] [--cases ...] [--seed ...] [--override ...] [--backend ...] [--gguf ...]
            [--edit]
-       .venv/bin/python typing_eval.py --compare FIRST.json OTHER.json...
+       .venv/bin/python evals/typing_eval.py --compare FIRST.json OTHER.json...
            [--sets ...] [--styles ...] [--examples ...] [--mixed-lm]
 """
 
@@ -94,11 +94,15 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)  # the checkout: zhiyin/, tools/ and data/ are in it
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "zhiyin"))
 sys.path.insert(0, HERE)
 import collision_stats as cs  # noqa: E402
 import context_eval as ce  # noqa: E402
 import engine as eg  # noqa: E402
 import modern_corpus as mc  # noqa: E402
+from lm import make_segmenter, read_messages  # noqa: E402
 from char_ngram import toneless  # noqa: E402
 from progress import ProgressFile  # noqa: E402
 
@@ -120,7 +124,7 @@ CONFIGS = {
 SETS = ("ptt", "gsd", "personal")
 QUOTABLE_SETS = {"ptt", "gsd"}  # public text; the personal set is the user's own
 PTT_FROM_YEAR = 2016  # older posts are written unlike today's
-GSD_FILES = [os.path.join(HERE, "data", "ud_gsd", f"zh_gsd-ud-{part}.conllu") for part in ("dev", "test")]
+GSD_FILES = [os.path.join(ROOT, "data", "ud_gsd", f"zh_gsd-ud-{part}.conllu") for part in ("dev", "test")]
 CONTEXT_CHARS = eg.CLIENT_CONTEXT_CHARS  # what the front end sends of the text before the cursor
 PAGE = 4  # candidates on the first page (Shift+1..4)
 
@@ -265,7 +269,7 @@ def make_fair_reading(readings, occ):
 
 # ------------------------------------------------------------ cases
 
-CJK_CHARS = "㐀-鿿豈-﫿"  # as context_eval.read_messages
+CJK_CHARS = "㐀-鿿豈-﫿"  # as lm.read_messages
 RUNS = re.compile(f"[{CJK_CHARS}]+|[^{CJK_CHARS}]+")
 TRAILING_CJK = re.compile(f"[{CJK_CHARS}]+\\Z")
 
@@ -276,7 +280,7 @@ class Lexicon:
 
     def __init__(self):
         self.occ, self.readings = eg.load_lexicon(0)
-        self.segment = ce.make_segmenter(self.readings, self.occ)
+        self.segment = make_segmenter(self.readings, self.occ)
         self.fair_reading = make_fair_reading(self.readings, self.occ)
 
     def words(self, text):
@@ -361,7 +365,7 @@ def ptt_candidates(lexicon, edit=False):
     """
     path = os.path.join(mc.PTT, "test.jsonl")
     if not os.path.exists(path):
-        sys.exit(f"{path} missing: run modern_corpus.py prepare (see scripts/fetch_data.sh)")
+        sys.exit(f"{path} missing: run tools/modern_corpus.py prepare (see tools/fetch_data.sh)")
     found = []  # (text, start, clause, window)
     left_out = collections.Counter()  # reason -> clauses
     with open(path, encoding="utf-8") as f:
@@ -422,7 +426,7 @@ def windows_in_train(windows):
     posts end in 謝謝). One pass over the file (about 5 s)."""
     path = os.path.join(mc.PTT, "train.txt")
     if not os.path.exists(path):
-        sys.exit(f"{path} missing: run modern_corpus.py prepare (see scripts/fetch_data.sh)")
+        sys.exit(f"{path} missing: run tools/modern_corpus.py prepare (see tools/fetch_data.sh)")
     # clause -> the (before, after) pairs asked about, the befores, the afters
     wanted = collections.defaultdict(lambda: (set(), set(), set()))
     for before, clause, after in windows:
@@ -778,8 +782,8 @@ def check_in_effect(name, engine, lexicon, overrides):
         if asked["n-gram fusion"] and engine.lm is None:
             why = "The n-gram is fused with the LM, and use_lm leaves the engine without one"
         elif any(asked[part] != loaded[part] for part in ("PTT lexicon", "n-gram fusion")):
-            why = (f"modern_corpus.py build writes the PTT lexicon ({eg.MODERN}: lexicon.txt, counts.occ), "
-                   f"chartable the n-gram ({eg.NGRAM}); see scripts/fetch_data.sh")
+            why = (f"tools/modern_corpus.py build writes the PTT lexicon ({eg.MODERN}: lexicon.txt, counts.occ), "
+                   f"chartable the n-gram ({eg.NGRAM}); see tools/fetch_data.sh")
         else:
             why = "Engine.load_ngram did not build the lattices as engine.py's constants ask"
         sys.exit(f"{name} asks for {describe(asked)}, but the engine has {describe(loaded)}. {why}")
@@ -815,7 +819,7 @@ def run_config(name, args, out_path):
     backend = eg.lm_backend()
     if backend == "llama" and kwargs.get("use_lm", True) and not os.path.exists(eg.gguf_model()):
         sys.exit(f"{eg.gguf_model()} missing: the llama backend needs the GGUF model "
-                 f"(ime/quantize_gguf.py; or set ZHIYIN_GGUF, --gguf)")
+                 f"(tools/quantize_gguf.py; or set ZHIYIN_GGUF, --gguf)")
     lm = lm_label(backend, overrides, eg.gguf_model()) if kwargs.get("use_lm", True) else "none"
     print(f"   LM: {lm}", flush=True)
     right = right_context_parts(settings, kwargs.get("use_lm", True))
@@ -844,7 +848,7 @@ def run_config(name, args, out_path):
         else:
             if not os.path.exists(eg.MESSAGES):
                 sys.exit(f"{eg.MESSAGES} missing: the personal set needs the user's messages")
-            older, newer = ce.read_messages(eg.MESSAGES, lexicon.segment)
+            older, newer = read_messages(eg.MESSAGES, lexicon.segment)
             learn_older(personal, older, lexicon.readings)
             english = eg.english_vocabulary("".join(form for form, _ in sent) for sent in older)
             candidates = personal_candidates(newer, lexicon.readings)
