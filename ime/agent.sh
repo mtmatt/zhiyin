@@ -14,6 +14,14 @@ DOMAIN="gui/$(id -u)"
 
 case "${1:-install}" in
 install)
+  # The installed package's app (release/) runs its own daemon at login, from
+  # its login agent; it and this one would race for the same lock and socket,
+  # and whichever won would serve both. The two setups cannot coexist.
+  if [ -d "/Library/Input Methods/Zhiyin.app" ]; then
+    echo "the installed 知音 package is in /Library/Input Methods/Zhiyin.app;" >&2
+    echo "remove it first: \"/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh\"" >&2
+    exit 1
+  fi
   # The agent from before the rename to 知音: its daemon would keep running.
   launchctl bootout "$DOMAIN/$OLD_LABEL" 2>/dev/null || true
   rm -f "$HOME/Library/LaunchAgents/$OLD_LABEL.plist"

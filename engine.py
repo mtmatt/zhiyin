@@ -48,26 +48,95 @@ import collision_stats as cs  # noqa: E402
 import context_eval as ce  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LEXICON = os.path.join(HERE, "data", "mcbopomofo")
+# Two ways to run: from this checkout (a "repo run", the developer's setup),
+# or from the installed app (a "bundled run": release/build_app.sh copies the
+# Python files to Zhiyin.app/Contents/Resources/engine and the data they read
+# to Contents/Resources/data, both read-only and signed). A bundled run is
+# one with ZHIYIN_BUNDLED=1 in the environment (the app and its login agent
+# set it) or with the BUNDLED_MARK file that build_app.sh writes beside this
+# file (so the bundled ime/sync.py works when run by hand). It keeps the
+# user's own files in SUPPORT instead of data/personal/.
+BUNDLED_MARK = os.path.join(HERE, "BUNDLED")
+BUNDLED = os.environ.get("ZHIYIN_BUNDLED") == "1" or os.path.exists(BUNDLED_MARK)
+# Where the read-only data lives (lexicons, the n-gram table, the LM):
+# ZHIYIN_DATA if set, else data/ beside this file; in the app, data/ beside
+# its folder (Resources/data beside Resources/engine). A checkout never
+# looks one folder up: a sibling data/ there is someone else's.
+DATA = os.environ.get("ZHIYIN_DATA") or (
+    os.path.join(os.path.dirname(HERE), "data")
+    if BUNDLED and not os.path.isdir(os.path.join(HERE, "data"))
+    else os.path.join(HERE, "data")
+)
+LEXICON = os.path.join(DATA, "mcbopomofo")
 # Words and counts from modern writing (modern_corpus.py build), merged with
 # McBopomofo's when present: its words, and its counts scaled to the same
 # total times MODERN_WEIGHT added to McBopomofo's.
-MODERN = os.path.join(HERE, "data", "corpora", "ptt")
+MODERN = os.path.join(DATA, "corpora", "ptt")
 MODERN_WEIGHT = float(os.environ.get("ZHIYIN_MODERN_WEIGHT", "1"))  # 0 leaves them out
-PERSONAL = os.path.join(HERE, "data", "personal", "model.json")
 SUPPORT = os.path.expanduser("~/Library/Application Support/Zhiyin")
 # Where SUPPORT was before the input method was renamed 知音 (adopt_old_support).
 OLD_SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
-CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "..."} when syncing
-MESSAGES = os.path.join(HERE, "data", "personal", "messages.jsonl")
+CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "...", "log": ...}; see read_config
+# The user's own files, unless sync moves the counts (storage()): the
+# checkout's data/personal/ for a repo run (never under ZHIYIN_DATA, which
+# may point at a copy of the public data only), SUPPORT for a bundled run.
+PERSONAL_DIR = SUPPORT if BUNDLED else os.path.join(HERE, "data", "personal")
+PERSONAL = os.path.join(PERSONAL_DIR, "model.json")
+MESSAGES = os.path.join(PERSONAL_DIR, "messages.jsonl")
+# The typing log (ime/server.py, ime/log_report.py), written only when turned
+# on: see log_path().
+DEFAULT_LOG = os.path.join(PERSONAL_DIR, "ime_log.jsonl")
+
+
+def read_config():
+    """The settings in CONFIG ({} when there are none). Keys:
+      sync_dir  the shared folder for the counts (ime/sync.py enable)
+      log       true: keep the typing log at DEFAULT_LOG; a path: keep it
+                there; false or absent: no log (ime/settings.py log on|off)
+    """
+    adopt_old_support()
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def write_config(**changes):
+    """Set the given keys of CONFIG (None removes one), keeping the others;
+    written aside and moved into place, so a reader never sees half a file."""
+    config = read_config()
+    for key, value in changes.items():
+        if value is None:
+            config.pop(key, None)
+        else:
+            config[key] = value
+    os.makedirs(SUPPORT, mode=0o700, exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False)
+    os.replace(tmp, CONFIG)
+
+
+def log_path(config=None):
+    """Where the typing log goes, or None when it is off (the default).
+
+    It is on only when CONFIG says "log": true (DEFAULT_LOG) or names a file
+    ("log": "~/somewhere/ime_log.jsonl"). ime/server.py writes it and
+    ime/log_report.py reads it from here."""
+    setting = (read_config() if config is None else config).get("log")
+    if isinstance(setting, str) and setting:
+        return os.path.abspath(os.path.expanduser(setting))
+    return DEFAULT_LOG if setting is True else None
 
 
 def adopt_old_support():
     """Move the files that outlive a restart (the sync setting, this machine's
     id, the shared-counts mark) from OLD_SUPPORT into SUPPORT, where SUPPORT
     has none of its own: without them a machine that synced would fall back
-    to data/personal/model.json under a new id. storage() and machine_id()
-    run it first, so no entry point reads either before it."""
+    to its own counts under a new id. read_config() (so storage()) and
+    machine_id() run it first, so no entry point reads either before it."""
     if not os.path.isdir(OLD_SUPPORT):
         return
     os.makedirs(SUPPORT, mode=0o700, exist_ok=True)
@@ -841,7 +910,12 @@ class PersonalModel:
                     prev = None
 
 
-GGUF_MODEL = os.path.join(HERE, "data", "models", "qwen3-0.6b-base-q4_k_m.gguf")
+GGUF_MODEL = os.path.join(DATA, "models", "qwen3-0.6b-base-q4_k_m.gguf")
+LM_ID = "Qwen/Qwen3-0.6B-Base"
+# The same LM saved already quantized to QUANTIZE_BITS for MLX by
+# ime/quantize_mlx.py (weights identical to quantizing at load time); the
+# release ships it, so the installed app never reaches the network.
+MLX_MODEL = os.path.join(DATA, "models", "qwen3-0.6b-base-mlx-4bit")
 
 
 def lm_backend():
@@ -867,12 +941,14 @@ def gguf_model():
     return os.environ.get("ZHIYIN_GGUF") or GGUF_MODEL
 
 
-def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS, backend=None):
-    """The context LM on `backend` (default lm_backend()). With MLX, from the
-    local Hugging Face cache without asking the network whether it changed
-    (about 1 s faster, and works offline); online only when it is not cached
-    yet. With llama.cpp, from the GGUF file gguf_model(), quantized as that
-    file is (model_id, mlx_cache_mb and quantize_bits do not apply)."""
+def load_lm(model_id=LM_ID, mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS, backend=None):
+    """The context LM on `backend` (default lm_backend()). With MLX, from
+    MLX_MODEL when it holds the default model already quantized as asked;
+    else from the local Hugging Face cache without asking the network
+    whether it changed (about 1 s faster, and works offline), online only
+    when it is not cached yet, and never for a bundled run. With llama.cpp,
+    from the GGUF file gguf_model(), quantized as that file is (model_id,
+    mlx_cache_mb and quantize_bits do not apply)."""
     if (backend or lm_backend()) == "llama":
         import llama_lm
         return llama_lm.LlamaContextLM(gguf_model())
@@ -881,9 +957,14 @@ def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUA
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     hub.HF_HUB_OFFLINE = True  # read at import time; set it for this process too
+    if model_id == LM_ID and quantize_bits == QUANTIZE_BITS and os.path.isdir(MLX_MODEL):
+        # Saved quantized: ContextLM sees QuantizedLinear layers and leaves them.
+        return ce.ContextLM(MLX_MODEL, 64, mlx_cache_mb, quantize_bits=quantize_bits)
     try:
         return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
     except LocalEntryNotFoundError:  # not in the cache: fetch it once
+        if BUNDLED:  # the app promises no network: a missing model is a broken install
+            raise FileNotFoundError(f"{MLX_MODEL} is missing; reinstall 知音") from None
         os.environ.pop("HF_HUB_OFFLINE", None)
         hub.HF_HUB_OFFLINE = False
         return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
@@ -960,7 +1041,7 @@ class Alignment(collections.namedtuple("Alignment", "logp first_only part prior 
 
 
 class Engine:
-    def __init__(self, personal, model_id="Qwen/Qwen3-0.6B-Base", use_lm=True,
+    def __init__(self, personal, model_id=LM_ID, use_lm=True,
                  top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512,
                  exact_top=EXACT_TOP, swaps=True, quantize_bits=QUANTIZE_BITS,
                  prefix_budget=PREFIX_BUDGET, ngram_fusion=True):
@@ -2381,13 +2462,10 @@ class Storage(collections.namedtuple("Storage", "path shared_dir machine")):
 
 
 def storage():
-    """The configured Storage: data/personal/model.json, or with sync on (see
+    """The configured Storage: PERSONAL (data/personal/model.json, or in
+    SUPPORT for a bundled run), or with sync on (see
     ime/sync.py) this machine's model-<machine>.json in the shared folder."""
-    adopt_old_support()
-    shared = None
-    if os.path.exists(CONFIG):
-        with open(CONFIG, encoding="utf-8") as f:
-            shared = json.load(f).get("sync_dir")
+    shared = read_config().get("sync_dir")
     if not shared:
         return Storage(PERSONAL, None, None)
     ident = machine_id()

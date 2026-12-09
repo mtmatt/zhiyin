@@ -12,4 +12,7 @@ results/
 .progress/
 __pycache__/
 ime/macos/build/
+# Release builds (release/build_app.sh) and their downloads
+dist/
+release/cache/
 .DS_Store

@@ -10,6 +10,35 @@
 - Shift＋字母會開始一個英文字（例如 `Rust`、`DMA`），直到空白、標點或 Enter 為止。
 - 排序：0.7 × 語言模型 P(詞 | 前文) + 0.1 × 個人詞頻 + 0.2 × 個人「上一個詞 → 這個詞」；有 PTT 字 n-gram 表時，中文候選的語言模型分數會先依字 n-gram、所打讀音的常用程度，以及不打聲調時的按鍵方式調整（見 `engine.NGRAM_WEIGHT`）。全部在本機執行（MLX、Qwen3-0.6B-Base）。
 
+## 安裝
+
+需要 Apple Silicon（M 系列晶片）的 Mac，macOS 14 以上。
+
+1. 從 [GitHub Releases](https://github.com/mtmatt/zhiyin/releases) 下載最新的 `Zhiyin-<版本>.pkg`，按兩下安裝（安裝包已由 Apple 公證）。
+2. 安裝完成後，輸入法選單裡就有「知音」。若沒有，到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」；還是找不到就登出再登入。
+3. 第一次打字時，語言模型要幾秒鐘載入，這段時間先只依詞頻排序。之後每次登入會在背景先載入（系統會通知「知音」加入了背景項目，可在「系統設定」→「一般」→「登入項目」關閉，關掉後只是第一次打字時要等一下）。
+
+隱私：
+
+- 全部在本機執行，不連網路：語言模型（Qwen3-0.6B-Base，4 位元量化）、詞庫和 PTT 字 n-gram 都在安裝包裡。
+- 邊用邊學的詞頻只存在本機的 `~/Library/Application Support/Zhiyin/model.json`；只有自己用 `sync.py` 指定同步資料夾時才會放到那裡。
+- 打字紀錄（每個送出的詞、按鍵和前文 50 字）預設關閉。它是給開發者用原始碼裡的 `ime/log_report.py` 分析自己打字用的，安裝包裡沒有讀它的工具，一般使用者不需要打開。要打開或關閉：
+
+  ```bash
+  Z="/Library/Input Methods/Zhiyin.app/Contents/Resources"
+  "$Z/python/bin/python3" -I -B "$Z/engine/ime/settings.py" log on    # 或 log off、status
+  ```
+
+移除：
+
+```bash
+"/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh"
+```
+
+學到的詞和設定會留在 `~/Library/Application Support/Zhiyin`，下次安裝可以接著用；加上 `--purge` 會一起刪除，打字紀錄若用 `settings.py log 路徑` 放在別處，也會一起刪除。開了同步（`sync.py`）時，學到的詞在同步資料夾裡，移除時不會動它，要自己刪。最後到「輸入方式」把「知音」移掉（若還在）。
+
+以下是開發者的說明。發佈安裝包的流程見 [release/README.md](release/README.md)。
+
 ## 結構
 
 | 檔案                                                     | 作用                                                                    |
@@ -17,6 +46,8 @@
 | `engine.py`                                              | 候選產生、排序、學習（輸入法和原型共用）                                |
 | `char_ngram.py`                                          | PTT 字 n-gram 和兩種 lattice：和語言模型一起排序，補不打聲調時的候選    |
 | `ime/server.py`                                          | 排序服務：透過只有本人可存取的 Unix socket 提供 `engine.py`             |
+| `ime/settings.py`、`ime/sync.py`                         | 設定（打字紀錄開關）、在多台 Mac 之間同步個人詞頻                       |
+| `release/`                                               | 建置、簽署、公證安裝包（見 [release/README.md](release/README.md)）     |
 | `ime/macos/`                                             | InputMethodKit 前端（Swift）；安裝方式見 [ime/README.md](ime/README.md) |
 | `proto.py`                                               | 終端機原型，可比較不同選字鍵                                            |
 | `collision_stats.py`                                     | 只打首注音時的碰撞統計                                                  |
@@ -27,7 +58,7 @@
 | `extract_personal.py`                                    | 從本機 Claude 對話紀錄抽出自己打的中文訊息，作為個人語料                |
 | `progress.py`                                            | 長時間工作的進度檔（`.progress/*.json`）                                |
 
-## 開始使用
+## 開發環境
 
 需要 Apple Silicon Mac 和 Xcode。
 
@@ -37,7 +68,7 @@ scripts/fetch_data.sh
 ime/macos/build.sh
 ```
 
-接著照 [ime/README.md](ime/README.md) 安裝輸入法。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。
+接著照 [ime/README.md](ime/README.md) 安裝輸入法。安裝包和開發版不能同時用（兩邊的排序服務會搶同一個 socket）：已經裝了安裝包的話，先執行它的 `uninstall.sh` 移除。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。從原始碼執行時，個人詞頻在 `data/personal/model.json`；打字紀錄同樣預設關閉，`.venv/bin/python ime/settings.py log on` 打開後寫到 `data/personal/ime_log.jsonl`。
 
 ## 現代詞庫（PTT）
 
@@ -75,4 +106,4 @@ McBopomofo 的詞庫會併入從 PTT 文章找出的新詞和現代用法的詞�
 - 現代詞庫與評測語料：[PTT-pretrain-zhtw](https://huggingface.co/datasets/yuhuanstudio/PTT-pretrain-zhtw)（僅供學術研究與個人學習，不得商用；文章著作權屬 PTT 原作者）
 - 語言模型：[Qwen3-0.6B-Base](https://huggingface.co/Qwen/Qwen3-0.6B-Base)（Apache-2.0）
 
-這些資料都不在 repo 裡，由 `scripts/fetch_data.sh` 和 mlx-lm 下載。個人資料（`data/personal/`）與評測輸出（`results/`）由 `.gitignore` 排除。
+這些資料都不在 repo 裡，由 `scripts/fetch_data.sh` 和 mlx-lm 下載；安裝包裡附上的部分和各套件的授權見 [release/THIRD_PARTY_NOTICES.md](release/THIRD_PARTY_NOTICES.md)。個人資料（`data/personal/`）與評測輸出（`results/`）由 `.gitignore` 排除。

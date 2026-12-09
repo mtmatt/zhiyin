@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements of the bundled Python (Contents/Resources/python/bin/python3.12),
+  signed with the hardened runtime by release/sign.sh.
+
+  allow-unsigned-executable-memory: CPython's ctypes makes callbacks with
+  libffi closures, which write code into memory at run time; the python.org
+  installer's Python carries the same entitlement for it. Nothing on the
+  daemon's usual path needs it (MLX compiles its Metal kernels in the system's
+  Metal compiler service, not in this process), so it is here for what a
+  library may do on a path not tested: if the signed app ranks with the LM
+  without it, it can go.
+
+  Not disable-library-validation: every extension module and library the
+  app loads is in the bundle and signed by sign.sh with the same Team ID,
+  which library validation accepts. Not allow-jit: no JIT runs in-process.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+</dict>
+</plist>

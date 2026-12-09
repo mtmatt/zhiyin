@@ -1,0 +1,240 @@
+#!/bin/bash
+# Assembles the release build of 知音, dist/Zhiyin.app (unsigned: sign.sh
+# signs it), for Apple silicon and macOS MIN_MACOS or later:
+#
+#   Contents/MacOS/Zhiyin              the input method (Swift, -O, arm64)
+#   Contents/Info.plist                ime/macos/Info.plist without
+#                                      ZhiyinServerCommand, so the app runs
+#                                      the Python it carries (DaemonCommand
+#                                      in ime/macos/EngineClient.swift)
+#   Contents/Library/LaunchAgents/     the login agent (SMAppService)
+#   Contents/Resources/python/         CPython from python-build-standalone,
+#                                      with release/requirements-runtime.txt
+#   Contents/Resources/engine/         engine.py and the modules it imports,
+#                                      ime/server.py, sync.py, settings.py
+#   Contents/Resources/data/           the lexicons, the PTT n-gram table and
+#                                      the LM already quantized (MLX)
+#   Contents/Resources/                LICENSE, THIRD_PARTY_NOTICES.md,
+#                                      uninstall.sh, icon.tiff
+#
+# Never data/personal/: the build fails if anything of it is found inside.
+#
+# Usage: release/build_app.sh [VERSION]   (default: release/VERSION)
+# Needs: Xcode's swiftc, uv, network for the first download of Python and
+# of the wheels (both cached in release/cache/), and the quantized model
+# (ime/quantize_mlx.py).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+VERSION="${1:-$(tr -d '[:space:]' < "$HERE/VERSION")}"
+MIN_MACOS="${MIN_MACOS:-14.0}"  # mlx publishes wheels for macOS 14 and later
+DIST="$ROOT/dist"
+APP="$DIST/Zhiyin.app"
+CACHE="$HERE/cache"
+RES="$APP/Contents/Resources"
+
+# CPython for the app: a python-build-standalone "install_only_stripped"
+# build of 3.12 for aarch64-apple-darwin (the developer venv runs 3.12).
+# Pick a release at https://github.com/astral-sh/python-build-standalone/releases,
+# put its URL and the SHA-256 from that release's SHA256SUMS here. The
+# tarball is checked against it before anything of it is used.
+PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only_stripped.tar.gz"  # e.g. .../releases/download/<tag>/cpython-3.12.<n>+<tag>-aarch64-apple-darwin-install_only_stripped.tar.gz
+PYTHON_SHA256="141b69743c3d14686cce46e5264152f8f906ae31d41b2d8e2987542606ce24c9"
+
+# The LM folder ime/quantize_mlx.py writes (engine.MLX_MODEL).
+MLX_MODEL_NAME=qwen3-0.6b-base-mlx-4bit
+
+die() { echo "build_app.sh: $*" >&2; exit 1; }
+
+[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || die "version '$VERSION' is not like 1.2 or 1.2.3"
+if [ "$PYTHON_URL" = FILL_ME ] || [ "$PYTHON_SHA256" = FILL_ME ]; then
+  die "set PYTHON_URL and PYTHON_SHA256 at the top of release/build_app.sh (see the comment there)"
+fi
+command -v uv >/dev/null || die "uv is needed (https://docs.astral.sh/uv/)"
+[ "$(uname -m)" = arm64 ] || die "build on an Apple silicon Mac"
+
+# The data the engine reads at run time (engine.LEXICON, engine.MODERN,
+# engine.NGRAM, engine.MLX_MODEL); not new_words.tsv, ngrams.pkl or the
+# posts, which only modern_corpus.py and the evaluations read.
+DATA_FILES=(
+  mcbopomofo/BPMFBase.txt
+  mcbopomofo/BPMFMappings.txt
+  mcbopomofo/phrase.occ
+  corpora/ptt/lexicon.txt
+  corpora/ptt/counts.occ
+  corpora/ptt/char3.pkl
+)
+for f in "${DATA_FILES[@]}"; do
+  [ -f "$ROOT/data/$f" ] || die "data/$f is missing: run scripts/fetch_data.sh"
+done
+[ -f "$ROOT/data/mcbopomofo/LICENSE.txt" ] \
+  || die "data/mcbopomofo/LICENSE.txt is missing (the lexicon's MIT license must ship with it): run scripts/fetch_data.sh"
+[ -f "$ROOT/data/models/$MLX_MODEL_NAME/config.json" ] \
+  || die "data/models/$MLX_MODEL_NAME is missing: run .venv/bin/python ime/quantize_mlx.py"
+[ -f "$ROOT/data/models/$MLX_MODEL_NAME/LICENSE" ] \
+  || die "data/models/$MLX_MODEL_NAME/LICENSE is missing: the model's license must ship with it"
+
+echo "== 知音 $VERSION for macOS $MIN_MACOS+ (arm64) -> $APP"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$RES" "$APP/Contents/Library/LaunchAgents" "$CACHE"
+
+# --- The input method ------------------------------------------------------
+MAC="$ROOT/ime/macos"
+# The same sources and frameworks as ime/macos/build.sh.
+swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
+  -framework Cocoa -framework InputMethodKit -framework Carbon -framework ServiceManagement \
+  "$MAC/main.swift" "$MAC/InputController.swift" \
+  "$MAC/CandidatePanel.swift" "$MAC/EngineClient.swift" "$MAC/Setup.swift" \
+  -o "$APP/Contents/MacOS/Zhiyin"
+
+PLIST="$APP/Contents/Info.plist"
+cp "$MAC/Info.plist" "$PLIST"
+plutil -remove ZhiyinServerCommand "$PLIST"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
+plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$PLIST"
+plutil -lint "$PLIST" >/dev/null
+swift "$MAC/make_icon.swift" "$RES/icon.tiff"
+cp "$HERE/LaunchAgents/org.zhiyin.engine.app.plist" "$APP/Contents/Library/LaunchAgents/"
+plutil -lint "$APP/Contents/Library/LaunchAgents/org.zhiyin.engine.app.plist" >/dev/null
+
+# --- Python ----------------------------------------------------------------
+TARBALL="$CACHE/$(basename "$PYTHON_URL")"
+if [ ! -f "$TARBALL" ]; then
+  echo "downloading $PYTHON_URL"
+  curl -fL --progress-bar -o "$TARBALL.part" "$PYTHON_URL"
+  mv "$TARBALL.part" "$TARBALL"
+fi
+echo "$PYTHON_SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null \
+  || die "$TARBALL does not match PYTHON_SHA256 (delete it to download again)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+tar -xzf "$TARBALL" -C "$WORK"
+[ -x "$WORK/python/bin/python3" ] || die "the tarball holds no python/bin/python3"
+mv "$WORK/python" "$RES/python"
+PY="$RES/python/bin/python3"
+PYVER="$("$PY" -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+[ "$PYVER" = 3.12 ] || die "the bundled Python is $PYVER, not 3.12"
+STDLIB="$RES/python/lib/python$PYVER"
+SITE="$STDLIB/site-packages"
+
+# Wheels only (nothing compiled here), for arm64 macOS MIN_MACOS: uv picks
+# wheels by the target platform, not by this Mac's newer macOS. Exactly the
+# pinned list (--no-deps), then a check that nothing it needs is missing.
+export UV_CACHE_DIR="$CACHE/uv"
+export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+uv pip install --python "$PY" --break-system-packages --no-deps \
+  --only-binary :all: --python-platform aarch64-apple-darwin \
+  -r "$HERE/requirements-runtime.txt"
+uv pip check --python "$PY" || die "a runtime dependency is missing from release/requirements-runtime.txt"
+# Everything installed must be pinned there (pip itself comes with Python
+# and is removed below).
+normalize() { tr 'A-Z_.' 'a-z--'; }
+# A freeze line is "name==version" or, for pip, "name @ file:///...".
+installed="$(uv pip freeze --python "$PY" | sed -E 's/ *(==|@).*//' | normalize | grep -vx pip | sort)"
+pinned="$(grep -E '^[A-Za-z]' "$HERE/requirements-runtime.txt" | sed 's/==.*//' | normalize | sort)"
+[ "$installed" = "$pinned" ] || die "installed packages differ from the pinned list:
+$(diff <(echo "$pinned") <(echo "$installed") || true)"
+
+# The wheels' own minimum macOS (their platform tag) must not be past ours.
+newest="$(cat "$SITE"/*.dist-info/WHEEL | sed -n 's/^Tag: .*macosx_\([0-9]*\)_\([0-9]*\)_.*/\1.\2/p' | sort -V | tail -1)"
+if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$MIN_MACOS" | sort -V | tail -1)" != "$MIN_MACOS" ]; then
+  die "a wheel needs macOS $newest, past MIN_MACOS=$MIN_MACOS: pin older versions, or build with MIN_MACOS=$newest"
+fi
+
+# Prune what the daemon never runs: tests, the GUI and packaging tools,
+# headers and static libraries, and every cached bytecode file.
+rm -rf "$STDLIB"/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3,pydoc_data} \
+       "$STDLIB"/lib-dynload/_tkinter*.so "$SITE"/pip "$SITE"/pip-*.dist-info \
+       "$RES"/python/include "$RES"/python/share "$RES"/python/lib/pkgconfig \
+       "$RES"/python/lib/tcl* "$RES"/python/lib/tk* "$RES"/python/lib/itcl* "$RES"/python/lib/thread*
+find "$RES/python/lib" -maxdepth 1 -name '*.a' -delete
+find "$RES/python/bin" -mindepth 1 ! -name python3 ! -name "python$PYVER" -delete
+find "$STDLIB" -type d \( -name tests -o -name test \) -prune -exec rm -rf {} +
+find "$RES/python" \( -name __pycache__ -type d -prune -exec rm -rf {} + \) -o \( -name '*.py[co]' -delete \)
+
+# --- The engine --------------------------------------------------------------
+# engine.py imports char_ngram, collision_stats and context_eval (which
+# imports progress) at load; llama_lm only for the llama.cpp backend, which
+# the app does not use.
+ENGINE="$RES/engine"
+mkdir -p "$ENGINE/ime"
+for f in engine.py context_eval.py collision_stats.py char_ngram.py progress.py; do
+  cp "$ROOT/$f" "$ENGINE/"
+done
+for f in server.py sync.py settings.py; do
+  cp "$ROOT/ime/$f" "$ENGINE/ime/"
+done
+# engine.BUNDLED_MARK: the user's files in Application Support even when
+# these scripts are run by hand, without the app's environment.
+echo "Zhiyin $VERSION" > "$ENGINE/BUNDLED"
+
+# Bytecode, compiled now: the bundle is read-only (the app runs python -B),
+# and compiling transformers on every daemon start would cost seconds.
+# unchecked-hash: valid whatever the files' times become when installed.
+# Ours must compile; a file of the stdlib or the packages that does not is
+# only reported (a few are never imported: templates, leftovers).
+"$PY" -I -m compileall -q --invalidation-mode unchecked-hash "$ENGINE" || die "the engine does not compile"
+"$PY" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash "$STDLIB" \
+  || echo "warning: compileall reported errors; those files compile on import, unsaved"
+
+# --- Data ----------------------------------------------------------------------
+for f in "${DATA_FILES[@]}"; do
+  mkdir -p "$(dirname "$RES/data/$f")"
+  cp "$ROOT/data/$f" "$RES/data/$f"
+done
+mkdir -p "$RES/data/models"
+cp -R "$ROOT/data/models/$MLX_MODEL_NAME" "$RES/data/models/"
+rm -f "$RES/data/models/$MLX_MODEL_NAME/README.md"  # mlx_lm's generated card, if any
+
+# --- Licenses and the uninstaller -------------------------------------------------
+cp "$ROOT/LICENSE" "$RES/LICENSE"
+cp "$HERE/THIRD_PARTY_NOTICES.md" "$RES/THIRD_PARTY_NOTICES.md"
+cp "$ROOT/data/mcbopomofo/LICENSE.txt" "$RES/data/mcbopomofo/LICENSE.txt"
+cp "$HERE/uninstall.sh" "$RES/uninstall.sh"
+chmod 755 "$RES/uninstall.sh"
+
+# --- Checks ------------------------------------------------------------------------
+# Nothing personal: no file of data/personal/, by name or by content hash.
+# Only files over 64 bytes are hashed: an empty or tiny file (a fresh log, a
+# lock) has the same content as many a package's empty __init__.py; the
+# name check below covers those.
+if [ -d "$ROOT/data/personal" ]; then
+  find "$ROOT/data/personal" -type f -size +64c -exec shasum -a 256 {} + 2>/dev/null | awk '{print $1}' | sort -u > "$WORK/personal.sha"
+  find "$APP" -type f -exec shasum -a 256 {} + | awk '{print $1}' | sort -u > "$WORK/app.sha"
+  [ -z "$(comm -12 "$WORK/personal.sha" "$WORK/app.sha")" ] || die "a file of data/personal/ is inside the app"
+fi
+if find "$APP" \( -name 'model*.json' -path '*/Resources/data/*' ! -path "*/$MLX_MODEL_NAME/*" \) \
+     -o -name 'ime_log*.jsonl' -o -name 'messages.jsonl' | grep -q .; then
+  die "personal files (counts, typing log, messages) found inside the app"
+fi
+
+# Every Mach-O file must run on MIN_MACOS (its LC_BUILD_VERSION minos).
+while IFS= read -r -d '' f; do
+  file -b "$f" | grep -q Mach-O || continue
+  minos="$(otool -l "$f" 2>/dev/null | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')"
+  if [ -n "$minos" ] && [ "$(printf '%s\n%s\n' "$minos" "$MIN_MACOS" | sort -V | tail -1)" != "$MIN_MACOS" ]; then
+    die "$f needs macOS $minos, past MIN_MACOS=$MIN_MACOS"
+  fi
+  lipo -archs "$f" 2>/dev/null | grep -qw arm64 || die "$f has no arm64 code"
+done < <(find "$APP" -type f -print0)
+
+# Smoke test, on the CPU, in an empty home folder: the engine and the model
+# libraries import from the bundle alone (no model is loaded).
+SMOKE_HOME="$WORK/home"
+mkdir -p "$SMOKE_HOME"
+env -i HOME="$SMOKE_HOME" ZHIYIN_BUNDLED=1 ZHIYIN_DATA="$RES/data" HF_HUB_OFFLINE=1 \
+  "$PY" -I -B -c "
+import os, sys
+sys.path.insert(0, '$ENGINE')
+import engine, mlx.core, mlx_lm, transformers  # noqa
+assert engine.BUNDLED and engine.DATA == '$RES/data', engine.DATA
+assert engine.PERSONAL.startswith('$SMOKE_HOME/'), engine.PERSONAL
+assert engine.log_path() is None
+assert os.path.isdir(engine.MLX_MODEL) and os.path.exists(engine.NGRAM)
+print('smoke test: engine', engine.DATA, '| mlx', mlx.core.__version__)
+"
+xattr -cr "$APP"
+du -sh "$APP"
+echo "built $APP (unsigned; next: release/sign.sh)"

@@ -1,0 +1,93 @@
+#!/bin/bash
+# Runs as root before the package installs /Library/Input Methods/Zhiyin.app.
+# Its output goes to /var/log/install.log. Nothing here may fail the install:
+# every step is best effort and says what it did.
+#
+# 1. Stops the input method (the release app and any development build: both
+#    run as "Zhiyin", the old name as "Shouma") and the release app's ranking
+#    daemons, for every user; a daemon saves its counts when stopped.
+# 2. For the user at the console, retires a development setup from this
+#    repository, which would otherwise compete with the installed app (the
+#    first daemon to start keeps the lock, and a development daemon keeps its
+#    counts in its checkout): stops its daemons and its launchd agents
+#    (org.zhiyin.engine, and org.bestjuein.engine from before the rename)
+#    and removes their plists, and the copies of the app in
+#    ~/Library/Input Methods/. The checkout, its data and
+#    ~/Library/Application Support/Zhiyin are left alone.
+# 3. Removes the previous release app, so no file of an older version (an
+#    old Python package's module) outlives the upgrade.
+set -u
+APP="/Library/Input Methods/Zhiyin.app"
+log() { echo "Zhiyin preinstall: $*"; }
+
+# Waits up to 5 s for processes matching `pkill` arguments to exit.
+wait_gone() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep "$@" >/dev/null || return 0
+    sleep 0.5
+  done
+  log "still running after 5 s: $(pgrep "$@" | tr '\n' ' ')"
+}
+
+for name in Zhiyin Shouma; do
+  if pkill -x "$name"; then
+    log "stopped the running $name input method"
+  fi
+done
+BUNDLED_DAEMON='Zhiyin\.app/Contents/Resources/engine/ime/server\.py'
+if pkill -TERM -f "$BUNDLED_DAEMON"; then
+  log "stopped the release app's ranking daemon(s)"
+  wait_gone -f "$BUNDLED_DAEMON"
+fi
+
+USER_NAME="$(stat -f %Su /dev/console 2>/dev/null || true)"
+case "$USER_NAME" in
+  "" | root | loginwindow | _mbsetupuser)
+    log "no user at the console: development setups left as they are"
+    ;;
+  *)
+    USER_ID="$(id -u "$USER_NAME")"
+    USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
+    for label in org.zhiyin.engine org.bestjuein.engine; do
+      if launchctl bootout "gui/$USER_ID/$label" 2>/dev/null; then
+        log "stopped the development launchd agent $label of $USER_NAME"
+      fi
+      plist="$USER_HOME/Library/LaunchAgents/$label.plist"
+      if [ -n "$USER_HOME" ] && [ -f "$plist" ]; then
+        rm -f "$plist" && log "removed $plist (ime/agent.sh install makes it again)"
+      fi
+    done
+    # A Python running some checkout's ime/server.py. Any case (-i): Homebrew's
+    # framework Python runs as .../Python.app/Contents/MacOS/Python.
+    DEV_DAEMON='/python[0-9.]* (.* )?([^ ]*/)?ime/server\.py( |$)'
+    stopped=
+    # The daemon writes its pid into its lock file: stop that one first, if
+    # it still runs ime/server.py (the pid may since belong to another process).
+    lockfile="$USER_HOME/Library/Application Support/Zhiyin/engine.sock.lock"
+    if [ -n "$USER_HOME" ] && [ -f "$lockfile" ]; then
+      pid="$(tr -cd '0-9' < "$lockfile" | head -c 10)"
+      if [ -n "$pid" ] && ps -p "$pid" -o command= 2>/dev/null | grep -q 'ime/server\.py' \
+         && [ "$(ps -p "$pid" -o uid= 2>/dev/null | tr -d ' ')" = "$USER_ID" ]; then
+        kill -TERM "$pid" 2>/dev/null && stopped=1
+      fi
+    fi
+    if pkill -i -TERM -u "$USER_ID" -f "$DEV_DAEMON"; then
+      stopped=1
+    fi
+    if [ -n "$stopped" ]; then
+      log "stopped development ranking daemon(s) of $USER_NAME"
+      wait_gone -i -u "$USER_ID" -f "$DEV_DAEMON"
+    fi
+    for old in Zhiyin.app Shouma.app; do
+      copy="$USER_HOME/Library/Input Methods/$old"
+      if [ -n "$USER_HOME" ] && [ -d "$copy" ]; then
+        rm -rf "$copy" && log "removed the development copy $copy"
+      fi
+    done
+    ;;
+esac
+
+if [ -d "$APP" ]; then
+  rm -rf "$APP" && log "removed the previous $APP"
+fi
+exit 0

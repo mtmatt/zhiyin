@@ -6,7 +6,8 @@ Two parts:
   behind a Unix socket at `~/Library/Application Support/Zhiyin/engine.sock`
   (folder mode 0700, so only this user can connect). Logs to `server.log` in
   that folder. Personal counts: `data/personal/model.json`, or with sync on
-  this machine's file in the shared folder (see below); each commit is
+  this machine's file in the shared folder (see below). With the typing log
+  turned on (off by default: see [Typing log](#typing-log)), each commit is
   logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word; the
   first line of a month moves the file holding the previous one to
   `ime_log-YYYY-MM.jsonl`), and
@@ -19,6 +20,21 @@ Two parts:
   or later, keeps it, and so does moving the cursor back over them.
 - `macos/` — the input method itself (Swift, InputMethodKit). It starts the
   daemon when it cannot connect, so there is nothing else to launch.
+
+This page is about running from this checkout. The installer package for
+other people, and how the installed app differs (its own Python, its files in
+`~/Library/Application Support/Zhiyin/`), is in
+[release/README.md](../release/README.md); see also
+[Installed app vs. checkout](#installed-app-vs-checkout) below.
+
+The installed package and a development setup cannot run on one account at
+once: the package's login agent starts its own daemon at every login, the two
+daemons race for the same lock and socket in
+`~/Library/Application Support/Zhiyin/`, and the winner serves both input
+methods with its own code and counts file. If `/Library/Input Methods/Zhiyin.app`
+exists, remove it with its `Contents/Resources/uninstall.sh` before installing
+from this checkout; `ime/agent.sh install` refuses until then, and
+`ime/macos/build.sh` warns.
 
 Do not run `proto.py` while the input method is in use: both write the
 personal counts.
@@ -146,13 +162,34 @@ If both Macs already learned from the same `data/personal/messages.jsonl`,
 enable sync on one with its counts and start the other from an empty
 `model.json` (move it away first), or those messages count twice.
 
+## Typing log
+
+The daemon can record each word committed or given up (see above) in a
+typing log, for the typing report below. It holds what you typed, so it is
+off unless turned on:
+
+```bash
+.venv/bin/python ime/settings.py log on      # data/personal/ime_log.jsonl
+.venv/bin/python ime/settings.py log ~/somewhere/ime_log.jsonl
+.venv/bin/python ime/settings.py log off
+.venv/bin/python ime/settings.py status
+```
+
+The setting is `"log"` in `~/Library/Application Support/Zhiyin/config.json`
+(`true`, or a path), beside the sync folder, which it leaves as it is.
+Changing it stops the daemon, which the input method starts again with the
+new setting on the next keystroke. `ime/server.py --log [PATH]` logs for one
+run whatever the setting, `--no-log` does not. `engine.log_path()` resolves
+the setting, for the daemon and `ime/log_report.py` alike.
+
 ## Typing report
 
 ```bash
 .venv/bin/python ime/log_report.py [--days N] [--now] [--replay]
 ```
 
-summarises `data/personal/ime_log.jsonl` for the last N whole days (yesterday
+summarises the typing log (`data/personal/ime_log.jsonl`, or where
+`ime/settings.py log` put it; `--log PATH` another) for the last N whole days (yesterday
 by default; `--now` ends the window at this moment) next to the N days
 before: first-candidate hits, how much of each word was typed (first symbol
 per character, mixed, spelled out), keys per character, how words were
@@ -177,8 +214,45 @@ recorded by hash, so running it again after editing a post counts only the
 changed paragraphs, and with sync on, another machine never counts it again.
 It stops the ranking daemon while saving.
 
+## Installed app vs. checkout
+
+The engine runs either from this checkout or from the installed app
+(`release/build_app.sh` copies it into `Zhiyin.app/Contents/Resources/engine/`),
+and `engine.py` decides where its files are:
+
+| | Checkout | Installed app (`engine.BUNDLED`) |
+| --- | --- | --- |
+| Read-only data (`engine.DATA`) | `data/` | `Contents/Resources/data/` |
+| Personal counts (`engine.PERSONAL`) | `data/personal/model.json` | `~/Library/Application Support/Zhiyin/model.json` |
+| Typing log, when on (`engine.DEFAULT_LOG`) | `data/personal/ime_log.jsonl` | `~/Library/Application Support/Zhiyin/ime_log.jsonl` |
+| Settings, socket, `server.log` | `~/Library/Application Support/Zhiyin/` | the same |
+
+A run is bundled when `ZHIYIN_BUNDLED=1` is set (the app and its login agent
+set it) or when the file `BUNDLED`, which `build_app.sh` writes, is beside
+`engine.py`. `ZHIYIN_DATA=DIR` points the read-only data at another folder
+in either kind of run, without moving the personal files. With sync on, both
+use the same file in the shared folder.
+
+The installed app loads the LM already quantized, from
+`data/models/qwen3-0.6b-base-mlx-4bit/` (`engine.MLX_MODEL`), with no network.
+From a checkout, `engine.load_lm` uses that folder too when it exists, and
+otherwise the Hugging Face cache, quantizing at load as before. It is made by
+
+```bash
+.venv/bin/python ime/quantize_mlx.py [--device cpu|gpu] [--verify]
+```
+
+which quantizes exactly as the daemon does (the same function,
+`context_eval.load_mlx_model`) and checks that the saved model loads into
+identical weights. It runs on the CPU by default, beside the input method;
+CPU and GPU quantization could round a few weights differently, so
+`--verify --device gpu` compares the folder with the GPU's quantization the
+daemon used before.
+
 ## Uninstall
 
+This removes a development install; the installed app has
+`Contents/Resources/uninstall.sh` (see [release/README.md](../release/README.md)).
 Remove it from Input Sources, then:
 
 ```bash

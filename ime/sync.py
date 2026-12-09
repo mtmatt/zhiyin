@@ -2,7 +2,9 @@
 """Share the personal counts between machines through a synced folder.
 
   enable DIR   use DIR (e.g. a folder in iCloud Drive) for this machine's counts
-  disable      go back to data/personal/model.json on this machine
+  disable      go back to this machine's own counts file (engine.PERSONAL:
+               data/personal/model.json, or model.json in
+               ~/Library/Application Support/Zhiyin for the installed app)
   status       show the setting and the machines' files in the folder
 
 Each machine writes only its own model-<machine>.json in DIR and reads all the
@@ -24,6 +26,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -36,6 +39,12 @@ import engine as eg  # noqa: E402
 LOCK = os.path.join(eg.SUPPORT, "engine.sock.lock")  # held by ime/server.py, with its pid
 
 
+# A Python running ime/server.py, after any interpreter flags; the path may
+# hold spaces (the installed app's is in /Library/Input Methods/). Any case:
+# Homebrew's framework Python runs as .../Python.app/Contents/MacOS/Python.
+DAEMON_COMMAND = re.compile(r"(^|/)python[\d.]*\s(.*\s)?(\S*/)?ime/server\.py(\s|$)", re.IGNORECASE)
+
+
 def daemon_pids():
     """Running ime/server.py processes, found by their command line (for a
     daemon too old to record its pid in the lock file)."""
@@ -43,11 +52,15 @@ def daemon_pids():
     pids = []
     for line in out.splitlines():
         pid, _, command = line.strip().partition(" ")
-        words = command.split()
-        if len(words) >= 2 and "python" in os.path.basename(words[0]).lower() \
-                and words[1].endswith("ime/server.py"):
+        if DAEMON_COMMAND.search(command.strip()):
             pids.append(int(pid))
     return pids
+
+
+def is_daemon(pid):
+    """Whether pid is alive and running ime/server.py (whatever runs it)."""
+    out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    return "ime/server.py" in out
 
 
 def hold_daemon_lock():
@@ -68,12 +81,14 @@ def hold_daemon_lock():
     text = lock.read().strip()
     # The pid in the lock file is the last daemon's; another tool holding the
     # lock writes none, and the pid may since belong to something else.
-    running = daemon_pids()
-    pids = [int(text)] if text.isdigit() and int(text) in running else running
+    if text.isdigit() and is_daemon(int(text)):
+        pids = [int(text)]
+    else:
+        pids = daemon_pids()
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # gone, or another user's
             pass
     for _ in range(100):
         try:
@@ -82,14 +97,6 @@ def hold_daemon_lock():
         except BlockingIOError:
             time.sleep(0.1)
     sys.exit("the ranking daemon did not stop; nothing changed")
-
-
-def write_config(sync_dir):
-    os.makedirs(eg.SUPPORT, mode=0o700, exist_ok=True)
-    tmp = eg.CONFIG + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"sync_dir": sync_dir} if sync_dir else {}, f)
-    os.replace(tmp, eg.CONFIG)
 
 
 def read_json(path):
@@ -201,7 +208,7 @@ def main():
         else:
             eg.forget_shared_file()
         put_record(os.path.dirname(now.path), target_dir)
-        write_config(target_dir)
+        eg.write_config(sync_dir=target_dir)  # other settings (the log) stay
         print(f"sync on: {target_dir}")
     else:
         if os.path.exists(eg.PERSONAL):
@@ -210,7 +217,7 @@ def main():
             print(f"moved the old local counts to {backup}")
         put_counts(now.path, eg.PERSONAL)
         put_record(now.shared_dir, os.path.dirname(eg.PERSONAL))
-        write_config(None)
+        eg.write_config(sync_dir=None)
         eg.forget_shared_file()
         print("sync off: counts are local again (the shared folder is left as it is)")
     lock.close()

@@ -19,7 +19,7 @@ PTT=https://huggingface.co/datasets/yuhuanstudio/PTT-pretrain-zhtw/resolve/3b423
 # Downloads $1 to $2, replacing $2 only when the download differs: a file
 # that did not change keeps its time, so what was built from it stays built.
 fetch() {
-  curl -fsSL -o "$2.new" "$1"
+  curl -fsSL -o "$2.new" "$1" || { rm -f "$2.new"; return 1; }
   if cmp -s "$2.new" "$2"; then rm "$2.new"; else mv "$2.new" "$2"; fi
 }
 
@@ -52,6 +52,9 @@ mkdir -p "$ROOT/data/mcbopomofo" "$ROOT/data/ud_gsd" "$ROOT/data/corpora/ptt"
 for f in BPMFMappings.txt BPMFBase.txt phrase.occ; do
   fetch "$MC/$f" "$ROOT/data/mcbopomofo/$f"
 done
+# Its MIT license, shipped with the lexicon in a release (release/build_app.sh).
+fetch https://raw.githubusercontent.com/openvanilla/McBopomofo/master/LICENSE.txt "$ROOT/data/mcbopomofo/LICENSE.txt" \
+  || { rm -f "$ROOT/data/mcbopomofo/LICENSE.txt.new"; echo "McBopomofo's LICENSE.txt was not found; a release needs it" >&2; }
 for f in zh_gsd-ud-dev.conllu zh_gsd-ud-test.conllu LICENSE.txt; do
   fetch "$UD/$f" "$ROOT/data/ud_gsd/$f"
 done

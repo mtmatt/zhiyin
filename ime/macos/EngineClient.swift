@@ -4,8 +4,8 @@ import Foundation
 ///
 /// Every request runs on one serial queue, so replies match requests in order.
 /// When the daemon is not reachable the client starts it (at most once a
-/// minute) with the command the build wrote into Info.plist, and answers nil
-/// meanwhile: the input method keeps working, only without candidates.
+/// minute) with `DaemonCommand.current`, and answers nil meanwhile: the
+/// input method keeps working, only without candidates.
 final class EngineClient {
     static let shared = EngineClient()
 
@@ -16,16 +16,15 @@ final class EngineClient {
     private var buffer = Data()
     private var lastLaunch: Date?
     private let socketPath: String
-    private let serverCommand: [String]
+    private let serverCommand: DaemonCommand?
     private let serverLog: String
 
     private init() {
-        let info = Bundle.main.infoDictionary ?? [:]
         let support = (NSHomeDirectory() as NSString)
             .appendingPathComponent("Library/Application Support/Zhiyin")
         socketPath = (support as NSString).appendingPathComponent("engine.sock")
         serverLog = (support as NSString).appendingPathComponent("server.log")
-        serverCommand = info["ZhiyinServerCommand"] as? [String] ?? []
+        serverCommand = DaemonCommand.current
     }
 
     /// Marks every earlier `request` as stale and returns the new generation.
@@ -154,7 +153,7 @@ final class EngineClient {
 
     private func launchServer() {
         if let last = lastLaunch, Date().timeIntervalSince(last) < 60 { return }
-        guard let executable = serverCommand.first else { return }
+        guard let command = serverCommand else { return }
         lastLaunch = Date()
         let folder = (socketPath as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(
@@ -166,8 +165,9 @@ final class EngineClient {
         let log = FileHandle(forWritingAtPath: serverLog)
         log?.seekToEndOfFile()
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = Array(serverCommand.dropFirst())
+        process.executableURL = URL(fileURLWithPath: command.executable)
+        process.arguments = command.arguments
+        process.environment = command.environment
         process.standardOutput = log
         process.standardError = log
         try? process.run()
@@ -178,4 +178,53 @@ final class EngineClient {
 /// semaphore signals and read only after it.
 private final class ReplyBox {
     var reply: [String: Any]?
+}
+
+/// How to start the ranking daemon (ime/server.py).
+///
+/// A development build (ime/macos/build.sh) writes the command into
+/// Info.plist as ZhiyinServerCommand: the checkout's .venv Python and its
+/// ime/server.py, with the user's environment as it is. A release build
+/// (release/build_app.sh) has none and runs what it carries in
+/// Contents/Resources: python/bin/python3 with engine/ime/server.py, reading
+/// data/. The bundled Python runs isolated (-I: no PYTHON* variables, no
+/// user site-packages, not even the script's folder on sys.path, which
+/// server.py adds itself) and writes no bytecode (-B; -I would ignore
+/// PYTHONDONTWRITEBYTECODE): the bundle is read-only and signed.
+/// ZHIYIN_BUNDLED tells engine.py to keep the user's files in
+/// ~/Library/Application Support/Zhiyin; the HF_* variables keep the model
+/// libraries off the network.
+struct DaemonCommand {
+    let executable: String
+    let arguments: [String]
+    /// The whole environment to run it with: this process's, plus the
+    /// bundled Python's variables.
+    let environment: [String: String]
+    /// Whether it is the release build's bundled Python.
+    let bundled: Bool
+
+    static let current: DaemonCommand? = resolve(Bundle.main)
+
+    static func resolve(_ bundle: Bundle) -> DaemonCommand? {
+        let inherited = ProcessInfo.processInfo.environment
+        if let command = bundle.infoDictionary?["ZhiyinServerCommand"] as? [String],
+           let executable = command.first {
+            return DaemonCommand(executable: executable, arguments: Array(command.dropFirst()),
+                                 environment: inherited, bundled: false)
+        }
+        guard let resources = bundle.resourceURL else { return nil }
+        let python = resources.appendingPathComponent("python/bin/python3").path
+        let server = resources.appendingPathComponent("engine/ime/server.py").path
+        guard FileManager.default.isExecutableFile(atPath: python) else { return nil }
+        let extra = [
+            "ZHIYIN_BUNDLED": "1",
+            "ZHIYIN_DATA": resources.appendingPathComponent("data").path,
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+        ]
+        return DaemonCommand(executable: python, arguments: ["-I", "-B", server],
+                             environment: inherited.merging(extra) { _, new in new },
+                             bundled: true)
+    }
 }

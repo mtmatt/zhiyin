@@ -10,10 +10,11 @@ APP="$HERE/build/Zhiyin.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-swiftc -O -swift-version 5 -target arm64-apple-macos13.0 \
-  -framework Cocoa -framework InputMethodKit \
+# The same sources and flags as release/build_app.sh.
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
+  -framework Cocoa -framework InputMethodKit -framework Carbon -framework ServiceManagement \
   "$HERE/main.swift" "$HERE/InputController.swift" \
-  "$HERE/CandidatePanel.swift" "$HERE/EngineClient.swift" \
+  "$HERE/CandidatePanel.swift" "$HERE/EngineClient.swift" "$HERE/Setup.swift" \
   -o "$APP/Contents/MacOS/Zhiyin"
 
 sed -e "s|__PYTHON__|$ROOT/.venv/bin/python|" \
@@ -27,3 +28,8 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 swift "$HERE/make_icon.swift" "$APP/Contents/Resources/icon.tiff"
 codesign --force --sign - "$APP"
 echo "built $APP"
+if [ -d "/Library/Input Methods/Zhiyin.app" ]; then
+  # Its login agent's daemon would serve this build too (ime/README.md).
+  echo "warning: the installed 知音 package is in /Library/Input Methods/; remove it" \
+       "(its Contents/Resources/uninstall.sh) before installing this build" >&2
+fi

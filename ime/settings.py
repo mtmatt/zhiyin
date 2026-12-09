@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Show or change the input method's settings (engine.CONFIG).
+
+  status          show every setting
+  log on          keep the typing log (ime_log.jsonl) at its default place:
+                  data/personal/ for this checkout, ~/Library/Application
+                  Support/Zhiyin/ for the installed app
+  log PATH        keep the typing log at PATH instead
+  log off         stop logging (the default); the log already written stays
+  import-counts PATH
+                  add the learned counts in PATH (e.g. a checkout's
+                  data/personal/model.json) to this one's counts file, by the
+                  larger value of each count
+
+The typing log records each word committed or given up, with the keys typed
+and up to 50 characters of the text before it, for ime/log_report.py. It
+never leaves this machine, but it does hold what you typed, so it is off
+unless you turn it on. Changing it stops the ranking daemon, so the new
+setting applies at once: the input method starts it again on the next
+keystroke. The sync folder (ime/sync.py) is a setting too, and stays as it is.
+
+import-counts stops the ranking daemon the same way, so it saves first and
+cannot write its older counts over the merged file afterwards. With sync on,
+the counts go into this machine's file in the sync folder.
+
+Usage: .venv/bin/python ime/settings.py status | log on|off|PATH | import-counts PATH
+"""
+
+import argparse
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)  # sync, beside this file (not on the path under python -I)
+import engine as eg  # noqa: E402
+import sync  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("command", choices=["status", "log", "import-counts"])
+    ap.add_argument("value", nargs="?", help="log: on, off or a file path; import-counts: a counts file")
+    args = ap.parse_args()
+    os.umask(0o077)
+
+    if args.command == "status":
+        config = eg.read_config()
+        print(f"settings file: {eg.CONFIG}")
+        print(f"counts file: {eg.storage().path}")
+        print(f"sync folder: {config.get('sync_dir') or 'off'}")
+        print(f"typing log: {eg.log_path(config) or 'off'}")
+        return
+
+    if args.command == "import-counts":
+        if not args.value:
+            ap.error("import-counts needs a counts file")
+        src = os.path.abspath(os.path.expanduser(args.value))
+        if not os.path.isfile(src):
+            sys.exit(f"{src} does not exist; nothing changed")
+        now = eg.storage()
+        dst = now.path
+        if src == os.path.abspath(dst):
+            sys.exit(f"{src} is already the counts file; nothing changed")
+        lock = sync.hold_daemon_lock()  # it saves, then cannot start meanwhile
+        if not eg.fetch_from_icloud(dst):
+            sys.exit(f"{dst} is in iCloud only; download it first. Nothing changed")
+        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+        sync.put_counts(src, dst)
+        if now.shared_dir:
+            eg.remember_shared_file(dst)  # as sync.py enable does
+        lock.close()
+        return
+
+    if not args.value:
+        ap.error("log needs on, off or a file path")
+    if args.value == "on":
+        setting = True
+    elif args.value == "off":
+        setting = None  # removed: off is the default
+    else:
+        setting = os.path.abspath(os.path.expanduser(args.value))
+    lock = sync.hold_daemon_lock()  # it reads the setting when it starts
+    eg.write_config(log=setting)
+    lock.close()
+    print(f"typing log: {eg.log_path() or 'off'}")
+
+
+if __name__ == "__main__":
+    main()

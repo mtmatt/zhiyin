@@ -116,6 +116,44 @@ def sentence_text(sent):
     return "".join(form + (" " if space else "") for form, space in sent).strip()
 
 
+def load_mlx_model(model_id, quantize_bits=None, group_size=64, return_config=False):
+    """(model, tokenizer[, config]) of `model_id` (a Hugging Face id or a
+    local folder) through mlx_lm, with its Linear and Embedding layers
+    quantized to `quantize_bits` (None: as saved) unless it was saved
+    quantized. ContextLM loads this way, and ime/quantize_mlx.py too, so the
+    model it saves quantized holds exactly the weights this makes."""
+    import resource
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    # mlx_lm raises the open-file limit to (2048, 4096) on import, which
+    # fails in a shell whose hard limit is lower; clamp it to that limit.
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    set_limit = resource.setrlimit
+
+    def clamped(which, limits):
+        if which == resource.RLIMIT_NOFILE and hard != resource.RLIM_INFINITY:
+            limits = tuple(min(x, hard) for x in limits)
+        return set_limit(which, limits)
+
+    resource.setrlimit = clamped
+    try:
+        from mlx_lm import load
+    finally:
+        resource.setrlimit = set_limit
+
+    model, tokenizer, config = load(model_id, return_config=True)
+    if quantize_bits is not None:
+        already_q = any(
+            isinstance(m, nn.QuantizedLinear) for _, m in model.named_modules()
+        )
+        if not already_q:
+            nn.quantize(model, group_size=group_size, bits=quantize_bits)
+            mx.eval(model.parameters())
+    return (model, tokenizer, config) if return_config else (model, tokenizer)
+
+
 class ContextLM:
     """Causal LM holding a KV cache of the context; scores many candidates at once."""
 
@@ -123,41 +161,15 @@ class ContextLM:
     _MAX_PREFIX_CACHE = 192
 
     def __init__(self, model_id, chunk, cache_limit_mb, quantize_bits=None, group_size=64):
-        import resource
-
         import mlx.core as mx
-        import mlx.nn as nn
         import numpy as np
-
-        # mlx_lm raises the open-file limit to (2048, 4096) on import, which
-        # fails in a shell whose hard limit is lower; clamp it to that limit.
-        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
-        set_limit = resource.setrlimit
-
-        def clamped(which, limits):
-            if which == resource.RLIMIT_NOFILE and hard != resource.RLIM_INFINITY:
-                limits = tuple(min(x, hard) for x in limits)
-            return set_limit(which, limits)
-
-        resource.setrlimit = clamped
-        try:
-            from mlx_lm import load
-        finally:
-            resource.setrlimit = set_limit
 
         # MLX keeps freed GPU buffers for reuse; uncapped, that pool grows with
         # every new batch shape and pushes the machine into swap.
         mx.set_cache_limit(cache_limit_mb * 1024 * 1024)
         self.mx = mx
         self.np = np
-        self.model, self.tokenizer = load(model_id)
-        if quantize_bits is not None:
-            already_q = any(
-                isinstance(m, nn.QuantizedLinear) for _, m in self.model.named_modules()
-            )
-            if not already_q:
-                nn.quantize(self.model, group_size=group_size, bits=quantize_bits)
-                mx.eval(self.model.parameters())
+        self.model, self.tokenizer = load_mlx_model(model_id, quantize_bits, group_size)
         self.chunk = chunk
         self.cache = None
         self.last_logprobs = None

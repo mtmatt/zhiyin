@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Summarise the input method's typing log (data/personal/ime_log.jsonl).
+"""Summarise the input method's typing log (ime_log.jsonl).
+
+The log is the one engine.log_path() names: data/personal/ime_log.jsonl by
+default, once turned on with `ime/settings.py log on` (it is off unless so).
 
 Prints a Markdown report on the commits of the last N whole days (ending at
 local midnight, so a daily run reports yesterday; --now ends at this moment),
@@ -49,7 +52,9 @@ sys.path.insert(0, os.path.dirname(HERE))
 import char_ngram  # noqa: E402
 import engine as eg  # noqa: E402
 
-LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
+# Where the daemon writes the log; where it would, when the log is off now
+# (one kept before it was turned off is still reported).
+LOG = eg.log_path() or eg.DEFAULT_LOG
 PAGE = 4  # candidates per page (pageSize in ime/macos/InputController.swift)
 PICK_KEYS = set("!@#$%^&*(")
 MOVE_KEYS = {"⇥", "⇤", "↓", "↑"}
@@ -506,7 +511,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--days", type=int, default=1, help="window length in days (default 1)")
     ap.add_argument("--now", action="store_true", help="end the window now, not at midnight")
-    ap.add_argument("--log", default=LOG)
+    ap.add_argument("--log", default=LOG, help=f"the log (default: {LOG})")
     ap.add_argument("--worst", type=int, default=15, help="worst-ranked commits to list")
     ap.add_argument("--replay", action="store_true", help="rank the logged words again with the engine as it is now")
     args = ap.parse_args()

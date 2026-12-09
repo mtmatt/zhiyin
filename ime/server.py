@@ -10,7 +10,7 @@ One JSON object per line in each direction:
   {"op": "commit", "word": "我們", "context": ... | null, "log": {...}}
       -> {"ok": true}            learns the word (and, if log.rank is over 1,
                                  that it was chosen for log.symbols); appends
-                                 "log" to ime_log.jsonl,
+                                 "log" to ime_log.jsonl (when the log is on),
                                  with the last LOG_CONTEXT_CHARS of the text it
                                  was ranked after and the previous word
   {"op": "commit_text", "text": "，"}  -> {"ok": true}   context only
@@ -18,8 +18,9 @@ One JSON object per line in each direction:
       an English word typed outside the candidates; learned as a term
       once seen twice (also from English found in "context")
   {"op": "abandon", "log": {...}} -> {"ok": true}
-      a word given up before commit: appends "log" to ime_log.jsonl
-      with "event": "abandon" and the context; nothing is learned
+      a word given up before commit: appends "log" to ime_log.jsonl (when
+      the log is on) with "event": "abandon" and the context; nothing is
+      learned
   A request's "context" may come with "cut" (the front end cut it at its
   window), "after" (the text after the cursor) and "deleted" (deleting keys
   sent to the app since the last commit). One that shows the last commits
@@ -39,7 +40,12 @@ A null context means the app would not say what precedes the cursor; the
 engine then keeps its own record of what was committed. The input method
 starts this daemon itself when it cannot connect.
 
-Usage: .venv/bin/python ime/server.py [--socket PATH] [--personal PATH] [--no-lm] [--no-log]
+The typing log (ime_log.jsonl) is off unless turned on: "log" in the
+settings file (engine.log_path; ime/settings.py log on|off) or --log here;
+--no-log keeps it off whatever the settings say.
+
+Usage: .venv/bin/python ime/server.py [--socket PATH] [--personal PATH] [--no-lm]
+       [--log [PATH] | --no-log] [--redirect-output]
 """
 
 import argparse
@@ -59,7 +65,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import engine as eg  # noqa: E402
 
 SOCKET = os.path.join(eg.SUPPORT, "engine.sock")
-LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
+SERVER_LOG = os.path.join(eg.SUPPORT, "server.log")  # this daemon's own messages (--redirect-output)
 # Every character of the most crowded syllable (ㄧˋ: 132, rare ones past
 # the 130th) must be reachable once its Zhuyin is typed in full.
 MAX_CANDIDATES = 400
@@ -382,7 +388,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--socket", default=SOCKET)
     ap.add_argument("--no-lm", action="store_true")
-    ap.add_argument("--no-log", action="store_true", help="do not record commits")
+    ap.add_argument(
+        "--log", nargs="?", const=eg.DEFAULT_LOG, metavar="PATH",
+        help=f"record commits in the typing log (default: as configured, off unless turned on; "
+             f"with no PATH, {eg.DEFAULT_LOG})",
+    )
+    ap.add_argument("--no-log", action="store_true", help="do not record commits, whatever the settings say")
+    ap.add_argument(
+        "--redirect-output", action="store_true",
+        help=f"append this daemon's output to {SERVER_LOG} (for the app's login agent, "
+             "whose launchd plist cannot name a path in the home folder)",
+    )
     ap.add_argument("--bf16", action="store_true", help="keep LM weights in full precision (no 4-bit)")
     ap.add_argument("--exact", action="store_true", help="disable prefix budget (score all page-1 candidates)")
     ap.add_argument("--no-precompute", action="store_true", help="disable idle key-1 prefix precomputation")
@@ -398,6 +414,15 @@ def main():
     # Everything this daemon writes (personal counts, log, socket) holds what
     # the user typed: readable by this user only.
     os.umask(0o077)
+    if args.redirect_output:
+        os.makedirs(eg.SUPPORT, mode=0o700, exist_ok=True)
+        out = os.open(SERVER_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        os.dup2(out, sys.stdout.fileno())
+        os.dup2(out, sys.stderr.fileno())
+        os.close(out)
+    log_path = None if args.no_log else (args.log and os.path.abspath(os.path.expanduser(args.log))) or eg.log_path()
+    if log_path:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)  # 0700 under the umask
     # A daemon from before the rename to 知音 still running would keep its own
     # socket and save over the same personal counts as this one.
     old_lock = os.path.join(eg.OLD_SUPPORT, "engine.sock.lock")
@@ -408,8 +433,8 @@ def main():
             except BlockingIOError:
                 log(f"a daemon from before the rename is running ({old_lock}); exiting")
                 return
-    for path in (args.personal or eg.storage().path, LOG):
-        if os.path.exists(path):
+    for path in (args.personal or eg.storage().path, log_path):
+        if path and os.path.exists(path):
             os.chmod(path, 0o600)
 
     folder = os.path.dirname(args.socket)
@@ -441,7 +466,7 @@ def main():
 
     log("loading personal counts…")
     personal = eg.load_personal(path=args.personal)
-    log(f"personal counts: {personal.path}; loading the lexicon…")
+    log(f"personal counts: {personal.path}; typing log: {log_path or 'off'}; loading the lexicon…")
     # Serve as soon as the lexicon is in: frequency ranking first, the LM's
     # once it has loaded (in the background, a second or two later), then
     # with the n-gram fusion (see eg.NGRAM_WEIGHT) under a second after that.
@@ -452,7 +477,7 @@ def main():
     )
     service = Service(
         engine,
-        None if args.no_log else LOG,
+        log_path,
         precompute=not args.no_precompute and not args.no_lm,
     )
 

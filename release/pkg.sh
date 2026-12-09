@@ -1,0 +1,98 @@
+#!/bin/bash
+# Packages the signed dist/Zhiyin.app (sign.sh) as dist/Zhiyin-<version>.pkg,
+# signed with the Developer ID Installer identity: it installs the app to
+# /Library/Input Methods/ (not relocatable: macOS looks for input methods
+# there), runs scripts/preinstall and scripts/postinstall, and refuses to
+# install on an Intel Mac or a macOS older than the app's
+# LSMinimumSystemVersion.
+#
+# Usage: release/pkg.sh [APP]   (default: dist/Zhiyin.app)
+# INSTALLER_IDENTITY overrides the signing identity.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+APP="${1:-$ROOT/dist/Zhiyin.app}"
+IDENTITY="${INSTALLER_IDENTITY:-Developer ID Installer: ShangJhe Li (B42C376LP8)}"
+PKG_ID=org.zhiyin.inputmethod.pkg
+
+die() { echo "pkg.sh: $*" >&2; exit 1; }
+[ -d "$APP" ] || die "$APP not found: run release/build_app.sh and release/sign.sh first"
+codesign --verify --deep --strict "$APP" || die "$APP is not validly signed: run release/sign.sh"
+security find-identity -v | grep -qF "\"$IDENTITY\"" \
+  || die "no valid identity \"$IDENTITY\" in the keychain"
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+MIN_MACOS="$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")"
+OUT="$ROOT/dist/Zhiyin-$VERSION.pkg"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/root" "$WORK/packages" "$WORK/resources"
+ditto "$APP" "$WORK/root/Zhiyin.app"  # keeps the signature and permissions
+
+cat > "$WORK/component.plist" <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>RootRelativeBundlePath</key>
+		<string>Zhiyin.app</string>
+		<!-- Install to /Library/Input Methods even if a copy is elsewhere. -->
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<!-- Reinstalling the same or an older version must work too. -->
+		<key>BundleIsVersionChecked</key>
+		<false/>
+		<key>BundleHasStrictIdentifier</key>
+		<true/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+	</dict>
+</array>
+</plist>
+XML
+
+pkgbuild --root "$WORK/root" --install-location "/Library/Input Methods" \
+  --component-plist "$WORK/component.plist" --scripts "$HERE/scripts" \
+  --identifier "$PKG_ID" --version "$VERSION" "$WORK/packages/Zhiyin.pkg"
+
+cat > "$WORK/resources/conclusion.html" <<'HTML'
+<html lang="zh-Hant"><body style="font-family: -apple-system, sans-serif">
+<h2>知音已安裝</h2>
+<p>選輸入法選單中的「知音」即可開始打字。若選單裡沒有，請到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」；仍找不到時，登出再登入一次。</p>
+<p>第一次使用時，語言模型需要幾秒鐘載入，這段時間只依詞頻排序。全部在本機執行，不連網路。</p>
+<p>移除：在終端機執行 <code>"/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh"</code>。</p>
+</body></html>
+HTML
+
+cat > "$WORK/distribution.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>知音</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="$MIN_MACOS"/>
+        </allowed-os-versions>
+    </volume-check>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="$PKG_ID"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="$PKG_ID" visible="false">
+        <pkg-ref id="$PKG_ID"/>
+    </choice>
+    <pkg-ref id="$PKG_ID" version="$VERSION" onConclusion="none">Zhiyin.pkg</pkg-ref>
+</installer-gui-script>
+XML
+
+rm -f "$OUT"
+productbuild --distribution "$WORK/distribution.xml" --resources "$WORK/resources" \
+  --package-path "$WORK/packages" --sign "$IDENTITY" --timestamp "$OUT"
+pkgutil --check-signature "$OUT"
+echo "built $OUT (next: release/notarize.sh $OUT)"

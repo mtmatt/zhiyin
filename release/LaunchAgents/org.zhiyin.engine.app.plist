@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The release build's login agent, copied to Zhiyin.app/Contents/Library/
+  LaunchAgents/ by build_app.sh and registered by the app with SMAppService
+  (ime/macos/Setup.swift). It starts the ranking daemon at login, so the LM
+  is loaded before the first keystroke, and again after a crash.
+
+  BundleProgram is the app's own executable, whose run-daemon mode (the
+  argument below; XML comments cannot spell its two dashes) execs the
+  bundled Python on engine/ime/server.py with the same arguments and
+  environment the input method uses (DaemonCommand in EngineClient.swift),
+  so no path is written here, adding the redirect-output flag: the daemon appends
+  its messages to ~/Library/Application Support/Zhiyin/server.log, which
+  StandardOutPath could not name (launchd does not expand ~).
+
+  The label is not the developer agent's (org.zhiyin.engine, ime/agent.sh).
+  Both daemons take the same lock, so a second exits at once, cleanly: with
+  KeepAlive only on an unsuccessful exit, it is not started again.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.zhiyin.engine.app</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/Zhiyin</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Zhiyin</string>
+		<string>--run-daemon</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>org.zhiyin.inputmethod.Zhiyin</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

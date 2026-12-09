@@ -1,0 +1,53 @@
+# What the installed app's Python carries (release/build_app.sh): the MLX
+# backend and what mlx-lm and transformers import, every package pinned to
+# the version the developer venv runs, so the release ranks as tested. No
+# llama-cpp-python or gguf (the llama.cpp backend is for Linux and Windows),
+# and no requests (only the dev-only gguf package asks for it).
+# build_app.sh installs exactly this list (--no-deps), then checks with
+# `uv pip check` that every dependency is satisfied: a new version of one of
+# these that needs another package fails the build until it is added here.
+
+# The LM: MLX and mlx-lm, which loads Qwen3 and its tokenizer.
+mlx==0.32.5
+mlx-metal==0.32.5
+mlx-lm==0.32.2
+numpy==2.5.5
+sentencepiece==0.2.3
+protobuf==7.36.2
+pyyaml==6.0.4
+jinja2==3.1.6
+markupsafe==3.0.4
+
+# transformers (the tokenizer) and what it requires.
+transformers==5.24.1
+tokenizers==0.23.3
+safetensors==0.8.0
+regex==2026.11.30
+tqdm==4.70.1
+packaging==26.4
+typer==0.29.3
+click==8.5.1
+rich==15.0.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+pygments==2.21.0
+shellingham==1.5.4
+annotated-doc==0.0.7
+pydantic==2.14.4
+pydantic-core==2.50.5
+annotated-types==0.8.0
+typing-inspection==0.4.5
+typing-extensions==4.16.0
+
+# huggingface-hub (imported by transformers and mlx-lm; the app sets
+# HF_HUB_OFFLINE and loads the model from its own folder, never the network).
+huggingface-hub==2.5.0
+filelock==4.3.2
+fsspec==2026.9.0
+hf-xet==1.8.0
+httpx2==2.17.0
+httpcore2==2.17.0
+h11==0.16.0
+anyio==4.16.0
+idna==3.20
+truststore==0.10.5
