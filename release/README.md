@@ -128,7 +128,7 @@ setup again.
 | `Resources/engine/`                     | The checkout's layout: `zhiyin/engine.py`, `zhiyin/lm.py`, `zhiyin/char_ngram.py`, `zhiyin/collision_stats.py`, `ime/server.py`, `ime/sync.py`, `ime/settings.py`, and the `BUNDLED` mark beside `zhiyin/` (see `engine.BUNDLED`). |
 | `Resources/data/`                       | McBopomofo, the PTT lexicon, counts and n-gram table, `models/qwen3-0.6b-base-mlx-4bit/`.                                                                                                                                          |
 | `Resources/org.zhiyin.engine.app.plist` | The login agent, which postinstall copies to `/Library/LaunchAgents/`.                                                                                                                                                             |
-| `Resources/org.zhiyin.register.plist` | The one-shot job postinstall loads to enable 知音 again after the install. |
+| `Resources/org.zhiyin.register.plist`   | The one-shot job postinstall loads to enable 知音 again after the install.                                                                                                                                                         |
 
 The user's own files stay in `~/Library/Application Support/Zhiyin/`:
 `model.json` (learned counts), `config.json` (settings), `server.log`, the
