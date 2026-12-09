@@ -14,7 +14,7 @@
 ## 1. 在 Mac 上做 bundle
 
 ```sh
-cd ~/Programming/best-juein
+cd ~/Programming/zhiyin  # 你的 repo 資料夾
 colab/bundle.sh ~/Desktop/zhiyin-colab.tar.gz
 ```
 
@@ -91,7 +91,7 @@ colab/bundle.sh ~/Desktop/zhiyin-colab.tar.gz
 ## 5. 帶回 Mac 比較
 
 ```sh
-cd ~/Programming/best-juein
+cd ~/Programming/zhiyin  # 你的 repo 資料夾
 mkdir -p results/colab && unzip ~/Downloads/zhiyin-results.zip -d results/colab
 ```
 

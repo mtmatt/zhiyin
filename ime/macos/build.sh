@@ -12,7 +12,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # The same sources and flags as release/build_app.sh.
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
-  -framework Cocoa -framework InputMethodKit -framework Carbon -framework ServiceManagement \
+  -framework Cocoa -framework InputMethodKit -framework Carbon \
   "$HERE/main.swift" "$HERE/InputController.swift" \
   "$HERE/CandidatePanel.swift" "$HERE/EngineClient.swift" "$HERE/Setup.swift" \
   -o "$APP/Contents/MacOS/Zhiyin"

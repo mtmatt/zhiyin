@@ -1,17 +1,11 @@
 import Carbon
 import Foundation
-import ServiceManagement
 
 /// What the release build does besides typing: the command-line modes the
-/// installer and uninstaller run (see main.swift), and the login agent that
-/// starts the ranking daemon before the first keystroke.
+/// installer, the uninstaller and the login agent run (see main.swift). The
+/// login agent itself, /Library/LaunchAgents/org.zhiyin.engine.app.plist,
+/// is installed and removed by the package's scripts.
 enum Setup {
-    /// The release build's launchd agent (Contents/Library/LaunchAgents),
-    /// registered with SMAppService. Its label differs from the developer
-    /// agent's (org.zhiyin.engine, ime/agent.sh); both start a daemon that
-    /// takes the same lock, so only one ever runs.
-    static let agentPlist = "org.zhiyin.engine.app.plist"
-
     /// The input sources of this bundle (the input method, and its modes if
     /// it had any), including ones not enabled yet.
     private static func inputSources(_ bundleID: String) -> [TISInputSource] {
@@ -29,8 +23,12 @@ enum Setup {
     /// `Zhiyin --register`, run by the installer's postinstall as the user
     /// at the console: registers this bundle with the Text Input Sources
     /// system and enables its input sources, so 知音 is in the input menu
-    /// without a visit to System Settings; then registers the login agent.
-    /// Returns the exit status: 0 when the input method is enabled.
+    /// without a visit to System Settings. A bundle macOS has not seen
+    /// before (a first install, or a new location) is often not enabled
+    /// until the user logs out and in: TISEnableInputSource then answers
+    /// noErr and changes nothing, so this checks the result. Returns 0 when
+    /// every input source is enabled, 2 when one is waiting for a new
+    /// login, 1 on any other failure.
     static func register() -> Int32 {
         let bundle = Bundle.main
         guard let bundleID = bundle.bundleIdentifier else {
@@ -39,10 +37,11 @@ enum Setup {
         }
         let status = TISRegisterInputSource(bundle.bundleURL as CFURL)
         print("TISRegisterInputSource(\(bundle.bundlePath)): \(status)")
+        if status != noErr { return 1 }
         let sources = inputSources(bundleID)
         if sources.isEmpty {
-            print("no input source of \(bundleID) is registered; add 知音 in System Settings → Keyboard → Input Sources")
-            return 1
+            print("no input source of \(bundleID) is registered yet: log out and back in")
+            return 2
         }
         var failed = false
         for source in sources {
@@ -57,12 +56,21 @@ enum Setup {
             print("TISEnableInputSource(\(id)): \(result)")
             failed = failed || result != noErr
         }
-        registerLoginAgent(verbose: true)
-        return failed ? 1 : 0
+        if failed { return 1 }
+        // Read the state again: a fresh list, not the sources fetched above.
+        let waiting = inputSources(bundleID).filter {
+            (property($0, kTISPropertyInputSourceIsEnableCapable) as? Bool ?? false)
+                && !(property($0, kTISPropertyInputSourceIsEnabled) as? Bool ?? false)
+        }
+        if !waiting.isEmpty {
+            print("not enabled yet: 知音 appears in the input menu after logging out and back in")
+            return 2
+        }
+        return 0
     }
 
     /// `Zhiyin --unregister`, run by release/uninstall.sh as the user:
-    /// disables the input sources and removes the login agent.
+    /// disables the input sources.
     static func unregister() -> Int32 {
         if let bundleID = Bundle.main.bundleIdentifier {
             for source in inputSources(bundleID) {
@@ -70,33 +78,7 @@ enum Setup {
                 print("TISDisableInputSource(\(id)): \(TISDisableInputSource(source))")
             }
         }
-        do {
-            try SMAppService.agent(plistName: agentPlist).unregister()
-            print("login agent removed")
-        } catch {
-            print("login agent: \(error.localizedDescription)")
-        }
         return 0
-    }
-
-    /// Registers the login agent unless it is registered already or the
-    /// user turned it off (System Settings → General → Login Items). Errors
-    /// are only printed: without the agent the input method still starts
-    /// the daemon on its first keystroke, a few seconds later.
-    static func registerLoginAgent(verbose: Bool = false) {
-        guard DaemonCommand.current?.bundled == true else { return }  // dev builds: ime/agent.sh
-        let service = SMAppService.agent(plistName: agentPlist)
-        guard service.status == .notRegistered else {
-            if verbose { print("login agent: \(service.status.rawValue) (1 enabled, 2 needs approval)") }
-            return
-        }
-        do {
-            try service.register()
-            if verbose { print("login agent registered") }
-        } catch {
-            NSLog("知音: could not register the login agent: \(error.localizedDescription)")
-            if verbose { print("login agent: \(error.localizedDescription)") }
-        }
     }
 
     /// `Zhiyin --run-daemon`, the login agent's program: becomes the ranking

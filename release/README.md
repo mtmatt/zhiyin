@@ -75,10 +75,16 @@ n-gram loaded.
   the copies `~/Library/Input Methods/Zhiyin.app` and `Shouma.app`. It then
   removes the previous release app, so no old file survives an upgrade.
   Everything it does is logged to `/var/log/install.log`.
-- `postinstall` runs `Zhiyin --register` as the console user: it registers
-  and enables the input source, and registers the login agent
-  `org.zhiyin.engine.app` (SMAppService) that starts the ranking daemon at
-  login; macOS shows a notification that 知音 added a background item.
+- `postinstall` installs the login agent
+  `/Library/LaunchAgents/org.zhiyin.engine.app.plist` (from the app's
+  Resources), which starts the ranking daemon at every user's login, and
+  loads it for the console user. macOS shows a notification that 知音 added
+  a background item. (The app registering its own agent with SMAppService
+  answered "not found" for an app in `/Library/Input Methods`.) It then runs
+  `Zhiyin --register` as that user, which registers and enables the input
+  source. On a first install macOS usually lists 知音 only after the user
+  logs out and back in (`--register` then exits 2); the installer's last page
+  says so. An upgrade needs no new login.
 
 On a Mac that also runs this repository: the installed app keeps its counts
 in `~/Library/Application Support/Zhiyin/model.json`, not in the checkout's
@@ -115,7 +121,7 @@ setup again.
 | `Resources/python/`            | CPython 3.12 and the runtime packages. Started as `python3 -I -B engine/ime/server.py`, with `ZHIYIN_BUNDLED=1`, `ZHIYIN_DATA=Resources/data` and `HF_HUB_OFFLINE=1`.                   |
 | `Resources/engine/`            | `engine.py`, `context_eval.py`, `char_ngram.py`, `collision_stats.py`, `progress.py`, `ime/server.py`, `ime/sync.py`, `ime/settings.py`, and the `BUNDLED` mark (see `engine.BUNDLED`). |
 | `Resources/data/`              | McBopomofo, the PTT lexicon, counts and n-gram table, `models/qwen3-0.6b-base-mlx-4bit/`.                                                                                               |
-| `Library/LaunchAgents/`        | `org.zhiyin.engine.app.plist`, the login agent.                                                                                                                                         |
+| `Resources/org.zhiyin.engine.app.plist` | The login agent, which postinstall copies to `/Library/LaunchAgents/`. |
 
 The user's own files stay in `~/Library/Application Support/Zhiyin/`:
 `model.json` (learned counts), `config.json` (settings), `server.log`, the

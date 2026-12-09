@@ -6,8 +6,8 @@ import InputMethodKit
 // serve key events until the system stops the input method.
 //
 // Run with one of these arguments it does that job instead and exits (see
-// Setup.swift): --register (the installer: enable 知音 and its login
-// agent), --unregister (the uninstaller), --run-daemon (the login agent).
+// Setup.swift): --register (the installer: enable 知音), --unregister (the
+// uninstaller), --run-daemon (the login agent).
 let modes: [String: () -> Int32] = [
     "--register": Setup.register,
     "--unregister": Setup.unregister,
@@ -25,9 +25,6 @@ else {
     exit(1)
 }
 EngineClient.shared.startServerIfNeeded()
-// Release builds: start the daemon at login from now on (once; off the main
-// thread, as registering talks to launchd).
-DispatchQueue.global(qos: .utility).async { Setup.registerLoginAgent() }
 withExtendedLifetime(server) {
     NSApplication.shared.run()
 }

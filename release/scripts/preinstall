@@ -14,6 +14,7 @@
 #    and removes their plists, and the copies of the app in
 #    ~/Library/Input Methods/. The checkout, its data and
 #    ~/Library/Application Support/Zhiyin are left alone.
+#    It also unloads the release app's own login agent for that user.
 # 3. Removes the previous release app, so no file of an older version (an
 #    old Python package's module) outlives the upgrade.
 set -u
@@ -48,6 +49,10 @@ case "$USER_NAME" in
   *)
     USER_ID="$(id -u "$USER_NAME")"
     USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
+    # The release app's own login agent (postinstall loads the new one).
+    if launchctl bootout "gui/$USER_ID/org.zhiyin.engine.app" 2>/dev/null; then
+      log "stopped the login agent org.zhiyin.engine.app of $USER_NAME"
+    fi
     for label in org.zhiyin.engine org.bestjuein.engine; do
       if launchctl bootout "gui/$USER_ID/$label" 2>/dev/null; then
         log "stopped the development launchd agent $label of $USER_NAME"

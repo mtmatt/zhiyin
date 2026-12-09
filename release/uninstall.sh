@@ -4,9 +4,11 @@
 #
 #   "/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh" [--purge]
 #
-# It disables the input source and removes the login agent (the app's own
-# --unregister), stops the input method and its ranking daemon (which saves
-# first), deletes /Library/Input Methods/Zhiyin.app and forgets the package.
+# It disables the input source (the app's own --unregister), unloads the
+# login agent, stops the input method and its ranking daemon (which saves
+# first), deletes the login agent /Library/LaunchAgents/
+# org.zhiyin.engine.app.plist and /Library/Input Methods/Zhiyin.app, and
+# forgets the package.
 # Your learned words, settings and typing log (if you turned it on) stay in
 # ~/Library/Application Support/Zhiyin, for a later install; --purge deletes
 # that folder too, and a typing log kept elsewhere (settings.py log PATH) with
@@ -45,9 +47,10 @@ if pkill -TERM -f 'Zhiyin\.app/Contents/Resources/engine/ime/server\.py'; then
 fi
 
 if [ -d "$APP" ]; then
-  echo "deleting $APP (administrator password needed)"
+  echo "deleting $APP and its login agent (administrator password needed)"
   sudo rm -rf "$APP" || { echo "could not delete $APP" >&2; exit 1; }
 fi
+sudo rm -f /Library/LaunchAgents/org.zhiyin.engine.app.plist
 sudo pkgutil --forget org.zhiyin.inputmethod.pkg >/dev/null 2>&1 || true
 
 # Reads one string setting of config.json ("" if absent or not a string).

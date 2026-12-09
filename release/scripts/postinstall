@@ -1,33 +1,50 @@
 #!/bin/bash
 # Runs as root after the package installed /Library/Input Methods/Zhiyin.app.
-# Its output goes to /var/log/install.log. As the user at the console (in
-# that user's login session, where the input sources live), runs
-# `Zhiyin --register`: registers the input method, enables it so 知音 is in
-# the input menu at once, and registers the login agent that starts the
-# ranking daemon (ime/macos/Setup.swift). Without a user at the console, or
-# if that fails, 知音 can still be added in System Settings → Keyboard →
-# Input Sources (after logging out and in, if it is not listed). Never fails
-# the install.
+# Its output goes to /var/log/install.log. Never fails the install.
+#
+# 1. Installs the login agent /Library/LaunchAgents/org.zhiyin.engine.app.plist
+#    (from the app's Resources), which starts the ranking daemon at every
+#    user's login, and starts it now for the user at the console.
+# 2. As that user (in their login session, where the input sources live),
+#    runs `Zhiyin --register`: registers the input method and enables it.
+#    On a first install macOS often lists 知音 only after the user logs out
+#    and in; the installer's last page says so.
 set -u
 APP="/Library/Input Methods/Zhiyin.app"
+LABEL=org.zhiyin.engine.app
+AGENT="/Library/LaunchAgents/$LABEL.plist"
 log() { echo "Zhiyin postinstall: $*"; }
+
+if install -m 644 -o root -g wheel "$APP/Contents/Resources/$LABEL.plist" "$AGENT"; then
+  log "installed $AGENT"
+else
+  log "could not install $AGENT: the daemon starts at the first keystroke instead"
+fi
 
 USER_NAME="$(stat -f %Su /dev/console 2>/dev/null || true)"
 case "$USER_NAME" in
   "" | root | loginwindow | _mbsetupuser)
-    log "no user at the console: add 知音 in System Settings → Keyboard → Input Sources"
+    log "no user at the console: 知音 is set up at the next login"
     exit 0
     ;;
 esac
 USER_ID="$(id -u "$USER_NAME")"
-if launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" "$APP/Contents/MacOS/Zhiyin" --register; then
-  log "registered and enabled 知音 for $USER_NAME"
-  # On an upgrade the agent was registered already and preinstall stopped
-  # its daemon, which launchd does not restart after a clean exit: start it
-  # now so the first keystroke does not wait for the LM.
-  launchctl kickstart "gui/$USER_ID/org.zhiyin.engine.app" 2>/dev/null \
-    && log "started the ranking daemon" || log "the ranking daemon starts on first use"
+
+# An upgrade's agent is still loaded (preinstall stopped its daemon): load
+# the new plist in its place. RunAtLoad starts the daemon.
+launchctl bootout "gui/$USER_ID/$LABEL" 2>/dev/null
+# A bootout returns before launchd has finished: try a second time.
+if [ -f "$AGENT" ] && { launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null \
+     || { sleep 1; launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null; }; }; then
+  log "started the ranking daemon for $USER_NAME"
 else
-  log "could not enable 知音 for $USER_NAME (status $?): add it in System Settings → Keyboard → Input Sources"
+  log "the ranking daemon of $USER_NAME starts at the first keystroke"
 fi
+
+launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" "$APP/Contents/MacOS/Zhiyin" --register
+case $? in
+  0) log "registered and enabled 知音 for $USER_NAME" ;;
+  2) log "registered 知音 for $USER_NAME; it is listed after logging out and back in" ;;
+  *) log "could not enable 知音 for $USER_NAME: log out and in, or add it in System Settings → Keyboard → Input Sources" ;;
+esac
 exit 0

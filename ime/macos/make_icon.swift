@@ -1,6 +1,6 @@
 import AppKit
 
-// Draws the input method's icon: a filled rounded square with 「首」 knocked
+// Draws the input method's icon: a filled rounded square with 「知」 knocked
 // out of it, as a template image that macOS tints for light and dark mode.
 // The input menu draws a third-party icon file in a 16×16 pt slot and squeezes
 // a wider one to fit (measured: a 23×16 icon's glyph was squeezed to about
@@ -21,7 +21,7 @@ func drawIcon(in rect: NSRect) {
     let box = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
     NSColor.black.setFill()
     box.fill()
-    let glyph = "首" as NSString
+    let glyph = "知" as NSString
     let attrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: rect.height * 0.72, weight: .semibold),
         .foregroundColor: NSColor.black,

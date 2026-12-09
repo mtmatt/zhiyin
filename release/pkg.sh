@@ -57,11 +57,16 @@ pkgbuild --root "$WORK/root" --install-location "/Library/Input Methods" \
   --component-plist "$WORK/component.plist" --scripts "$HERE/scripts" \
   --identifier "$PKG_ID" --version "$VERSION" "$WORK/packages/Zhiyin.pkg"
 
+# The page the installer shows last. The meta tag matters: without it the
+# installer reads the file as Latin-1 and shows the Chinese as mojibake.
 cat > "$WORK/resources/conclusion.html" <<'HTML'
-<html lang="zh-Hant"><body style="font-family: -apple-system, sans-serif">
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, sans-serif">
 <h2>知音已安裝</h2>
-<p>選輸入法選單中的「知音」即可開始打字。若選單裡沒有，請到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」；仍找不到時，登出再登入一次。</p>
-<p>第一次使用時，語言模型需要幾秒鐘載入，這段時間只依詞頻排序。全部在本機執行，不連網路。</p>
+<p><b>第一次安裝：請登出再登入一次</b>，「知音」就會出現在選單列的輸入法選單裡。macOS 只在登入時讀取新的輸入法。</p>
+<p>登入後若選單裡仍沒有，請到「系統設定」→「鍵盤」→「輸入方式」→「編輯…」→「＋」→「繁體中文」加入「知音」。更新版本則不需要登出。</p>
+<p>第一次打字時，語言模型需要幾秒鐘載入，這段時間只依詞頻排序。全部在本機執行，不連網路。</p>
 <p>移除：在終端機執行 <code>"/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh"</code>。</p>
 </body></html>
 HTML

@@ -7,9 +7,11 @@
 #                                      ZhiyinServerCommand, so the app runs
 #                                      the Python it carries (DaemonCommand
 #                                      in ime/macos/EngineClient.swift)
-#   Contents/Library/LaunchAgents/     the login agent (SMAppService)
 #   Contents/Resources/python/         CPython from python-build-standalone,
 #                                      with release/requirements-runtime.txt
+#   Contents/Resources/org.zhiyin.engine.app.plist
+#                                      the login agent, which postinstall
+#                                      puts in /Library/LaunchAgents
 #   Contents/Resources/engine/         engine.py and the modules it imports,
 #                                      ime/server.py, sync.py, settings.py
 #   Contents/Resources/data/           the lexicons, the PTT n-gram table and
@@ -77,13 +79,13 @@ done
 
 echo "== 知音 $VERSION for macOS $MIN_MACOS+ (arm64) -> $APP"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$RES" "$APP/Contents/Library/LaunchAgents" "$CACHE"
+mkdir -p "$APP/Contents/MacOS" "$RES" "$CACHE"
 
 # --- The input method ------------------------------------------------------
 MAC="$ROOT/ime/macos"
 # The same sources and frameworks as ime/macos/build.sh.
 swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
-  -framework Cocoa -framework InputMethodKit -framework Carbon -framework ServiceManagement \
+  -framework Cocoa -framework InputMethodKit -framework Carbon \
   "$MAC/main.swift" "$MAC/InputController.swift" \
   "$MAC/CandidatePanel.swift" "$MAC/EngineClient.swift" "$MAC/Setup.swift" \
   -o "$APP/Contents/MacOS/Zhiyin"
@@ -96,8 +98,8 @@ plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$PLIST"
 plutil -lint "$PLIST" >/dev/null
 swift "$MAC/make_icon.swift" "$RES/icon.tiff"
-cp "$HERE/LaunchAgents/org.zhiyin.engine.app.plist" "$APP/Contents/Library/LaunchAgents/"
-plutil -lint "$APP/Contents/Library/LaunchAgents/org.zhiyin.engine.app.plist" >/dev/null
+cp "$HERE/LaunchAgents/org.zhiyin.engine.app.plist" "$RES/"
+plutil -lint "$RES/org.zhiyin.engine.app.plist" >/dev/null
 
 # --- Python ----------------------------------------------------------------
 TARBALL="$CACHE/$(basename "$PYTHON_URL")"
