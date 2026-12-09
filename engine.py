@@ -388,8 +388,15 @@ RIGHT_NGRAM_CHARS = 2
 # (Engine._right_lm_logps); the rest keep their order. It costs a tree pass
 # over the text after the cursor for each of them on every keystroke, and
 # beyond page one (EXACT_TOP) the exact scores of those still bounded. 0
-# leaves it out.
-RIGHT_LM_TOP = 0
+# leaves it out. Tuned with llama.cpp on a Colab A100 (colab/README.md): on
+# typing_eval --edit --seed 1, weight 1 beat 0.5 and 2 (about +36 net
+# targets moved into first place, against +26 and +21), and top 8 beat 4
+# and 16 by a little. On the held-out seed 0 (300 cases per set) top 8 at
+# weight 1 moved 101 targets into first place and 32 out of it, against 0
+# (sign test p = 1.6e-9), most when only the first symbol of each character
+# is typed (+5 to +7 points), for about 25-30 ms more per keystroke at the
+# median on that GPU.
+RIGHT_LM_TOP = 8
 RIGHT_LM_WEIGHT = 1.0
 RIGHT_LM_CHARS = 4
 
