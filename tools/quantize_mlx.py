@@ -24,7 +24,7 @@ with what the daemon makes on the GPU today.
 The first run downloads the model (about 1.2 GB) if the Hugging Face cache
 lacks it; nothing else uses the network.
 
-Usage: .venv/bin/python tools/quantize_mlx.py [--out DIR] [--device cpu|gpu] [--verify] [--force]
+Usage: .venv/bin/python tools/quantize_mlx.py [--model ID_OR_DIR] [--out DIR] [--device cpu|gpu] [--verify] [--force]
 """
 
 import argparse
@@ -132,7 +132,11 @@ def main():
 
     mx.set_default_device(mx.cpu if args.device == "cpu" else mx.gpu)
     bits = eg.QUANTIZE_BITS
-    src = snapshot(args.model)
+    if os.path.isdir(args.model):
+        src = os.path.abspath(args.model)
+        print(f"using local model directory: {src}")
+    else:
+        src = snapshot(args.model)
     out = os.path.abspath(args.out)
     if args.verify:
         sys.exit(0 if verify(src, out, bits) else 1)

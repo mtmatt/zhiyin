@@ -285,6 +285,12 @@ class Service:
         with self.lock:
             if op == "ping":
                 return {"ok": True}
+            if op == "boost":
+                # Privacy invariant: never log clipboard text; memory-only TTL in engine.
+                text = req.get("text")
+                if isinstance(text, str) and text:
+                    self.engine.boost_text(text)
+                return {"ok": True}
             ctx = req.get("context")
             after = req.get("after") if isinstance(req.get("after"), str) else None
             if ctx is not None:

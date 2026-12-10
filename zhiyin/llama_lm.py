@@ -143,12 +143,20 @@ class LlamaContextLM:
         ll.llama_memory_clear(self.mem, True)
         self._pos = 0
         self._prefix_lp.clear()
-        self.feed(text or "\n")  # the base model needs at least one token
+        # Qwen3-Base has no BOS; prepending EOS acts as the position-0 attention
+        # sink (fixing distorted empty/short-context probabilities) and matches
+        # the LoRA training format (colab/lora_finetune.ipynb).
+        eos = ll.llama_vocab_eos(self.vocab)
+        ids = ([eos] if eos >= 0 else []) + self.encode(text or "\n")
+        self._feed_ids(ids)
 
     def feed(self, text):
         ids = self.encode(text)
         if not ids:
             return
+        self._feed_ids(ids)
+
+    def _feed_ids(self, ids):
         self._prefix_lp.clear()
         if self._pos + len(ids) > self.n_ctx - MAX_SEQ:  # room for a tree batch
             raise RuntimeError("context too long for the llama.cpp window")

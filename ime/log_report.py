@@ -363,9 +363,17 @@ def redone(entries):
     ]
 
 
-def summary(entries, wrong):
+RECENT_ABANDON_MS = 10_000  # abandon within this window before a commit counts as friction
+
+
+def summary(entries, wrong, abandons, taken_back):
     """Display rows {metric: value}, and a Counter of how words were picked.
-    `wrong`: ids of the commits redone (see redone), over the whole log."""
+
+    `wrong`: ids of the commits redone (see redone), over the whole log.
+    `abandons`: all abandon events across the log (used to detect an abandon
+        within RECENT_ABANDON_MS before each commit).
+    `taken_back`: deletion events within the current window.
+    """
     n = len(entries)
     ranks = [e.get("rank") or 0 for e in entries]
     styles = collections.Counter(style(e) for e in entries)
@@ -373,6 +381,16 @@ def summary(entries, wrong):
     symbols = sum(len(e.get("symbols") or "") for e in entries)
     keys = sum(len(keys_of(e)) for e in entries)
     backspaces = sum(keys_of(e).count("⌫") for e in entries)
+    had_backspace = ["⌫" in keys_of(e) for e in entries]
+    abandon_times = sorted(a["ts"] for a in abandons)
+    had_recent_abandon = []
+    for e in entries:
+        idx = bisect.bisect_right(abandon_times, e["ts"])
+        had_recent_abandon.append(idx > 0 and e["ts"] - abandon_times[idx - 1] <= RECENT_ABANDON_MS)
+    one_shot = sum(
+        r == 1 and id(e) not in wrong and not used_bs and not had_ab
+        for e, r, used_bs, had_ab in zip(entries, ranks, had_backspace, had_recent_abandon)
+    )
     ms = sorted(e["ms"] for e in entries if isinstance(e.get("ms"), (int, float)))
     # Logged since the daemon ranks with the text after the cursor: how many
     # Chinese characters of it there were (0: none), not the text. The
@@ -396,7 +414,11 @@ def summary(entries, wrong):
         "首選命中": pct(sum(r == 1 for r in ranks), n),
         # A redone commit is left out: the retyped word is the one that counts.
         "首選命中（扣掉誤送出）": pct(sum(r == 1 for r in kept), len(kept)),
+        "一次到位命中（無選字/退格/剛放棄）": pct(one_shot, n),
+        "組字途中按過退格": pct(sum(had_backspace), n),
+        "送出前 10 秒內剛放棄": pct(sum(had_recent_abandon), n),
         "誤送出後重打": n - len(kept),
+        "送出後刪掉（取消學習）": len(taken_back),
         "前三名": pct(sum(1 <= r <= 3 for r in ranks), n),
         "第一頁外": pct(sum(r > PAGE for r in ranks), n),
         "首碼": pct(styles["首碼"], n),
@@ -549,7 +571,12 @@ def main():
     # the window of its wrong commit.
     all_redos = redone(entries)
     wrong = {id(a) for a, _ in all_redos}
-    (rows_now, picks), (rows_before, _) = summary(now, wrong), summary(before, wrong)
+    deleted = [t for t in taken_back if start <= t["ts"] < end]
+    deleted_before = [t for t in taken_back if earlier <= t["ts"] < start]
+    (rows_now, picks), (rows_before, _) = (
+        summary(now, wrong, abandons, deleted),
+        summary(before, wrong, abandons, deleted_before),
+    )
     print(table(rows_now, rows_before) + "\n")
 
     print("## 選字方式\n")
@@ -559,7 +586,6 @@ def main():
 
     in_now = {id(e) for e in now}
     redos = [(a, b) for a, b in all_redos if id(a) in in_now]
-    deleted = [t for t in taken_back if start <= t["ts"] < end]
     print("## 誤送出後重打\n")
     if redos:
         print(f"{REDO_MS // 1000} 秒內用同一串注音改送出別的詞，前一次當作選錯（不算進「扣掉誤送出」的首選命中）：\n")

@@ -252,12 +252,20 @@ class ContextLM:
 
         self.cache = make_prompt_cache(self.model)
         self._prefix_lp.clear()
-        self.feed(text or "\n")  # the base model needs at least one token
+        # Qwen3-Base has no BOS; prepending EOS acts as the position-0 attention
+        # sink (fixing distorted empty/short-context probabilities) and matches
+        # the LoRA training format (colab/lora_finetune.ipynb).
+        eos = getattr(self.tokenizer, "eos_token_id", None)
+        ids = ([eos] if eos is not None else []) + self.encode(text or "\n")
+        self._feed_ids(ids)
 
     def feed(self, text):
         ids = self.encode(text)
         if not ids:
             return
+        self._feed_ids(ids)
+
+    def _feed_ids(self, ids):
         self._prefix_lp.clear()
         h = self.model.model(self.mx.array([ids]), cache=self.cache)
         lp = self._log_softmax(self._head(h[0, -1]))

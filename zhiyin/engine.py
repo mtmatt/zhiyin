@@ -166,6 +166,52 @@ DACHEN = {
 }
 KEY_OF = {sym: key for key, sym in DACHEN.items()}
 TONE_SYMBOLS = set(cs.TONE_MARKS + cs.TONE1)
+
+_INITIALS = tuple("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ")
+_PHONETIC_PAIRS = (
+    ("ㄋ", "ㄌ"), ("ㄓ", "ㄗ"), ("ㄔ", "ㄘ"), ("ㄕ", "ㄙ"),
+    ("ㄈ", "ㄏ"), ("ㄅ", "ㄈ"), ("ㄉ", "ㄗ"),
+)
+
+
+def _build_fuzzy_neighbors():
+    """Map each Zhuyin initial to nearby initials on a grid-aligned QWERTY
+    layout (same row adjacent column, or same column adjacent row — ignoring
+    physical row stagger) plus common Taiwanese phonetic confusions."""
+    rows = ("1234567890-", "qwertyuiop", "asdfghjkl;", "zxcvbnm,./")
+    pos = {ch: (r, c) for r, row in enumerate(rows) for c, ch in enumerate(row)}
+    neighbors = {s: set() for s in _INITIALS}
+    for s1 in _INITIALS:
+        p1 = pos.get(KEY_OF[s1])
+        if not p1:
+            continue
+        for s2 in _INITIALS:
+            if s1 == s2:
+                continue
+            p2 = pos.get(KEY_OF[s2])
+            if p2 and abs(p1[0] - p2[0]) + abs(p1[1] - p2[1]) == 1:
+                neighbors[s1].add(s2)
+    for a, b in _PHONETIC_PAIRS:
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+    return {k: tuple(sorted(v)) for k, v in neighbors.items()}
+
+
+_FUZZY_NEIGHBORS = _build_fuzzy_neighbors()
+
+FUZZY_PENALTY = 4.0     # nats penalty: fuzzy candidate must be >e^4 (~55x) likelier in LM
+FUZZY_MIN_OCC = 10      # minimum corpus count for a fuzzy lexicon match (unless user typed it)
+FUZZY_GATE_OCC = 50     # skip fuzzy rescue if exact top-1 is already a lexicon word >= this count
+FUZZY_MAX_CANDS = 15    # cap on fuzzy candidates scored by the LM
+FUZZY_PERSONAL_WEIGHT = 100  # personal count multiplier matching _match()
+
+# In-memory working-set boost (e.g. recently copied clipboard text): never
+# persisted to disk or logs; expires after BOOST_TTL seconds.
+BOOST_TTL = 600.0
+BOOST_MAX_WORDS = 64
+BOOST_BONUS = 8.0       # nats added to LM mixture score so copied rare nouns beat common words
+BOOST_COMMON_OCC = 2_000  # skip common lexicon words when extracting from long text
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 MAX_CONTEXT_CHARS = 400  # past this, the LM is re-primed with the last CLIENT_CONTEXT_CHARS
 # How much text before the cursor the input method sends; must match the 200
 # in textBeforeCursor (ime/macos/InputController.swift).
@@ -1048,7 +1094,7 @@ class Engine:
     def __init__(self, personal, model_id=LM_ID, use_lm=True,
                  top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512,
                  exact_top=EXACT_TOP, swaps=True, quantize_bits=QUANTIZE_BITS,
-                 prefix_budget=PREFIX_BUDGET, ngram_fusion=True):
+                 prefix_budget=PREFIX_BUDGET, ngram_fusion=True, fuzzy=True):
         """exact_top: how many leading candidates get exact LM scores (None:
         all); swaps: also offer words found by swapping two adjacent keys;
         quantize_bits: MLX weight quantization (default 4, None for full precision);
@@ -1064,6 +1110,8 @@ class Engine:
         self.weights = weights
         self.exact_top = exact_top
         self.swaps = swaps
+        self.fuzzy = fuzzy
+        self._boosted = {}  # {word: (expiry_monotonic, [reading_tuple, ...])}
         self.prefix_budget = prefix_budget
         self.ngram_fusion = ngram_fusion
         # NgramParts' fields, once attached (attach_ngram); the n-gram's left
@@ -1649,7 +1697,116 @@ class Engine:
             word = self.english.get(letters) or self.personal.english_form(letters)
         if word:
             found[word] = -1 if len(letters) >= 3 else 0
+        # In-memory working-set boosted words (e.g. recently copied proper nouns):
+        # match against typed symbol splits at cost 0 without mutating the lexicon.
+        for word, cost in self._boosted_matches(segs).items():
+            if cost < found.get(word, 99):
+                found[word] = cost
         return found
+
+    @staticmethod
+    def _reading_quality(groups, reading):
+        """Return 0 if every group prefixes its syllable, 1 if some group is an
+        ordered subsequence with the same first symbol, or None if no match."""
+        quality = 0
+        for g, syl in zip(groups, reading):
+            if g[0] != syl[0]:
+                return None
+            if syl.startswith(g):
+                continue
+            if not cs.is_subsequence(g, syl):
+                return None
+            quality = 1
+        return quality
+
+    def _boosted_matches(self, segs):
+        """Return {word: cost} for active working-set words matching `segs`."""
+        boosted = self._active_boosted()
+        if not boosted:
+            return {}
+        matches = {}
+        for groups, split_cost in segs:
+            n = len(groups)
+            if n < 2:
+                continue
+            for word, readings in boosted.items():
+                if len(word) != n:
+                    continue
+                qualities = [
+                    q for r in readings
+                    if (q := self._reading_quality(groups, r)) is not None
+                ]
+                if qualities:
+                    cost = split_cost + min(qualities)
+                    if cost < matches.get(word, 99):
+                        matches[word] = cost
+        return matches
+
+    def _active_boosted(self):
+        """Drop expired working-set words and return {word: readings}."""
+        if not self._boosted:
+            return {}
+        now = time.monotonic()
+        expired = [w for w, (exp, _) in self._boosted.items() if exp <= now]
+        for w in expired:
+            del self._boosted[w]
+        return {w: rs for w, (_, rs) in self._boosted.items()}
+
+    def _infer_readings(self, word):
+        """Readings for `word`: from the lexicon if known, else each
+        character's commonest reading (for out-of-lexicon proper nouns).
+        Note: heteronyms (e.g. 行/長/樂) in OOV proper nouns use their
+        commonest single-character reading and may not match alternate
+        pronunciations."""
+        if word in self.readings:
+            return self.readings[word]
+        syls = []
+        for ch in word:
+            rs = self._readings_by_use(ch) if ch in self.readings else None
+            if not rs:
+                return ()
+            syls.append(rs[0][0])
+        return (tuple(syls),)
+
+    def boost_text(self, text, ttl=BOOST_TTL):
+        """Extract Chinese proper nouns / rare lexicon words from `text` into
+        the in-memory working set for `ttl` seconds. Never persisted or logged.
+        Re-validates length (up to 2000 chars) independently of the client."""
+        if not isinstance(text, str) or len(text) < 2:
+            return
+        self._active_boosted()
+        expiry = time.monotonic() + ttl
+        added = []
+        for run in _CJK_RUN_RE.findall(text[:2000]):
+            if 2 <= len(run) <= 6 and (
+                run not in self.readings or self.occ.get(run, 0) < BOOST_COMMON_OCC
+            ):
+                added.append(run)
+            if len(run) >= 4:
+                i = 0
+                n = len(run)
+                while i < n:
+                    matched = None
+                    for length in range(min(6, n - i), 1, -1):
+                        sub = run[i : i + length]
+                        if sub in self.readings and self.occ.get(sub, 0) < BOOST_COMMON_OCC:
+                            matched = sub
+                            break
+                    if matched:
+                        added.append(matched)
+                        i += len(matched)
+                    else:
+                        i += 1
+        for w in added:
+            rs = self._infer_readings(w)
+            if rs:
+                self._boosted[w] = (expiry, rs)
+        if len(self._boosted) > BOOST_MAX_WORDS:
+            # Evict oldest entries first (insertion order breaks ties on equal expiry).
+            excess = len(self._boosted) - BOOST_MAX_WORDS
+            oldest = sorted(self._boosted.items(), key=lambda kv: kv[1][0])[:excess]
+            for w, _ in oldest:
+                del self._boosted[w]
 
     def precompute_for_symbol(self, sym, k=PRECOMPUTE_PREFIXES):
         """Speculatively evaluate the top-k 1st-token prefixes for a single
@@ -1956,12 +2113,13 @@ class Engine:
         if not cands:
             return [], {"total": 0.0, "lm": 0.0, "scored": 0}
         uni = self.personal.uni
+        boosted = self._active_boosted()
         composed = [w for w in cands if w not in self.readings]
         order = sorted(
             (w for w in cands if w in self.readings),
             key=lambda w: (cands[w], -uni[w], -self.occ.get(w, 0), w),
         )
-        scored = order[: self.top_k] + [w for w in order[self.top_k:] if uni[w] > 0] + composed
+        scored = order[: self.top_k] + [w for w in order[self.top_k:] if uni[w] > 0 or w in boosted] + composed
         scored_set = set(scored)
         lm_ms = 0.0
         if self.lm:
@@ -1987,12 +2145,16 @@ class Engine:
         # With n-gram fusion: nats added to each scored word's LM score, and
         # its variant spellings (see _ngram_adjustments, VARIANT_CLASSES).
         adjust = self._ngram_adjustments(scored, cands, symbols) if self._fusing else {}
+        if boosted:
+            for w in boosted:
+                if w in scored_set:
+                    adjust[w] = adjust.get(w, 0.0) + BOOST_BONUS
         right = self._right_ngram_text() if self._fusing else ""
         variants = self._variant_groups(scored, right) if self._fusing else {}
 
         def lm_score(w, allow_bounds):
             """w's LM log-probability, or until scored its bound if allowed
-            (else None), plus its n-gram adjustment."""
+            (else None), plus its n-gram adjustment and working-set boost."""
             lp = self._lm_scores.get(w)
             if lp is None:
                 if not allow_bounds:
@@ -2160,9 +2322,83 @@ class Engine:
                 keys[w] = (cost, tier, score + RIGHT_LM_WEIGHT * lp, freq)
             ranked = sorted(head, key=keys.__getitem__, reverse=True) + ranked[RIGHT_LM_TOP:]
             lm_ms += time.perf_counter() - t
+        if self.fuzzy and self.lm and len(symbols) >= 3:
+            t_fz = time.perf_counter()
+            ranked = self._fuzzy_rescue(symbols, ranked)
+            lm_ms += time.perf_counter() - t_fz
         t3 = time.perf_counter()
         ms = lambda x: 1000 * x  # noqa: E731
         return ranked, {"total": ms(t3 - t0), "lm": ms(lm_ms), "scored": len(scored)}
+
+    @staticmethod
+    def _fuzzy_variants(symbols):
+        """1-symbol variants of `symbols`: substitute one initial with a
+        neighbor/phonetic pair, or prepend an initial if `symbols[0]` is a
+        medial or final."""
+        variants = []
+        for i, s in enumerate(symbols):
+            for alt in _FUZZY_NEIGHBORS.get(s, ()):
+                variants.append(symbols[:i] + [alt] + symbols[i + 1:])
+        if category(symbols[0]) in (1, 2):
+            for init in _INITIALS:
+                variants.append([init] + symbols)
+        return variants
+
+    def _fuzzy_hits(self, variants, exclude):
+        """Return up to FUZZY_MAX_CANDS lexicon words (len >= 2) matching any
+        variant with zero split/skip cost, ranked by corpus + personal count."""
+        hits = {}
+        for var in variants:
+            for groups, split_cost in segmentations(var):
+                if split_cost > 0 or len(groups) < 2:
+                    continue
+                for word, q, _ in self._match(groups):
+                    if q != 0 or len(word) < 2 or word in exclude:
+                        continue
+                    occ_w = self.occ.get(word, 0)
+                    pers_w = self.personal.uni.get(word, 0)
+                    if occ_w >= FUZZY_MIN_OCC or pers_w > 0:
+                        score_w = occ_w + pers_w * FUZZY_PERSONAL_WEIGHT
+                        if score_w > hits.get(word, -1):
+                            hits[word] = score_w
+        return [w for w, _ in sorted(hits.items(), key=lambda x: -x[1])[:FUZZY_MAX_CANDS]]
+
+    def _fuzzy_rescue(self, symbols, ranked):
+        """Promote fuzzy typo-rescue words without reordering exact candidates.
+
+        Runs after exact/right-LM ranking. Skips entirely when exact top-1 is
+        already a common lexicon word, a previously committed personal word, or
+        an active boosted word. Otherwise scores fuzzy lexicon hits via
+        `score_tree` (supported by both MLX and llama backends) and promotes
+        only those beating exact top-1's LM score by at least FUZZY_PENALTY.
+        """
+        top1 = ranked[0] if ranked else ""
+        if top1 and (
+            (top1 in self.readings and self.occ.get(top1, 0) >= FUZZY_GATE_OCC)
+            or self.personal.uni.get(top1, 0) > 0
+            or top1 in self._active_boosted()
+        ):
+            return ranked
+        exact_set = set(ranked[:4])
+        fuzzy_cands = self._fuzzy_hits(self._fuzzy_variants(symbols), exact_set)
+        if not fuzzy_cands:
+            return ranked
+        # Score fuzzy candidates (and exact top-1 if not already cached in _lm_scores)
+        to_score = list(fuzzy_cands)
+        need_top1 = bool(top1) and top1 not in self._lm_scores
+        if need_top1:
+            to_score.append(top1)
+        lps = dict(zip(to_score, self.lm.score_tree(to_score)))
+        top1_lp = lps[top1] if need_top1 else self._lm_scores.get(top1, -1e9)
+        winners = sorted(
+            ((lps[w] - FUZZY_PENALTY, w) for w in fuzzy_cands if lps[w] - FUZZY_PENALTY > top1_lp),
+            key=lambda x: -x[0],
+        )
+        if not winners:
+            return ranked
+        promoted = [w for _, w in winners]
+        promoted_set = set(promoted)
+        return promoted + [w for w in ranked if w not in promoted_set]
 
     def _right_lm_logps(self, words, right):
         """The LM's log P(`right` | context + word) for each of `words`
