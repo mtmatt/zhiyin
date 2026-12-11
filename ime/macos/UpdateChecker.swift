@@ -208,6 +208,7 @@ enum UpdateChecker {
 
         let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         bg.material = .hudWindow
+        bg.blendingMode = .behindWindow
         bg.state = .active
         bg.wantsLayer = true
         bg.layer?.cornerRadius = 8

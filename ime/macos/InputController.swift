@@ -209,7 +209,7 @@ final class ZhiyinInputController: IMKInputController {
         var caret = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
         if caret == .zero { caret = NSRect(origin: NSEvent.mouseLocation, size: .zero) }
-        Self.panel.show(page: [], selected: nil, stale: false, footer: Self.bypass ? "英" : "中", caret: caret)
+        Self.panel.show(page: [], selected: nil, footer: Self.bypass ? "英" : "中", caret: caret)
         Self.flashSerial += 1
         let mine = Self.flashSerial
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
@@ -632,8 +632,9 @@ final class ZhiyinInputController: IMKInputController {
             return
         }
         // While the latest key's ranking is pending, the previous one's page
-        // stays up dimmed, with nothing highlighted: a pick then takes the
-        // new ranking (see commit), not that page. On a word's first key
+        // stays up undimmed (dimming caused per-keystroke flicker), with
+        // nothing highlighted: a pick then takes the new ranking (see commit),
+        // not that page. On a word's first key
         // there is no page yet, and the panel stays hidden.
         let fresh = rankedFor == typed
         if candidates.isEmpty && status.isEmpty { return }
@@ -649,7 +650,7 @@ final class ZhiyinInputController: IMKInputController {
         Self.panel.show(
             page: page,
             selected: fresh && !candidates.isEmpty ? selected - start : nil,
-            stale: !fresh, footer: footer, caret: caret)
+            footer: footer, caret: caret)
     }
 
     /// Reads what surrounds the cursor as a word starts (see contextFields).
