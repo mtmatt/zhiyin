@@ -89,6 +89,7 @@ swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
   -framework Cocoa -framework InputMethodKit -framework Carbon \
   "$MAC/main.swift" "$MAC/InputController.swift" \
   "$MAC/CandidatePanel.swift" "$MAC/EngineClient.swift" "$MAC/Setup.swift" \
+  "$MAC/UpdateChecker.swift" \
   -o "$APP/Contents/MacOS/Zhiyin"
 
 PLIST="$APP/Contents/Info.plist"

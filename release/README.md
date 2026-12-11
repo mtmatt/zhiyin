@@ -4,7 +4,8 @@ A release is a signed, notarized installer package,
 `build/dist/Zhiyin-<version>.pkg`, for Apple silicon Macs on macOS 14 or later. It
 installs `Zhiyin.app` to `/Library/Input Methods/` with everything it runs:
 its own Python, the packages in `requirements-runtime.txt`, the lexicons, the
-PTT n-gram table and the LM already quantized. It reaches no network.
+PTT n-gram table and the LM already quantized. Input and ranking run entirely
+offline; only the manual or opt-in daily update check contacts GitHub.
 Releases are built on the maintainer's Mac, not in CI.
 
 ## One-time setup

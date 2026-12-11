@@ -117,7 +117,39 @@ final class ZhiyinInputController: IMKInputController {
             item.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
             menu.addItem(item)
         }
+        menu.addItem(.separator())
+        let autoUpdateItem = NSMenuItem(
+            title: "每日自動檢查更新",
+            action: #selector(toggleAutoCheckUpdates(_:)),
+            keyEquivalent: ""
+        )
+        autoUpdateItem.state = UpdateChecker.autoCheckEnabled ? .on : .off
+        menu.addItem(autoUpdateItem)
+        let updateTitle: String
+        if let avail = UpdateChecker.availableUpdate {
+            updateTitle = "發現新版知音 \(avail.version) — 點此下載…"
+        } else {
+            updateTitle = "檢查更新（目前 \(UpdateChecker.currentVersion)）…"
+        }
+        let updateItem = NSMenuItem(
+            title: updateTitle,
+            action: #selector(checkForUpdates(_:)),
+            keyEquivalent: ""
+        )
+        menu.addItem(updateItem)
         return menu
+    }
+
+    @objc private func toggleAutoCheckUpdates(_ sender: Any?) {
+        let next = !UpdateChecker.autoCheckEnabled
+        UserDefaults.standard.set(next, forKey: UpdateChecker.autoCheckKey)
+        if next {
+            UpdateChecker.checkInBackgroundIfDue()
+        }
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        UpdateChecker.handleMenuClick()
     }
 
     @objc func toggleEnglishUntilEnter(_ sender: Any?) {
@@ -234,6 +266,7 @@ final class ZhiyinInputController: IMKInputController {
         lastFlags = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
         EngineClient.shared.startServerIfNeeded()
         syncClipboardBoost()
+        UpdateChecker.checkInBackgroundIfDue()
     }
 
     override func deactivateServer(_ sender: Any!) {

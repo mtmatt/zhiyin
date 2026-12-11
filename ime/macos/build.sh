@@ -15,6 +15,7 @@ swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
   -framework Cocoa -framework InputMethodKit -framework Carbon \
   "$HERE/main.swift" "$HERE/InputController.swift" \
   "$HERE/CandidatePanel.swift" "$HERE/EngineClient.swift" "$HERE/Setup.swift" \
+  "$HERE/UpdateChecker.swift" \
   -o "$APP/Contents/MacOS/Zhiyin"
 
 sed -e "s|__PYTHON__|$ROOT/.venv/bin/python|" \
