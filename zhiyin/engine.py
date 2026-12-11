@@ -45,6 +45,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import char_ngram  # noqa: E402
 import collision_stats as cs  # noqa: E402
+import platforms  # noqa: E402
 from lm import ContextLM, make_segmenter, read_messages  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,9 +78,9 @@ LEXICON = os.path.join(DATA, "mcbopomofo")
 # total times MODERN_WEIGHT added to McBopomofo's.
 MODERN = os.path.join(DATA, "corpora", "ptt")
 MODERN_WEIGHT = float(os.environ.get("ZHIYIN_MODERN_WEIGHT", "1"))  # 0 leaves them out
-SUPPORT = os.path.expanduser("~/Library/Application Support/Zhiyin")
+SUPPORT = platforms.SUPPORT
 # Where SUPPORT was before the input method was renamed 知音 (adopt_old_support).
-OLD_SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
+OLD_SUPPORT = platforms.OLD_SUPPORT
 CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "...", "log": ...}; see read_config
 # The user's own files, unless sync moves the counts (storage()): the
 # checkout's data/personal/ for a repo run (never under ZHIYIN_DATA, which
@@ -696,7 +697,7 @@ def fetch_from_icloud(path, wait=True):
     """
     folder, name = os.path.split(path)
     placeholder = os.path.join(folder, f".{name}.icloud")
-    if os.path.exists(path) or not os.path.exists(placeholder):
+    if os.path.exists(path) or not os.path.exists(placeholder) or not platforms.MAC:
         return True
     subprocess.Popen(["brctl", "download", path],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2713,11 +2714,7 @@ def storage():
 
 
 def hardware_uuid():
-    out = subprocess.run(
-        ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True
-    ).stdout
-    m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
-    return m.group(1) if m else ""
+    return platforms.hardware_uuid()
 
 
 def machine_id():

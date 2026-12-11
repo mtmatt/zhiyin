@@ -23,7 +23,6 @@ Usage: .venv/bin/python ime/sync.py enable|disable|status [DIR]
 """
 
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -35,6 +34,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "zhiyin"))
 import engine as eg  # noqa: E402
+import platforms  # noqa: E402
 
 LOCK = os.path.join(eg.SUPPORT, "engine.sock.lock")  # held by ime/server.py, with its pid
 
@@ -63,39 +63,42 @@ def is_daemon(pid):
     return "ime/server.py" in out
 
 
-def hold_daemon_lock():
-    """Stop the ranking daemon (it saves on SIGTERM) and keep it from starting.
+def hold_daemon_lock(return_stopped=False):
+    """Stop the ranking daemon (it saves on SIGTERM / shutdown) and keep it
+    from starting.
 
     The daemon holds an exclusive lock on LOCK while it runs; once we hold it,
-    a daemon the input method starts meanwhile exits at once. Returns the
-    open lock file: keep it until done.
+    a daemon the input method starts meanwhile exits at once. Returns the open
+    lock file (or `(lock, was_running)` when `return_stopped=True`): keep it
+    until done.
     """
     os.makedirs(eg.SUPPORT, mode=0o700, exist_ok=True)
     lock = open(LOCK, "a+")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return lock  # no daemon running
-    except BlockingIOError:
-        pass
-    lock.seek(0)
-    text = lock.read().strip()
-    # The pid in the lock file is the last daemon's; another tool holding the
-    # lock writes none, and the pid may since belong to something else.
-    if text.isdigit() and is_daemon(int(text)):
-        pids = [int(text)]
-    else:
-        pids = daemon_pids()
-    for pid in pids:
+    if platforms.try_lock(lock):
+        return (lock, False) if return_stopped else lock  # no daemon running
+    if platforms.WINDOWS:
         try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):  # gone, or another user's
+            platforms.request({"op": "shutdown"})
+        except (OSError, ValueError):
             pass
+    else:
+        lock.seek(0)
+        text = lock.read().strip()
+        # The pid in the lock file is the last daemon's; another tool holding the
+        # lock writes none, and the pid may since belong to something else.
+        if text.isdigit() and is_daemon(int(text)):
+            pids = [int(text)]
+        else:
+            pids = daemon_pids()
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):  # gone, or another user's
+                pass
     for _ in range(100):
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return lock
-        except BlockingIOError:
-            time.sleep(0.1)
+        if platforms.try_lock(lock):
+            return (lock, True) if return_stopped else lock
+        time.sleep(0.1)
     sys.exit("the ranking daemon did not stop; nothing changed")
 
 
@@ -190,7 +193,7 @@ def main():
     if args.command == "disable" and not now.shared_dir:
         print("sync is already off")
         return
-    lock = hold_daemon_lock()  # held until we exit: no daemon can save meanwhile
+    lock, was_running = hold_daemon_lock(return_stopped=True)  # held until we exit: no daemon can save meanwhile
     record = f"imported-{eg.machine_id()}.json"  # ime/import_text.py's, carried by put_record
     for path in (now.path, os.path.join(os.path.dirname(now.path), record)):
         if not eg.fetch_from_icloud(path):
@@ -220,7 +223,9 @@ def main():
         eg.write_config(sync_dir=None)
         eg.forget_shared_file()
         print("sync off: counts are local again (the shared folder is left as it is)")
-    lock.close()
+    platforms.unlock(lock)
+    if was_running:
+        platforms.start_daemon(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), restart=True)
 
 
 if __name__ == "__main__":

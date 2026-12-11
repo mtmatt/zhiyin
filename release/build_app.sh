@@ -168,7 +168,7 @@ find "$RES/python" \( -name __pycache__ -type d -prune -exec rm -rf {} + \) -o \
 # uninstaller stop it by that path).
 ENGINE="$RES/engine"
 mkdir -p "$ENGINE/zhiyin" "$ENGINE/ime"
-for f in engine.py lm.py collision_stats.py char_ngram.py; do
+for f in engine.py lm.py collision_stats.py char_ngram.py platforms.py; do
   cp "$ROOT/zhiyin/$f" "$ENGINE/zhiyin/"
 done
 for f in server.py sync.py settings.py; do

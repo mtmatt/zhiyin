@@ -1,0 +1,7 @@
+{
+  "name": "知音 (Zhiyin)",
+  "guid": "{7F8E2C4A-9B31-4D6E-A123-5C8B9E0D4A21}",
+  "locale": "zh-TW",
+  "moduleName": "zhiyin_pime",
+  "serviceName": "ZhiyinTextService"
+}

@@ -28,7 +28,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +35,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "zhiyin"))
 sys.path.insert(0, HERE)
 import collision_stats as cs  # noqa: E402
 import engine as eg  # noqa: E402
+import platforms  # noqa: E402
 import sync  # noqa: E402
 from lm import make_segmenter  # noqa: E402
 
@@ -48,7 +48,6 @@ LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 URL = re.compile(r"https?://[!-~]+")  # ASCII only: never the Chinese right after it
 PARAGRAPH = re.compile(r"\n\s*\n")
 RUNS = re.compile(r"[㐀-鿿豈-﫿]+|[^㐀-鿿豈-﫿]+")  # as in lm.read_messages
-AGENT = "org.zhiyin.engine"
 
 
 def plain(text):
@@ -191,13 +190,8 @@ def main():
         os.replace(tmp, record)
         print(f"{total} words in all")
     finally:
-        lock.close()
-        # -k: the daemon we stopped frees the lock once it has saved, but its
-        # process may still be exiting. A plain kickstart of a job launchd sees
-        # running does nothing, and that clean exit is then not restarted.
-        # Killing that instance loses nothing.
-        job = f"gui/{os.getuid()}/{AGENT}"
-        subprocess.run(["launchctl", "kickstart", "-k", job], capture_output=True)
+        platforms.unlock(lock)
+        platforms.start_daemon(os.path.dirname(HERE), restart=True)
 
 
 if __name__ == "__main__":

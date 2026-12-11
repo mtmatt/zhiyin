@@ -49,12 +49,11 @@ Usage: .venv/bin/python ime/server.py [--socket PATH] [--personal PATH] [--no-lm
 """
 
 import argparse
-import fcntl
 import json
 import os
+import secrets
 import shutil
 import signal
-import socket
 import socketserver
 import sys
 import threading
@@ -63,8 +62,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "zhiyin"))
 import engine as eg  # noqa: E402
+import platforms  # noqa: E402
 
-SOCKET = os.path.join(eg.SUPPORT, "engine.sock")
+SOCKET = platforms.SOCKET
 SERVER_LOG = os.path.join(eg.SUPPORT, "server.log")  # this daemon's own messages (--redirect-output)
 # Every character of the most crowded syllable (ㄧˋ: 132, rare ones past
 # the 130th) must be reachable once its Zhuyin is typed in full.
@@ -272,6 +272,8 @@ class Service:
         if op == "save":
             self.flush_save()
             return {"ok": True}
+        if op == "shutdown":  # the handler stops the server after replying
+            return {"ok": True}
         if op == "abandon":
             if isinstance(req.get("log"), dict):
                 with self.lock:
@@ -370,6 +372,8 @@ class Service:
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         service = self.server.service
+        if self.server.token and not self.authenticated():
+            return
         for line in self.rfile:
             req = None
             service.begin_request()
@@ -384,10 +388,24 @@ class Handler(socketserver.StreamRequestHandler):
             self.wfile.flush()
             if isinstance(req, dict):
                 service.maybe_precompute(req)
+                if req.get("op") == "shutdown":
+                    self.server.stop()
 
-
-class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+    def authenticated(self):
+        """A TCP connection's first line must carry the endpoint's token."""
+        self.request.settimeout(2)
+        try:
+            req = json.loads(self.rfile.readline(4096))
+            ok = (
+                isinstance(req, dict) and req.get("op") == "auth"
+                and secrets.compare_digest(str(req.get("token", "")).encode(), self.server.token.encode())
+            )
+        except (OSError, ValueError):
+            ok = False
+        self.request.settimeout(None)
+        self.wfile.write((json.dumps({"ok": ok}) + "\n").encode())
+        self.wfile.flush()
+        return ok
 
 
 def main():
@@ -413,6 +431,9 @@ def main():
     )
     args = ap.parse_args()
     started = time.monotonic()
+    if sys.stdout is None:  # pythonw (Windows, started at sign-in): no console to log to
+        os.makedirs(eg.SUPPORT, mode=0o700, exist_ok=True)
+        sys.stdout = sys.stderr = open(SERVER_LOG, "a", encoding="utf-8")
 
     def log(message):
         print(f"[{time.strftime('%H:%M:%S')} +{time.monotonic() - started:4.1f}s] {message}", flush=True)
@@ -434,9 +455,7 @@ def main():
     old_lock = os.path.join(eg.OLD_SUPPORT, "engine.sock.lock")
     if os.path.exists(old_lock):
         with open(old_lock, "a+") as held:
-            try:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not platforms.try_lock(held):
                 log(f"a daemon from before the rename is running ({old_lock}); exiting")
                 return
     for path in (args.personal or eg.storage().path, log_path):
@@ -445,30 +464,23 @@ def main():
 
     folder = os.path.dirname(args.socket)
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    os.chmod(folder, 0o700)
+    if not platforms.WINDOWS:
+        os.chmod(folder, 0o700)
 
     # One daemon at a time: a second would steal the socket and overwrite the
     # first one's personal counts. The lock is held until this process exits.
     lock = open(args.socket + ".lock", "a+")  # not "w": that would wipe a running daemon's pid
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    if not platforms.try_lock(lock):
         log("another daemon is running; exiting")
         return
     lock.seek(0)
     lock.truncate()
     lock.write(str(os.getpid()))  # ime/sync.py stops exactly this process
     lock.flush()
-    if os.path.exists(args.socket):
-        probe = socket.socket(socket.AF_UNIX)
-        try:
-            probe.connect(args.socket)
-            log("socket already served; exiting")
-            return
-        except OSError:
-            os.unlink(args.socket)  # stale, from a previous run
-        finally:
-            probe.close()
+    if platforms.endpoint_in_use(args.socket):
+        log("socket already served; exiting")
+        return
+    platforms.clear_endpoint(args.socket)
 
     log("loading personal counts…")
     personal = eg.load_personal(path=args.personal)
@@ -487,12 +499,14 @@ def main():
         precompute=not args.no_precompute and not args.no_lm,
     )
 
-    server = Server(args.socket, Handler)
+    server = platforms.listen(Handler, args.socket)
     server.service = service
 
     def shutdown(*_):
         service._stopping = True
         threading.Thread(target=server.shutdown, daemon=True).start()
+
+    server.stop = shutdown
 
     def load_and_attach_lm():
         try:
@@ -535,8 +549,8 @@ def main():
         service.stop_background()
         service.flush_save()
         server.server_close()
-        if os.path.exists(args.socket):
-            os.unlink(args.socket)
+        platforms.clear_endpoint(args.socket)
+        platforms.unlock(lock)
         log("stopped; personal counts saved")
 
 
