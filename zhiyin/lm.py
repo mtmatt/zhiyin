@@ -18,6 +18,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collision_stats as cs  # noqa: E402
 
 
+def _healable_prev(ch):
+    """True when a trailing space after `ch` should be healed (ASCII/Latin/
+    digits/punctuation), not after another space or a CJK character."""
+    return ch != " " and not ("\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
+
+
 def make_segmenter(readings, occ, max_len=8):
     """Max-probability word segmentation over the lexicon (unigram), as an IME would."""
     total = sum(c for c in occ.values() if c > 0)
@@ -136,7 +142,49 @@ class ContextLM:
         self._kv_dtype = mx.bfloat16
         self._tree_fn = None
         self._inv_freq = None
+        self._pending_space = False
+        self._can_pend_space = False
+        self._space_logz = 0.0
+        self._space_tok_ids = self._find_space_tok_ids()
         self._init_tree_kernel()
+
+    def _find_space_tok_ids(self):
+        """Token IDs whose vocab piece starts with a single leading ASCII space."""
+        sp = self.encode(" ")
+        if len(sp) != 1:
+            return self.np.empty(0, dtype=self.np.int32)
+        inner = getattr(self.tokenizer, "_tokenizer", self.tokenizer)
+        if not (hasattr(inner, "convert_ids_to_tokens") and hasattr(inner, "get_vocab")):
+            return self.np.empty(0, dtype=self.np.int32)
+        sp_piece = inner.convert_ids_to_tokens(sp[0])
+        if not isinstance(sp_piece, str) or not sp_piece:
+            return self.np.empty(0, dtype=self.np.int32)
+        vocab = inner.get_vocab()
+        ids = sorted(
+            tid for piece, tid in vocab.items()
+            if piece.startswith(sp_piece) and not piece.startswith(sp_piece * 2)
+        )
+        return self.np.array(ids, dtype=self.np.int32)
+
+    def _update_space_logz(self):
+        """log P(next token starts with one space | context[:-1]), for Bayes normalization."""
+        if not self._pending_space or self._last_lp_np is None or len(self._space_tok_ids) == 0:
+            self._space_logz = 0.0
+            return
+        lp0 = self._last_lp_np
+        ids = self._space_tok_ids
+        if int(ids[-1]) >= len(lp0):
+            ids = ids[ids < len(lp0)]
+            if len(ids) == 0:
+                self._space_logz = 0.0
+                return
+        vals = lp0[ids].astype(self.np.float64)
+        m = float(vals.max())
+        self._space_logz = m + math.log(float(self.np.exp(vals - m).sum()))
+
+    def encode_cand(self, phrase):
+        """Tokenize candidate `phrase`, prepending the pending trailing space if active."""
+        return self.encode(" " + phrase) if self._pending_space else self.encode(phrase)
 
     def _init_tree_kernel(self):
         """Compile a single-pass batch=1 tree-attention kernel if the model
@@ -252,16 +300,46 @@ class ContextLM:
 
         self.cache = make_prompt_cache(self.model)
         self._prefix_lp.clear()
+        can_heal = len(self._space_tok_ids) > 0
+        if can_heal and text and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
+            self._pending_space = True
+            self._can_pend_space = True
+            body = text[:-1]
+        else:
+            self._pending_space = False
+            self._can_pend_space = bool(text) and _healable_prev(text[-1])
+            body = text or "\n"
         # Qwen3-Base has no BOS; prepending EOS acts as the position-0 attention
         # sink (fixing distorted empty/short-context probabilities) and matches
         # the LoRA training format (colab/lora_finetune.ipynb).
         eos = getattr(self.tokenizer, "eos_token_id", None)
-        ids = ([eos] if eos is not None else []) + self.encode(text or "\n")
+        ids = ([eos] if eos is not None else []) + self.encode(body)
         self._feed_ids(ids)
 
     def feed(self, text):
-        ids = self.encode(text)
+        if not text:
+            return
+        can_heal = len(self._space_tok_ids) > 0
+        if self._pending_space:
+            text = " " + text
+            self._pending_space = False
+        elif can_heal and text == " " and self._can_pend_space:
+            self._pending_space = True
+            self._prefix_lp.clear()
+            self._update_space_logz()
+            return
+        if can_heal and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
+            body = text[:-1]
+            self._pending_space = True
+            self._can_pend_space = True
+        else:
+            body = text
+            self._pending_space = False
+            self._can_pend_space = _healable_prev(text[-1])
+        ids = self.encode(body)
         if not ids:
+            self._prefix_lp.clear()
+            self._update_space_logz()
             return
         self._feed_ids(ids)
 
@@ -276,6 +354,7 @@ class ContextLM:
             self.mx.eval(lp)
         self.last_logprobs = lp
         self._last_lp_np = self.np.array(lp, copy=False)
+        self._update_space_logz()
 
     def warmup_tree(self, buckets=(4, 8, 12, 16)):
         """Pre-compile the common tree-attention shapes at startup so the first
@@ -397,7 +476,7 @@ class ContextLM:
         """True if every multi-token prefix of `phrase` is already cached."""
         if self._tree_fn is None:
             return False
-        s = self.encode(phrase)
+        s = self.encode_cand(phrase)
         return all(tuple(s[:d]) in self._prefix_lp for d in range(1, len(s)))
 
     def score_cached(self, phrases):
@@ -405,10 +484,11 @@ class ContextLM:
         in `_prefix_lp` (pure CPU lookup, zero GPU work)."""
         lp0 = self._last_lp_np
         pfx = self._prefix_lp
+        logz = self._space_logz
         out = []
         for phrase in phrases:
-            s = self.encode(phrase)
-            sc = float(lp0[s[0]])
+            s = self.encode_cand(phrase)
+            sc = float(lp0[s[0]]) - logz
             for d in range(1, len(s)):
                 sc += float(pfx[tuple(s[:d])][s[d]])
             out.append(sc)
@@ -416,8 +496,10 @@ class ContextLM:
 
     def _score_tree_fallback(self, phrases):
         mx = self.mx
-        seqs = [self.encode(p) for p in phrases]
+        seqs = [self.encode_cand(p) for p in phrases]
         scores = self.last_logprobs[mx.array([s[0] for s in seqs])].tolist()
+        if self._space_logz:
+            scores = [sc - self._space_logz for sc in scores]
         prefixes = sorted({tuple(s[:1]) for s in seqs if len(s) > 1})
         cache = self._expanded_cache(len(prefixes)) if prefixes else None
         depth = 1
@@ -450,7 +532,7 @@ class ContextLM:
         needed = []
         seen = set()
         for phrase in phrases:
-            s = self.encode(phrase)
+            s = self.encode_cand(phrase)
             for d in range(1, len(s)):
                 p = tuple(s[:d])
                 if p not in seen:
@@ -467,11 +549,13 @@ class ContextLM:
         exact for a one-token phrase and an upper bound of score() for longer
         ones, since each further token only lowers it.
         """
-        seqs = [self.encode(p) for p in phrases]
+        seqs = [self.encode_cand(p) for p in phrases]
         if self._last_lp_np is not None:
             firsts = self._last_lp_np[[s[0] for s in seqs]].tolist()
         else:
             firsts = self.last_logprobs[self.mx.array([s[0] for s in seqs])].tolist()
+        if self._space_logz:
+            firsts = [lp - self._space_logz for lp in firsts]
         return firsts, [len(s) for s in seqs]
 
     def score(self, phrases):
@@ -479,8 +563,10 @@ class ContextLM:
         if self._tree_fn is not None and self._k_buf is not None:
             return self.score_tree(phrases)
         mx = self.mx
-        seqs = [self.encode(p) for p in phrases]
+        seqs = [self.encode_cand(p) for p in phrases]
         scores = self.last_logprobs[mx.array([s[0] for s in seqs])].tolist()
+        if self._space_logz:
+            scores = [sc - self._space_logz for sc in scores]
         multi = [i for i, s in enumerate(seqs) if len(s) > 1]
         for start in range(0, len(multi), self.chunk):
             rows = multi[start : start + self.chunk]

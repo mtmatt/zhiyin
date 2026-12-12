@@ -14,6 +14,8 @@ itself, and its logits are the distribution after that prefix.
 """
 
 import atexit
+import ctypes
+import math
 import os
 import weakref
 
@@ -40,6 +42,12 @@ _open = weakref.WeakSet()
 def _close_all():
     for lm in list(_open):
         lm.close()
+
+
+def _healable_prev(ch):
+    """True when a trailing space after `ch` should be healed (ASCII/Latin/
+    digits/punctuation), not after another space or a CJK character."""
+    return ch != " " and not ("\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
 
 
 class LlamaContextLM:
@@ -77,7 +85,46 @@ class LlamaContextLM:
         self._pos = 0  # tokens of context in sequence 0
         self._last_lp_np = None
         self.last_logprobs = None
+        self._pending_space = False
+        self._can_pend_space = False
+        self._space_logz = 0.0
+        self._space_tok_ids = self._find_space_tok_ids()
         _open.add(self)
+
+    def _find_space_tok_ids(self):
+        """Token IDs whose vocab piece starts with a single leading ASCII space."""
+        try:
+            buf = ctypes.create_string_buffer(256)
+            ids = []
+            for tid in range(self.n_vocab):
+                n = ll.llama_token_to_piece(self.vocab, tid, buf, 256, 0, False)
+                if n > 0:
+                    raw = buf.raw[:min(n, 256)]
+                    if raw.startswith(b" ") and not raw.startswith(b"  "):
+                        ids.append(tid)
+            return np.array(ids, dtype=np.int32)
+        except Exception:
+            return np.empty(0, dtype=np.int32)
+
+    def _update_space_logz(self):
+        """log P(next token starts with one space | context[:-1]), for Bayes normalization."""
+        if not self._pending_space or self._last_lp_np is None or len(self._space_tok_ids) == 0:
+            self._space_logz = 0.0
+            return
+        lp0 = self._last_lp_np
+        ids = self._space_tok_ids
+        if int(ids[-1]) >= len(lp0):
+            ids = ids[ids < len(lp0)]
+            if len(ids) == 0:
+                self._space_logz = 0.0
+                return
+        vals = lp0[ids].astype(np.float64)
+        m = float(vals.max())
+        self._space_logz = m + math.log(float(np.exp(vals - m).sum()))
+
+    def encode_cand(self, phrase):
+        """Tokenize candidate `phrase`, prepending the pending trailing space if active."""
+        return self.encode(" " + phrase) if self._pending_space else self.encode(phrase)
 
     def close(self):
         """Free the model, context and batch (again: no-op). Call before the
@@ -143,16 +190,46 @@ class LlamaContextLM:
         ll.llama_memory_clear(self.mem, True)
         self._pos = 0
         self._prefix_lp.clear()
+        can_heal = len(self._space_tok_ids) > 0
+        if can_heal and text and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
+            self._pending_space = True
+            self._can_pend_space = True
+            body = text[:-1]
+        else:
+            self._pending_space = False
+            self._can_pend_space = bool(text) and _healable_prev(text[-1])
+            body = text or "\n"
         # Qwen3-Base has no BOS; prepending EOS acts as the position-0 attention
         # sink (fixing distorted empty/short-context probabilities) and matches
         # the LoRA training format (colab/lora_finetune.ipynb).
         eos = ll.llama_vocab_eos(self.vocab)
-        ids = ([eos] if eos >= 0 else []) + self.encode(text or "\n")
+        ids = ([eos] if eos >= 0 else []) + self.encode(body)
         self._feed_ids(ids)
 
     def feed(self, text):
-        ids = self.encode(text)
+        if not text:
+            return
+        can_heal = len(self._space_tok_ids) > 0
+        if self._pending_space:
+            text = " " + text
+            self._pending_space = False
+        elif can_heal and text == " " and self._can_pend_space:
+            self._pending_space = True
+            self._prefix_lp.clear()
+            self._update_space_logz()
+            return
+        if can_heal and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
+            body = text[:-1]
+            self._pending_space = True
+            self._can_pend_space = True
+        else:
+            body = text
+            self._pending_space = False
+            self._can_pend_space = _healable_prev(text[-1])
+        ids = self.encode(body)
         if not ids:
+            self._prefix_lp.clear()
+            self._update_space_logz()
             return
         self._feed_ids(ids)
 
@@ -170,6 +247,7 @@ class LlamaContextLM:
         lp = self._logprobs(len(chunk) - 1)
         self._last_lp_np = lp.astype(np.float16)
         self.last_logprobs = self._last_lp_np
+        self._update_space_logz()
 
     def clear_prefix_cache(self):
         self._prefix_lp.clear()
@@ -274,15 +352,16 @@ class LlamaContextLM:
         return self._eval_prefixes([(t,) for t in token_ids])
 
     def has_all_prefixes(self, phrase):
-        s = self.encode(phrase)
+        s = self.encode_cand(phrase)
         return all(tuple(s[:d]) in self._prefix_lp for d in range(1, len(s)))
 
     def score_cached(self, phrases):
         lp0 = self._last_lp_np
+        logz = self._space_logz
         out = []
         for phrase in phrases:
-            s = self.encode(phrase)
-            sc = float(lp0[s[0]])
+            s = self.encode_cand(phrase)
+            sc = float(lp0[s[0]]) - logz
             for d in range(1, len(s)):
                 sc += float(self._prefix_lp[tuple(s[:d])][s[d]])
             out.append(sc)
@@ -293,7 +372,7 @@ class LlamaContextLM:
             return []
         needed, seen = [], set()
         for phrase in phrases:
-            s = self.encode(phrase)
+            s = self.encode_cand(phrase)
             for d in range(1, len(s)):
                 p = tuple(s[:d])
                 if p not in seen:
@@ -306,5 +385,8 @@ class LlamaContextLM:
     score = score_tree
 
     def first_token(self, phrases):
-        seqs = [self.encode(p) for p in phrases]
-        return self._last_lp_np[[s[0] for s in seqs]].tolist(), [len(s) for s in seqs]
+        seqs = [self.encode_cand(p) for p in phrases]
+        firsts = self._last_lp_np[[s[0] for s in seqs]].tolist()
+        if self._space_logz:
+            firsts = [lp - self._space_logz for lp in firsts]
+        return firsts, [len(s) for s in seqs]

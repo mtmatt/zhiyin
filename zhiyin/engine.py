@@ -213,6 +213,12 @@ BOOST_MAX_WORDS = 64
 BOOST_BONUS = 8.0       # nats added to LM mixture score so copied rare nouns beat common words
 BOOST_COMMON_OCC = 2_000  # skip common lexicon words when extracting from long text
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_INVISIBLE_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u2060]")
+
+
+def _strip_invisible(text):
+    """Strip BOM / zero-width invisible chars inserted by Electron/Chromium editors."""
+    return _INVISIBLE_RE.sub("", text) if text else ""
 MAX_CONTEXT_CHARS = 400  # past this, the LM is re-primed with the last CLIENT_CONTEXT_CHARS
 # How much text before the cursor the input method sends; must match the 200
 # in textBeforeCursor (ime/macos/InputController.swift).
@@ -227,6 +233,15 @@ ENGLISH_STOPWORDS = frozenset(
     .split()
 )
 _SPACES = " \t\u3000"
+ENGLISH_FALLBACK = True
+ENGLISH_DICT_PATH = "/usr/share/dict/words"
+# Modern dev/tool words missing from /usr/share/dict/words (alpha, len >= 3).
+DEV_ENGLISH_WORDS = frozenset(
+    "api bash claude cli conda diff docker ecpay gguf git github gitlab gui http "
+    "https json jwt linux llm lora macos mcp mlx npm npx nvim oauth orm pip pnpm "
+    "puml repo sdk sql ssh tls toml uri url venv vim vscode yaml zsh"
+    .split()
+)
 
 
 def english_terms(text):
@@ -264,6 +279,30 @@ def english_vocabulary(texts):
         for m in english_terms(text):
             forms[m.group().lower()][m.group()] += 1
     return {low: counts.most_common(1)[0][0] for low, counts in forms.items() if sum(counts.values()) >= 2}
+
+
+_english_dict_cache: dict[str, frozenset[str]] = {}
+
+
+def load_english_dict(path=None):
+    """Cached frozenset of lowercase 3+ letter ASCII English words for
+    forgotten-mode fallback, combining the system wordlist with dev terms."""
+    dict_path = ENGLISH_DICT_PATH if path is None else str(path)
+    cached = _english_dict_cache.get(dict_path)
+    if cached is not None:
+        return cached
+    words = set(DEV_ENGLISH_WORDS)
+    try:
+        with open(dict_path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                w = line.strip().lower()
+                if len(w) >= 3 and w.isascii() and w.isalpha():
+                    words.add(w)
+    except OSError:
+        pass
+    frozen = frozenset(words)
+    _english_dict_cache[dict_path] = frozen
+    return frozen
 
 
 INITIALS = set("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ")
@@ -1074,12 +1113,51 @@ def reading_prior(readings, reading_use):
     return prior
 
 
+def toned_reading_prior(readings, reading_use):
+    """{character: {toned syllable: log prior}}: per-reading prior keeping
+    tones distinct, so explicit tone input penalizes archaic tone-only
+    readings (e.g. 有=ㄧㄡˋ when typing ㄧㄡˋ)."""
+    prior = {}
+    for char, rs in readings.items():
+        if len(char) != 1:
+            continue
+        use = reading_use.get(char, {})
+        shares = {syl: use.get(syl, 0) for (syl,) in rs}
+        total = sum(shares.values())
+        if char in STANDALONE_READINGS:
+            alone = set(STANDALONE_READINGS[char])
+            other = math.log(STANDALONE_OTHER_SHARE)
+            prior[char] = {
+                syl: (
+                    0.0
+                    if syl in alone
+                    or (syl.endswith("ˉ") and syl[:-1] + "˙" in alone)
+                    or (char == "得" and syl == "ㄉㄜˊ")
+                    else other
+                )
+                for syl in shares
+            }
+        elif total <= 0:
+            prior[char] = {syl: 0.0 for syl in shares}
+        else:
+            smoothing = READING_PRIOR_SMOOTHING * total
+            norm = total * (1 + READING_PRIOR_SMOOTHING * len(shares))
+            prior[char] = {
+                syl: max(math.log((n + smoothing) / norm), READING_PRIOR_FLOOR)
+                for syl, n in shares.items()
+            }
+    return prior
+
+
 class NgramParts(
-    collections.namedtuple("NgramParts", "ngram lattice prefix_lattice reading_prior")
+    collections.namedtuple(
+        "NgramParts", "ngram lattice prefix_lattice reading_prior toned_reading_prior",
+        defaults=(None,),
+    )
 ):
     """What n-gram fusion needs (Engine.load_ngram): the character n-gram
     (char_ngram.CharNgram), its SyllableLattice and PrefixLattice (None
-    unless PREFIX_LATTICE), and the reading_prior()."""
+    unless PREFIX_LATTICE), reading_prior(), and toned_reading_prior()."""
 
 
 class Alignment(collections.namedtuple("Alignment", "logp first_only part prior last_first_only")):
@@ -1123,9 +1201,11 @@ class Engine:
         self._lattice = None
         self._prefix_lattice = None
         self._reading_prior = None
+        self._toned_reading_prior = None
         self._ngram_left = ""
         self._ngram_logps = {}
         self._alignments = {}
+        self._toned_alignments = {}
         # The Chinese text right after the cursor (set_after), and the
         # n-gram's and the LM's scores of it after a candidate: {(candidate,
         # text): log-probability}, until the context changes. Keyed by the
@@ -1201,8 +1281,9 @@ class Engine:
         self._raw_matches = {}
         self._matches = {}
         self._matches_by_key0 = collections.defaultdict(set)
-        self._sym_lead_toks = {}  # lazy sym -> [(tok_id, ch0, max_occ)]
-        self._first_tok = {}  # word -> (its first LM token, whether it has more)
+        self._sym_lead_toks = {}  # lazy (pending_space, sym) -> [(tok_id, ch0, max_occ)]
+        self._first_tok = {}  # word -> (its first LM token, whether it has more, sharing key)
+        self._first_tok_sp = {}  # same when LM has a pending trailing space
         self._beam_states = {}  # (whole, beam, groups[:i]) -> _lm_compose's states at i, this context
         self._beam_steps = {}  # (whole, text, groups) -> _steps after text, this context
         # Phrases the user committed that the lexicon lacks (站起來了, 好喔),
@@ -1218,6 +1299,7 @@ class Engine:
         self._commits = 0
         self._log_total = math.log(sum(c for c in self.occ.values() if c > 0))
         self.english = load_english(MESSAGES)
+        self._english_dict = load_english_dict()
         if self.lm:
             self.lm.reset("")
             self.lm.warmup_tree()
@@ -1230,6 +1312,7 @@ class Engine:
         self.lm = lm
         self._sym_lead_toks.clear()
         self._first_tok.clear()
+        self._first_tok_sp.clear()
         self._forget_scores()
         lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
 
@@ -1271,13 +1354,18 @@ class Engine:
                 ngram, chars, PREFIX_PER_WHOLE, PREFIX_PER_FIRST, PREFIX_BEAM,
                 log_first=math.log(1 - CHAR_WHOLE - CHAR_PART), log_whole=math.log(CHAR_WHOLE),
             )
-        return NgramParts(ngram, lattice, prefix_lattice, reading_prior(self.readings, self._reading_use))
+        return NgramParts(
+            ngram, lattice, prefix_lattice,
+            reading_prior(self.readings, self._reading_use),
+            toned_reading_prior(self.readings, self._reading_use),
+        )
 
     def attach_ngram(self, parts):
         """Start n-gram fusion with `parts` (from load_ngram); it takes
         effect once there is an LM too (see _fusing)."""
-        self.ngram, self._lattice, self._prefix_lattice, self._reading_prior = parts
+        self.ngram, self._lattice, self._prefix_lattice, self._reading_prior, self._toned_reading_prior = parts
         self._alignments.clear()
+        self._toned_alignments.clear()
         self._ngram_context_changed()
 
     @property
@@ -1346,6 +1434,7 @@ class Engine:
         readings = [tuple(syl for r in combo for syl in r) for combo in combos]
         self._phrases[text] = (pieces, readings)
         self._alignments.clear()  # the text had no readings of its own
+        self._toned_alignments.clear()
         key0s = set()
         for r in readings:
             key0 = tuple(s[0] for s in r)
@@ -1359,6 +1448,7 @@ class Engine:
         """Stop offering a learned phrase (its count went back to nothing)."""
         _, readings = self._phrases.pop(text)
         self._alignments.clear()
+        self._toned_alignments.clear()
         key0s = {tuple(s[0] for s in r) for r in readings}
         for key0 in key0s:
             self.index[key0] = [(w, r) for w, r in self.index[key0] if w != text]
@@ -1519,21 +1609,21 @@ class Engine:
                 if t and any((whole, t, span) not in self._beam_steps for span in spans)
             ]
             if todo:
-                lm._eval_prefixes([tuple(lm.encode(t)) for t in todo])
+                lm._eval_prefixes([tuple(lm.encode_cand(t)) for t in todo])
             for score, text, pieces in states:
                 for span in spans:
                     steps = self._beam_steps.get((whole, text, span))
                     if steps is None:
                         if len(self._beam_steps) > 20000:
                             self._beam_steps.clear()
-                        dist = lm._prefix_lp[tuple(lm.encode(text))] if text else lm._last_lp_np
-                        steps = self._beam_steps[(whole, text, span)] = self._steps(span, dist, whole)
+                        dist = lm._prefix_lp[tuple(lm.encode_cand(text))] if text else lm._last_lp_np
+                        steps = self._beam_steps[(whole, text, span)] = self._steps(span, dist, whole, at_start=not text)
                     for delta, word in steps:
                         ends[i + len(span)].append((score + delta, text + word, pieces + (word,)))
         joins = [s for s in ends[n] if len(s[2]) > 1]  # single words: _match has them
         return [(text, pieces, 0) for _, text, pieces in self._exact_best(joins, keep)]
 
-    def _steps(self, span, dist, whole):
+    def _steps(self, span, dist, whole, at_start=False):
         """[(estimated log-probability, word)] of the words that may extend a
         text over the groups `span`, from the LM's next-token distribution
         `dist` after that text (see _lm_compose)."""
@@ -1542,6 +1632,7 @@ class Engine:
         # character's first byte token is shared by dozens. The commonest two
         # per first token go on.
         sharing = collections.Counter()
+        space_logz = getattr(self.lm, "_space_logz", 0.0) if at_start else 0.0
         for word, q, _ in self._match(span):
             if q:
                 break  # _match sorts quality 0 first, then by frequency
@@ -1553,12 +1644,12 @@ class Engine:
                 continue
             if whole and not self._spells(span, word):
                 continue
-            tok, multi = self._first_token(word)
+            tok, multi, share_key = self._first_token(word, at_start=at_start)
             if multi:
-                sharing[tok] += 1
-                if sharing[tok] > 2:
+                sharing[share_key] += 1
+                if sharing[share_key] > 2:
                     continue
-            out.append((float(dist[tok]), word))
+            out.append((float(dist[tok]) - space_logz, word))
         return out
 
     def _exact_best(self, states, k):
@@ -1589,12 +1680,16 @@ class Engine:
             for prev, g in zip(groups, groups[1:])
         )
 
-    def _first_token(self, word):
-        """(the word's first LM token, whether it has more than one)."""
-        hit = self._first_tok.get(word)
+    def _first_token(self, word, at_start=False):
+        """(the word's first LM token, whether it has more than one, sharing key)."""
+        spaced = at_start and getattr(self.lm, "_pending_space", False)
+        cache = self._first_tok_sp if spaced else self._first_tok
+        hit = cache.get(word)
         if hit is None:
-            ids = self.lm.encode(word)
-            hit = self._first_tok[word] = (ids[0], len(ids) > 1)
+            ids = self.lm.encode_cand(word) if spaced else self.lm.encode(word)
+            multi = len(ids) > 1
+            share_key = (tuple(ids[:2]) if multi else ids[0]) if spaced else ids[0]
+            hit = cache[word] = (ids[0], multi, share_key)
         return hit
 
     def candidates(self, symbols):
@@ -1610,6 +1705,7 @@ class Engine:
         for groups, split_cost in segs:
             for word, q, _ in self._match(groups):
                 found[word] = min(found.get(word, 99), split_cost + q)
+        has_lex0 = any(cost == 0 for cost in found.values())
         # Keys that no split reads as whole syllables throughout: an
         # abbreviation, or a syllable typed in full but not finished yet.
         # With the n-gram, they get the wider searches (LM_BEAM_ABBREVIATED,
@@ -1698,6 +1794,18 @@ class Engine:
             word = self.english.get(letters) or self.personal.english_form(letters)
         if word:
             found[word] = -1 if len(letters) >= 3 else 0
+        elif (
+            ENGLISH_FALLBACK
+            and not has_lex0
+            and len(letters) >= 3
+            and letters.isascii()
+            and letters.isalpha()
+            and letters in self._english_dict
+        ):
+            # Forgotten-mode English fallback: when keys match a general English
+            # word and the Zhuyin lexicon has no cost-0 word, add at cost 0 so
+            # the LM picks genuine English over split Chinese compositions.
+            found[letters] = 0
         # In-memory working-set boosted words (e.g. recently copied proper nouns):
         # match against typed symbol splits at cost 0 without mutating the lexicon.
         for word, cost in self._boosted_matches(segs).items():
@@ -1814,11 +1922,13 @@ class Engine:
         leading Zhuyin symbol during idle time between key 1 and key 2."""
         if not self.lm or self.lm._last_lp_np is None or k <= 0:
             return 0
-        toks = self._sym_lead_toks.get(sym)
+        spaced = bool(getattr(self.lm, "_pending_space", False))
+        cache_key = (spaced, sym)
+        toks = self._sym_lead_toks.get(cache_key)
         if toks is None:
             best = {}  # tok_id -> (max_occ, ch0)
             for ch0, occ_w in self._sym_lead_occ.get(sym, {}).items():
-                ids = self.lm.encode(ch0)
+                ids = self.lm.encode_cand(ch0) if spaced else self.lm.encode(ch0)
                 if not ids:
                     continue
                 t0 = ids[0]
@@ -1826,7 +1936,7 @@ class Engine:
                 if prev is None or occ_w > prev[0]:
                     best[t0] = (occ_w, ch0)
             toks = [(t0, ch0, occ_w) for t0, (occ_w, ch0) in best.items()]
-            self._sym_lead_toks[sym] = toks
+            self._sym_lead_toks[cache_key] = toks
         if not toks:
             return 0
         lp0 = self.lm._last_lp_np
@@ -1917,7 +2027,7 @@ class Engine:
                 if toneless_input:
                     nats += self._typing_logp(w, typed)
                 else:
-                    nats += self._reading_prior_logp(w, char_ngram.toneless(typed))
+                    nats += self._reading_prior_logp(w, typed)
             adjust[w] = nats
         if not adjust:
             return adjust
@@ -1957,10 +2067,143 @@ class Engine:
 
     def _reading_prior_logp(self, word, typed):
         """READING_PRIOR_WEIGHT · the reading prior of the readings that the
-        keys `typed` (their tones taken out) spell for the word, by its
-        _alignment; 0 when no reading spells them."""
-        alignment = self._alignment(word, typed)
+        keys `typed` spell for the word (distinguishing tones when `typed` has
+        tone marks); 0 when no reading spells them."""
+        if any(c in TONE_SYMBOLS for c in typed):
+            alignment = self._toned_alignment(word, typed)
+        else:
+            alignment = self._alignment(word, typed)
         return 0.0 if alignment is None else READING_PRIOR_WEIGHT * alignment.prior
+
+    def _toned_alignment(self, word, typed):
+        """Like _alignment, for raw `typed` containing tone symbols."""
+        if self._toned_reading_prior is None:
+            return self._alignment(word, char_ngram.toneless(typed))
+        key = (word, typed)
+        if key in self._toned_alignments:
+            return self._toned_alignments[key]
+        best = None
+        for char_priors in self._pieces_to_align_toned(word):
+            alignment = self._align_toned(char_priors, typed)
+            if alignment is not None and (
+                best is None or self._alignment_logp(alignment) > self._alignment_logp(best)
+            ):
+                best = alignment
+        if best is None:
+            best = self._align_toned(
+                [(self._reading_prior.get(char), self._toned_reading_prior.get(char)) for char in word],
+                typed,
+            )
+        if len(self._toned_alignments) > ALIGNMENT_MEMO_LIMIT:
+            self._toned_alignments.clear()
+        self._toned_alignments[key] = best
+        return best
+
+    def _pieces_to_align_toned(self, word):
+        """Like _pieces_to_align, returning (toneless_prior, toned_prior) pairs
+        per character so mixed toned/toneless pieces align cleanly."""
+        if len(word) < 2:
+            return
+        if word in self.readings:
+            pieces = (word,)
+        elif word in self._phrases:
+            pieces = self._phrases[word][0]
+        else:
+            pieces = self._segment(word)
+        options = [
+            dict.fromkeys(self.readings[piece])
+            for piece in pieces
+            if len(piece) > 1
+        ]
+        if not options:
+            return
+        for combo in itertools.islice(itertools.product(*options), PHRASE_READINGS):
+            readings = iter(combo)
+            char_priors = []
+            for piece in pieces:
+                if len(piece) > 1:
+                    char_priors += [
+                        ({char_ngram.toneless(syl): 0.0}, {syl: 0.0})
+                        for syl in next(readings)
+                    ]
+                else:
+                    char_priors.append(
+                        (self._reading_prior.get(piece), self._toned_reading_prior.get(piece))
+                    )
+            yield char_priors
+
+    @staticmethod
+    def _align_toned(char_priors, typed):
+        """Like _align, for raw `typed` containing tone symbols: a slice ending
+        in a tone mark matches toned readings, otherwise toneless ones."""
+        log_first = math.log(1 - CHAR_WHOLE - CHAR_PART)
+        log_whole = math.log(CHAR_WHOLE)
+        log_part = math.log(CHAR_PART)
+
+        def merit(alignment):
+            return alignment.logp + ALIGNMENT_PRIOR_WEIGHT * alignment.prior
+
+        n = len(typed)
+        best = {0: Alignment(0.0, 0, 0, 0.0, False)}
+        for tl_priors, t_priors in char_priors:
+            if not tl_priors and not t_priors:
+                return None
+            reached = {}
+            for pos, done in best.items():
+                if pos >= n:
+                    continue
+                first_sym = typed[pos]
+                max_len = 0
+                if tl_priors:
+                    max_len = max(max_len, max((len(s) for s in tl_priors if s[0] == first_sym), default=0))
+                if t_priors:
+                    max_len = max(max_len, max((len(s) for s in t_priors if s[0] == first_sym), default=0))
+                if max_len == 0:
+                    continue
+                logp, first_only, part, prior_done, _ = done
+                for length in range(1, min(max_len, n - pos) + 1):
+                    keys = typed[pos : pos + length]
+                    if any(c in TONE_SYMBOLS for c in keys[:-1]):
+                        break  # a tone only ends a syllable; longer slices cross syllables
+                    if keys[-1] in TONE_SYMBOLS:
+                        if not t_priors:
+                            continue
+                        for syl, syl_prior in t_priors.items():
+                            if syl[0] != first_sym or syl[-1] != keys[-1]:
+                                continue
+                            if keys == syl:
+                                step = Alignment(logp + log_whole, first_only, part, prior_done + syl_prior, False)
+                            elif cs.is_subsequence(keys, syl):
+                                step = Alignment(logp + log_part, first_only, part + 1, prior_done + syl_prior, False)
+                            else:
+                                continue
+                            old = reached.get(pos + length)
+                            if old is None or merit(step) > merit(old):
+                                reached[pos + length] = step
+                    else:
+                        if not tl_priors:
+                            continue
+                        for syl, syl_prior in tl_priors.items():
+                            if syl[0] != first_sym or length > len(syl):
+                                continue
+                            if keys == syl:
+                                if len(syl) == 1:
+                                    step = Alignment(logp, first_only, part, prior_done + syl_prior, False)
+                                else:
+                                    step = Alignment(logp + log_whole, first_only, part, prior_done + syl_prior, False)
+                            elif length == 1:
+                                step = Alignment(logp + log_first, first_only + 1, part, prior_done + syl_prior, True)
+                            elif cs.is_subsequence(keys, syl):
+                                step = Alignment(logp + log_part, first_only, part + 1, prior_done + syl_prior, False)
+                            else:
+                                continue
+                            old = reached.get(pos + length)
+                            if old is None or merit(step) > merit(old):
+                                reached[pos + length] = step
+            best = reached
+            if not best:
+                return None
+        return best.get(n)
 
     def _alignment(self, word, typed):
         """The Alignment of the toneless keys `typed` that P(keys | word)
@@ -2260,12 +2503,16 @@ class Engine:
                 pool = [
                     w for w in scored
                     if cands[w] <= cut_cost
-                    and (w in self._lm_bounds or (w in self._lm_scores and len(self.lm.encode(w)) > 1))
+                    and (w in self._lm_bounds or (w in self._lm_scores and len(self.lm.encode_cand(w)) > 1))
                 ]
 
                 def prio(w):
-                    s = self.lm.encode(w)
-                    flp = float(lp0[s[0]]) if lp0 is not None else self._lm_bounds.get(w, self._lm_scores[w])
+                    s = self.lm.encode_cand(w)
+                    flp = (
+                        float(lp0[s[0]]) - getattr(self.lm, "_space_logz", 0.0)
+                        if lp0 is not None
+                        else self._lm_bounds.get(w, self._lm_scores[w])
+                    )
                     flp += adjust.get(w, 0.0)  # the n-gram also orders what the budget is spent on
                     bi_w = self.personal.bi[(self.prev, w)] if prev_n else 0
                     return (
@@ -2277,7 +2524,7 @@ class Engine:
                 budget_prefixes = set()
                 to_score = []
                 for w in pool:
-                    s = self.lm.encode(w)
+                    s = self.lm.encode_cand(w)
                     w_pfxs = {tuple(s[:d]) for d in range(1, len(s))}
                     if len(budget_prefixes | w_pfxs) <= self.prefix_budget or not budget_prefixes:
                         budget_prefixes |= w_pfxs
@@ -2287,7 +2534,7 @@ class Engine:
                 to_score_set = set(to_score)
                 for w in eligible:
                     if w not in to_score_set:
-                        s = self.lm.encode(w)
+                        s = self.lm.encode_cand(w)
                         if all(tuple(s[:d]) in avail for d in range(1, len(s))):
                             to_score.append(w)
                 score_now(to_score)
@@ -2419,7 +2666,7 @@ class Engine:
             lm = self.lm
             if lm.has_tree_kernel():
                 tail = lm.encode(right)
-                seqs = {w: lm.encode(w) + tail for w in todo}
+                seqs = {w: lm.encode_cand(w) + tail for w in todo}
                 lm._eval_prefixes(list(dict.fromkeys(
                     tuple(s[:d]) for s in seqs.values() for d in range(len(s) - len(tail), len(s))
                 )))
@@ -2498,6 +2745,7 @@ class Engine:
         end cut the text at its window; None (unknown) judges by length, which
         an emoji (two UTF-16 units there, one character here) can fool.
         """
+        text = _strip_invisible(text)
         full = cut if cut is not None else len(text) >= CLIENT_CONTEXT_CHARS
         for m in english_terms(text):
             if (full and m.start() < OCCURRENCE_PREFIX) or m.end() == len(text):
@@ -2574,8 +2822,9 @@ class Engine:
         the candidates should run into (RIGHT_NGRAM_WEIGHT, RIGHT_LM_TOP).
         Scores of it are remembered by the text, so nothing needs
         forgetting when it changes."""
+        after = _strip_invisible(after)
         right = ""
-        for ch in (after or "")[:max(0, RIGHT_CONTEXT_CHARS)]:
+        for ch in after[:max(0, RIGHT_CONTEXT_CHARS)]:
             if not cs.is_cjk(ch):
                 break
             right += ch
@@ -2597,6 +2846,8 @@ class Engine:
         back over them, and the LM is re-primed; the candidates are ranked
         to run into it too (set_after). Returns the words taken back.
         """
+        text = _strip_invisible(text)
+        after = _strip_invisible(after) if after is not None else None
         self.set_after(after)
         text = text[-CLIENT_CONTEXT_CHARS:]
         if self.context.endswith(text) and (text or not self.context):
