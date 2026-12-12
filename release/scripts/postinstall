@@ -77,6 +77,13 @@ fi
 USER_CACHE="$(launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
 EXT_CACHE="${USER_CACHE%/}/com.apple.Keyboard-Settings.extension"
 if [ -n "$USER_CACHE" ] && [ -d "$EXT_CACHE" ]; then
+  # Quit System Settings gracefully first so killing KeyboardSettings does not
+  # make an open Settings window pop up "Extension process Keyboard exited".
+  if pgrep -u "$USER_ID" -x "System Settings" >/dev/null 2>&1; then
+    launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" \
+      osascript -e 'tell application "System Settings" to quit' 2>/dev/null || true
+    sleep 0.5
+  fi
   pkill -u "$USER_ID" -x KeyboardSettings 2>/dev/null || true
   rm -f -- "$EXT_CACHE"/com.apple.IntlDataCache* 2>/dev/null || true
   pkill -u "$USER_ID" -x TextInputSwitcher 2>/dev/null || true
