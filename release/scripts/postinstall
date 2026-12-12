@@ -9,9 +9,10 @@
 #    runs `Zhiyin --register`: registers the input method and enables it.
 #    The installer later swaps the app in, which drops the input source
 #    again, so this also starts a one-shot job that enables it once more
-#    after the install (org.zhiyin.register). On a first install macOS may
-#    still list 知音 only after the user logs out and in; the installer's
-#    last page says so.
+#    after the install (org.zhiyin.register).
+# 3. Clears the KeyboardSettings extension's IntlDataCache so 知音 appears
+#    under System Settings -> Keyboard -> Input Sources -> '+' without a
+#    logout/login (logging out remains a fallback on the installer's last page).
 set -u
 APP="/Library/Input Methods/Zhiyin.app"
 LABEL=org.zhiyin.engine.app
@@ -65,5 +66,21 @@ if launchctl bootstrap "gui/$USER_ID" "$REGISTER" 2>/dev/null \
   log "scheduled enabling 知音 again for $USER_NAME once the install has finished"
 else
   log "could not schedule enabling 知音 again: if it is not in the input menu, log out and back in"
+fi
+
+# Refresh macOS's KeyboardSettings input-source cache so 知音 shows up under
+# System Settings -> Keyboard -> Input Sources -> '+' without a logout/login.
+# KeyboardSettings.appex reads com.apple.IntlDataCache* once at launch; stopping
+# it and removing those cache files forces a rebuild next time Settings opens.
+# Also restart TextInputSwitcher and CursorUIViewService (both auto-relaunch)
+# so the menu-bar switcher and cursor UI pick up the refreshed input sources.
+USER_CACHE="$(launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+EXT_CACHE="${USER_CACHE%/}/com.apple.Keyboard-Settings.extension"
+if [ -n "$USER_CACHE" ] && [ -d "$EXT_CACHE" ]; then
+  pkill -u "$USER_ID" -x KeyboardSettings 2>/dev/null || true
+  rm -f -- "$EXT_CACHE"/com.apple.IntlDataCache* 2>/dev/null || true
+  pkill -u "$USER_ID" -x TextInputSwitcher 2>/dev/null || true
+  pkill -u "$USER_ID" -x CursorUIViewService 2>/dev/null || true
+  log "cleared KeyboardSettings IntlDataCache for $USER_NAME"
 fi
 exit 0
