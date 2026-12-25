@@ -27,7 +27,13 @@ if ($Action -eq "install") {
     Copy-Item -Force (Join-Path $PSScriptRoot "ime.json") $dest
     Copy-Item -Force (Join-Path $PSScriptRoot "zhiyin_pime.py") $dest
     Copy-Item -Force (Join-Path $PSScriptRoot "zhiyin.ico") $dest
-    Set-Content -Path (Join-Path $dest "repo_path.txt") -Value $repo -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText((Join-Path $dest "repo_path.txt"), $repo, (New-Object System.Text.UTF8Encoding($false)))
+    foreach ($arch in @("x64", "x86")) {
+        $dll = Join-Path $pime "$arch\PIMETextService.dll"
+        if (Test-Path $dll) {
+            Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$dll`"" -Wait -NoNewWindow
+        }
+    }
     Write-Output "Installed 知音 into $dest"
     Write-Output "Restart PIME (or sign out and back in), then add 知音 (Zhiyin) in Windows language settings."
 } else {

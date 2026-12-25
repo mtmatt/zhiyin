@@ -214,7 +214,13 @@ New-Item -ItemType Directory -Force -Path $pimeDest | Out-Null
 Copy-Item -Force (Join-Path $InstallDir "engine\ime\windows\pime\ime.json") $pimeDest
 Copy-Item -Force (Join-Path $InstallDir "engine\ime\windows\pime\zhiyin_pime.py") $pimeDest
 Copy-Item -Force (Join-Path $InstallDir "engine\ime\windows\pime\zhiyin.ico") $pimeDest
-Set-Content -Path (Join-Path $pimeDest "repo_path.txt") -Value (Join-Path $InstallDir "engine") -Encoding UTF8 -NoNewline
+[System.IO.File]::WriteAllText((Join-Path $pimeDest "repo_path.txt"), (Join-Path $InstallDir "engine"), (New-Object System.Text.UTF8Encoding($false)))
+foreach ($arch in @("x64", "x86")) {
+    $dll = Join-Path $pime "$arch\PIMETextService.dll"
+    if (Test-Path $dll) {
+        Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$dll`"" -Wait -NoNewWindow
+    }
+}
 
 Write-Output "== 設定登入自動啟動並啟動背景排序引擎"
 $pythonw = Join-Path $InstallDir "python\pythonw.exe"

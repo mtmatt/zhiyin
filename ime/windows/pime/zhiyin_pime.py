@@ -28,7 +28,7 @@ import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_MARKER = os.path.join(_HERE, "repo_path.txt")
 if os.path.exists(_REPO_MARKER):
-    with open(_REPO_MARKER, encoding="utf-8") as _f:
+    with open(_REPO_MARKER, encoding="utf-8-sig") as _f:
         REPO = _f.read().strip()
 else:
     REPO = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
@@ -61,7 +61,10 @@ except ImportError:  # Allows importing and unit-testing outside PIME / on non-W
         def setShowCandidates(self, show): self._show_candidates = bool(show)
         def setCandidateCursor(self, idx): self._candidate_cursor = idx
         def setSelKeys(self, keys): pass
-        def setCandPerRow(self, n): pass
+        def customizeUI(self, **kwargs): pass
+        def addButton(self, button_id, **kwargs): pass
+        def removeButton(self, button_id): pass
+        def changeButton(self, button_id, **kwargs): pass
 
     VK_BACK, VK_TAB, VK_RETURN, VK_SHIFT = 0x08, 0x09, 0x0D, 0x10
     VK_CAPITAL, VK_ESCAPE = 0x14, 0x1B
@@ -92,6 +95,8 @@ MAX_SYMBOLS = 120
 CONNECT_TIMEOUT = 0.2  # fail fast on a stale Windows loopback port
 RANK_TIMEOUT = 0.8
 SETTINGS_PATH = os.path.join(platforms.SUPPORT, "settings.json")
+ID_MODE_ICON = 4
+_MODE_ICONS_DIR = os.path.join(os.path.dirname(os.path.dirname(_HERE)), "cinbase", "icons")
 
 
 def load_settings():
@@ -183,21 +188,52 @@ class ZhiyinTextService(TextService):
         self.shift_toggles = bool(load_settings().get("shift_toggles", False))
         self.shift_alone = False
         self.shift_down_at = 0.0
+        self._shift_toggle_pending = False
+
+    def _mode_icon_path(self):
+        name = "eng_half_capsoff.ico" if self.bypass else "chi_half_capsoff.ico"
+        path = os.path.join(_MODE_ICONS_DIR, name)
+        return path if os.path.isfile(path) else ""
+
+    def _update_mode_icon(self):
+        icon = self._mode_icon_path()
+        if icon and self.client and getattr(self.client, "isWindows8Above", False):
+            self.changeButton("windows-mode-icon", icon=icon)
+
+    def _toggle_bypass(self):
+        if self.symbols:
+            self._commit_selected()
+        self.bypass = not self.bypass
+        self._update_mode_icon()
 
     def onActivate(self):
         if hasattr(super(), "onActivate"):
             super().onActivate()
         self.shift_toggles = bool(load_settings().get("shift_toggles", False))
         self.setSelKeys("1234")
-        self.setCandPerRow(1)
+        self.customizeUI(candPerRow=1)
+        icon = self._mode_icon_path()
+        if icon and self.client and getattr(self.client, "isWindows8Above", False):
+            self.addButton(
+                "windows-mode-icon",
+                icon=icon,
+                tooltip="中英文切換",
+                commandId=ID_MODE_ICON,
+            )
         self.daemon.request({"op": "ping"}, timeout=0.2)
 
     def onDeactivate(self):
         if self.symbols:
             self._commit_selected()
         self._clear()
+        if self.client and getattr(self.client, "isWindows8Above", False) and self._mode_icon_path():
+            self.removeButton("windows-mode-icon")
         if hasattr(super(), "onDeactivate"):
             super().onDeactivate()
+
+    def onCommand(self, commandId, commandType):
+        if commandId == ID_MODE_ICON:
+            self._toggle_bypass()
 
     def _clear(self):
         self.symbols.clear()
@@ -303,9 +339,15 @@ class ZhiyinTextService(TextService):
         if keyEvent.keyCode == VK_SHIFT and self.shift_alone:
             self.shift_alone = False
             if self.shift_toggles and time.monotonic() - self.shift_down_at < 0.35:
-                if self.symbols:
-                    self._commit_selected()
-                self.bypass = not self.bypass
+                self._shift_toggle_pending = True
+                return True
+        return False
+
+    def onKeyUp(self, keyEvent):
+        if self._shift_toggle_pending and keyEvent.keyCode == VK_SHIFT:
+            self._shift_toggle_pending = False
+            self._toggle_bypass()
+            return True
         return False
 
     def onKeyDown(self, keyEvent):
