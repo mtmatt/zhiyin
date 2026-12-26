@@ -1,7 +1,8 @@
 #!/bin/bash
 # Signs build/dist/Zhiyin.app (from build_app.sh) for notarization: every
 # Mach-O file inside it first, deepest first (the Python extension modules
-# and libraries, then the Python executable with release/python.entitlements),
+# and libraries, then the Python executables, python3.12 and its copy zhiyind
+# that runs the daemon, with release/python.entitlements),
 # then the app itself, all with the hardened runtime and a secure timestamp.
 #
 # Usage: release/sign.sh [APP]   (default: build/dist/Zhiyin.app)
@@ -46,6 +47,8 @@ while IFS= read -r f; do
   case "$f" in
     */Resources/python/bin/python3*)
       sign "$f" --identifier org.zhiyin.inputmethod.python --entitlements "$ENTITLEMENTS" ;;
+    */Resources/python/bin/zhiyind)
+      sign "$f" --identifier org.zhiyin.inputmethod.zhiyind --entitlements "$ENTITLEMENTS" ;;
     *)
       sign "$f" ;;
   esac

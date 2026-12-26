@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Entitlements of the bundled Python (Contents/Resources/python/bin/python3.12),
-  signed with the hardened runtime by release/sign.sh.
+  Entitlements of the bundled Python (Contents/Resources/python/bin/python3.12)
+  and of its copy bin/zhiyind, which runs the daemon, signed with the hardened
+  runtime by release/sign.sh.
 
   allow-unsigned-executable-memory: CPython's ctypes makes callbacks with
   libffi closures, which write code into memory at run time; the python.org

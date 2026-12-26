@@ -122,6 +122,10 @@ try {
     }
     Get-ChildItem -Path $Site -Filter "pip-*.dist-info" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
     Get-ChildItem -Path (Join-Path $Stage "python") -Recurse -Include "__pycache__" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+    # The daemon runs as a copy of pythonw.exe named zhiyind.exe, so Task
+    # Manager's Details tab names it instead of showing another pythonw.exe
+    # (the Processes tab shows the file's description, still "Python").
+    Copy-Item -Force (Join-Path $Stage "python\pythonw.exe") (Join-Path $Stage "python\zhiyind.exe")
 
     # --- Engine ------------------------------------------------------------
     $Engine = Join-Path $Stage "engine"
@@ -223,11 +227,11 @@ foreach ($arch in @("x64", "x86")) {
 }
 
 Write-Output "== 設定登入自動啟動並啟動背景排序引擎"
-$pythonw = Join-Path $InstallDir "python\pythonw.exe"
+$zhiyind = Join-Path $InstallDir "python\zhiyind.exe"
 $server = Join-Path $InstallDir "engine\ime\server.py"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-Set-ItemProperty -Path $runKey -Name "ZhiyinEngine" -Value "`"$pythonw`" -I -B -X utf8 `"$server`" --redirect-output"
-Start-Process -FilePath $pythonw -ArgumentList "-I", "-B", "-X", "utf8", "`"$server`"", "--redirect-output" -WindowStyle Hidden
+Set-ItemProperty -Path $runKey -Name "ZhiyinEngine" -Value "`"$zhiyind`" -I -B -X utf8 `"$server`" --redirect-output"
+Start-Process -FilePath $zhiyind -ArgumentList "-I", "-B", "-X", "utf8", "`"$server`"", "--redirect-output" -WindowStyle Hidden
 
 Write-Output ""
 Write-Output "安裝完成！請重新啟動 PIME（或重新登入 Windows），再到 Windows 語言設定加入「知音 (Zhiyin)」。"

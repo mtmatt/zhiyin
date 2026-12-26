@@ -228,11 +228,13 @@ private final class InFlight {
 /// Info.plist as ZhiyinServerCommand: the checkout's .venv Python and its
 /// ime/server.py, with the user's environment as it is. A release build
 /// (release/build_app.sh) has none and runs what it carries in
-/// Contents/Resources: python/bin/python3 with engine/ime/server.py, reading
-/// data/. The bundled Python runs isolated (-I: no PYTHON* variables, no
-/// user site-packages, not even the script's folder on sys.path, which
-/// server.py adds itself) and writes no bytecode (-B; -I would ignore
-/// PYTHONDONTWRITEBYTECODE): the bundle is read-only and signed.
+/// Contents/Resources: python/bin/zhiyind (a copy of the bundled python3,
+/// named so Activity Monitor tells the daemon apart) with
+/// engine/ime/server.py, reading data/. The bundled Python runs isolated
+/// (-I: no PYTHON* variables, no user site-packages, not even the script's
+/// folder on sys.path, which server.py adds itself) and writes no bytecode
+/// (-B; -I would ignore PYTHONDONTWRITEBYTECODE): the bundle is read-only
+/// and signed.
 /// ZHIYIN_BUNDLED tells zhiyin/engine/paths.py to keep the user's files in
 /// ~/Library/Application Support/Zhiyin; the HF_* variables keep the model
 /// libraries off the network.
@@ -255,7 +257,7 @@ struct DaemonCommand {
                                  environment: inherited, bundled: false)
         }
         guard let resources = bundle.resourceURL else { return nil }
-        let python = resources.appendingPathComponent("python/bin/python3").path
+        let python = resources.appendingPathComponent("python/bin/zhiyind").path
         let server = resources.appendingPathComponent("engine/ime/server.py").path
         guard FileManager.default.isExecutableFile(atPath: python) else { return nil }
         let extra = [

@@ -117,6 +117,9 @@ rm -rf "$STDLIB"/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3,pydoc_data} 
        "$STAGE"/python/lib/tcl* "$STAGE"/python/lib/tk* "$STAGE"/python/lib/itcl* "$STAGE"/python/lib/thread*
 find "$STAGE/python/lib" -maxdepth 1 -name '*.a' -delete
 find "$STAGE/python/bin" -mindepth 1 ! -name python3 ! -name "python$PYVER" -delete
+# The daemon runs as a copy of the interpreter named zhiyind, so ps and
+# system monitors name it instead of showing another python3.
+cp "$STAGE/python/bin/python$PYVER" "$STAGE/python/bin/zhiyind"
 find "$STDLIB" -type d \( -name tests -o -name test \) -prune -exec rm -rf {} +
 find "$STAGE/python" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$STAGE/python" -name '*.py[co]' -delete
@@ -229,7 +232,7 @@ if command -v systemctl >/dev/null 2>&1; then
 Description=知音 (Zhiyin) ranking daemon
 
 [Service]
-ExecStart="$DEST/python/bin/python3" -I -B "$DEST/engine/ime/server.py" --redirect-output
+ExecStart="$DEST/python/bin/zhiyind" -I -B "$DEST/engine/ime/server.py" --redirect-output
 Restart=on-failure
 UMask=0077
 

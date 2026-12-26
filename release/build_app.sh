@@ -8,7 +8,9 @@
 #                                      the Python it carries (DaemonCommand
 #                                      in ime/macos/EngineClient.swift)
 #   Contents/Resources/python/         CPython from python-build-standalone,
-#                                      with release/requirements-runtime.txt
+#                                      with release/requirements-runtime.txt;
+#                                      bin/zhiyind, a copy of its python3,
+#                                      runs the daemon
 #   Contents/Resources/org.zhiyin.engine.app.plist
 #                                      the login agent, which postinstall
 #                                      puts in /Library/LaunchAgents
@@ -166,6 +168,9 @@ rm -rf "$STDLIB"/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3,pydoc_data} 
        "$RES"/python/lib/tcl* "$RES"/python/lib/tk* "$RES"/python/lib/itcl* "$RES"/python/lib/thread*
 find "$RES/python/lib" -maxdepth 1 -name '*.a' -delete
 find "$RES/python/bin" -mindepth 1 ! -name python3 ! -name "python$PYVER" -delete
+# The daemon runs as a copy of the interpreter named zhiyind, so Activity
+# Monitor and ps name it instead of showing another python3.
+cp "$RES/python/bin/python$PYVER" "$RES/python/bin/zhiyind"
 find "$STDLIB" -type d \( -name tests -o -name test \) -prune -exec rm -rf {} +
 find "$RES/python" \( -name __pycache__ -type d -prune -exec rm -rf {} + \) -o \( -name '*.py[co]' -delete \)
 
@@ -281,7 +286,10 @@ import engine
 assert engine.BUNDLED and os.path.samefile(engine.DATA, '$RES/data'), engine.DATA
 print('smoke test: the BUNDLED mark alone makes a bundled run')
 "
-for f in server.py sync.py settings.py; do
+# Each with the interpreter that runs it: the daemon with zhiyind.
+env -i HOME="$SMOKE_HOME" "$RES/python/bin/zhiyind" -I -B "$ENGINE/ime/server.py" --help >/dev/null \
+  || die "the bundled ime/server.py does not start with zhiyind"
+for f in sync.py settings.py; do
   env -i HOME="$SMOKE_HOME" "$PY" -I -B "$ENGINE/ime/$f" --help >/dev/null \
     || die "the bundled ime/$f does not start"
 done

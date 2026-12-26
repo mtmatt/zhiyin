@@ -213,12 +213,13 @@ def start_daemon(repo, restart=False):
         if subprocess.run(["systemctl", "--user", "is-enabled", unit], capture_output=True).returncode == 0:
             subprocess.run(["systemctl", "--user", "restart" if restart else "start", unit], capture_output=True)
             return
-    # Prefer a bundled standalone Python beside `repo` (e.g. /opt/zhiyin/python
-    # or C:\Program Files\Zhiyin\python beside .../engine), then the repository's
-    # virtual environment (the caller may be another Python, as the IBus/PIME
-    # engine runs under its own), else ours.
-    bundled = os.path.join(os.path.dirname(repo), "python", "pythonw.exe") if WINDOWS \
-        else os.path.join(os.path.dirname(repo), "python", "bin", "python3")
+    # Prefer the daemon executable of a bundled standalone Python beside `repo`
+    # (python/bin/zhiyind or python\zhiyind.exe, the copy of the interpreter
+    # the release builds add, e.g. under /opt/zhiyin or C:\Program Files\Zhiyin),
+    # then the repository's virtual environment (the caller may be another
+    # Python, as the IBus/PIME engine runs under its own), else ours.
+    bundled = os.path.join(os.path.dirname(repo), "python", "zhiyind.exe") if WINDOWS \
+        else os.path.join(os.path.dirname(repo), "python", "bin", "zhiyind")
     venv = os.path.join(repo, ".venv", "Scripts", "pythonw.exe") if WINDOWS \
         else os.path.join(repo, ".venv", "bin", "python")
     if os.path.exists(bundled):
