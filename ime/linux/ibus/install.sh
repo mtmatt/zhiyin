@@ -24,7 +24,7 @@ install)
     <name>org.freedesktop.IBus.Zhiyin</name>
     <description>知音</description>
     <exec>/usr/bin/env python3 $here/ibus_zhiyin.py --ibus</exec>
-    <version>0.3.1</version>
+    <version>0.3.2</version>
     <author>zhiyin</author>
     <license>MIT</license>
     <homepage>https://github.com/mtmatt/zhiyin</homepage>

@@ -556,7 +556,7 @@ def main():
     else:  # run by hand, for testing: register the component ourselves
         component = IBus.Component(
             name="org.freedesktop.IBus.Zhiyin", description="知音",
-            version="0.3.1", license="MIT", author="zhiyin",
+            version="0.3.2", license="MIT", author="zhiyin",
             homepage="https://github.com/mtmatt/zhiyin", textdomain="zhiyin",
         )
         component.add_engine(IBus.EngineDesc(

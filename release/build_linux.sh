@@ -192,7 +192,7 @@ sudo cp -a "$SRC/python" "$SRC/engine" "$SRC/data" "$SRC/LICENSE" "$SRC/THIRD_PA
 sudo chmod 755 "$DEST/uninstall.sh" "$DEST/engine/ime/linux/ibus/ibus_zhiyin.py"
 
 echo "== 註冊 IBus 輸入法 ($XML)"
-VERSION="$(awk '{print $2}' "$DEST/engine/BUNDLED" 2>/dev/null || echo 0.3.1)"
+VERSION="$(awk '{print $2}' "$DEST/engine/BUNDLED" 2>/dev/null || echo 0.3.2)"
 TMP=$(mktemp)
 cat > "$TMP" <<XML_EOF
 <?xml version="1.0" encoding="utf-8"?>
