@@ -237,9 +237,12 @@ chmod 755 "$RES/uninstall.sh"
 # Nothing personal: no file of data/personal/, by name or by content hash.
 # Only files over 64 bytes are hashed: an empty or tiny file (a fresh log, a
 # lock) has the same content as many a package's empty __init__.py; the
-# name check below covers those.
+# name check below covers those. find -H follows data/personal itself when
+# it is a symlink, as in a release worktree whose data/personal links to the
+# main checkout's; without -H, find would hash nothing and the check would
+# always pass.
 if [ -d "$ROOT/data/personal" ]; then
-  find "$ROOT/data/personal" -type f -size +64c -exec shasum -a 256 {} + 2>/dev/null | awk '{print $1}' | sort -u > "$WORK/personal.sha"
+  find -H "$ROOT/data/personal" -type f -size +64c -exec shasum -a 256 {} + | awk '{print $1}' | sort -u > "$WORK/personal.sha"
   find "$APP" -type f -exec shasum -a 256 {} + | awk '{print $1}' | sort -u > "$WORK/app.sha"
   [ -z "$(comm -12 "$WORK/personal.sha" "$WORK/app.sha")" ] || die "a file of data/personal/ is inside the app"
 fi

@@ -289,8 +289,10 @@ UNINSTALL_EOF
 chmod 755 "$STAGE/install.sh" "$STAGE/uninstall.sh"
 
 # --- Privacy & Smoke Checks ------------------------------------------------
+# find -H follows data/personal itself when it is a symlink; without -H, find
+# would hash nothing and the check would always pass.
 if [ -d "$ROOT/data/personal" ]; then
-  find "$ROOT/data/personal" -type f -size +64c -exec sha256sum {} + 2>/dev/null | awk '{print $1}' | sort -u > "$WORK/personal.sha"
+  find -H "$ROOT/data/personal" -type f -size +64c -exec sha256sum {} + | awk '{print $1}' | sort -u > "$WORK/personal.sha"
   find "$STAGE" -type f -exec sha256sum {} + | awk '{print $1}' | sort -u > "$WORK/stage.sha"
   [ -z "$(comm -12 "$WORK/personal.sha" "$WORK/stage.sha")" ] || die "a file of data/personal/ is inside the bundle"
 fi
