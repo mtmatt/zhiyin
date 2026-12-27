@@ -14,8 +14,15 @@
 
 ### macOS（Apple Silicon，macOS 14 以上）
 
-1. 下載 `Zhiyin-<版本>.pkg`，按兩下安裝（安裝包已由 Apple 公證）。
-2. 安裝完成後，輸入法選單裡就有「知音」（macOS 26 會先打開「系統設定」請你確認）。若沒有，到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」（安裝程式會自動刷新鍵盤設定快取，通常不需要登出；若仍找不到或換過安裝位置，再登出並重新登入）。
+1. 下載 `Zhiyin-<版本>.pkg`，按兩下安裝（安裝包已由 Apple 公證）。也可以用 [Homebrew](https://brew.sh) 安裝：
+
+   ```sh
+   brew install --cask mtmatt/tap/zhiyin
+   ```
+
+   第一次安裝時 Homebrew 會問要不要信任 `mtmatt/tap/zhiyin`，按 y；安裝時要輸入管理者密碼。之後用 `brew upgrade --cask zhiyin` 更新。詳見 [mtmatt/homebrew-tap](https://github.com/mtmatt/homebrew-tap)。
+
+2. 安裝完成後大約十幾秒內，輸入法選單裡就會有「知音」（macOS 26 以上會先打開「系統設定」請你確認）。若沒有，到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」（安裝程式會自動刷新鍵盤設定快取，通常不需要登出；若仍找不到或換過安裝位置，再登出並重新登入）。
 3. 第一次打字時，語言模型要幾秒鐘載入，這段時間先只依詞頻排序。之後每次登入會在背景先載入（系統會通知「知音」加入了背景項目，可在「系統設定」→「一般」→「登入項目」關閉，關掉後只是第一次打字時要等一下）。
 
 ### Linux（x86_64，IBus）
@@ -55,13 +62,14 @@
 
 ## 移除
 
-| 系統    | 執行                                                                  | 一併刪除學到的詞 |
-| ------- | --------------------------------------------------------------------- | ---------------- |
-| macOS   | `"/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh"` | 加上 `--purge`   |
-| Linux   | `/opt/zhiyin/uninstall.sh`                                            | 加上 `--purge`   |
-| Windows | `"C:\Program Files\Zhiyin\uninstall.bat"`                             | 加上 `-Purge`    |
+| 系統              | 執行                                                                  | 一併刪除學到的詞           |
+| ----------------- | --------------------------------------------------------------------- | -------------------------- |
+| macOS             | `"/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh"` | 加上 `--purge`             |
+| macOS（Homebrew） | `brew uninstall --cask zhiyin`                                        | 加上 `--zap`（移到垃圾桶） |
+| Linux             | `/opt/zhiyin/uninstall.sh`                                            | 加上 `--purge`             |
+| Windows           | `"C:\Program Files\Zhiyin\uninstall.bat"`                             | 加上 `-Purge`              |
 
-不加參數時，學到的詞和設定會留下來，下次安裝可以接著用。開了同步（`sync.py`）時，學到的詞在同步資料夾裡，移除時不會動它，要自己刪。macOS 上，打字紀錄若用 `settings.py log 路徑` 放在別處，`--purge` 也會一起刪除。最後到系統的輸入法設定把「知音」移掉（若還在）。
+不加參數時，學到的詞和設定會留下來，下次安裝可以接著用。開了同步（`sync.py`）時，學到的詞在同步資料夾裡，移除時不會動它，要自己刪。macOS 上，打字紀錄若用 `settings.py log 路徑` 放在別處，`--purge` 也會一起刪除（Homebrew 的 `--zap` 不會）。最後到系統的輸入法設定把「知音」移掉（若還在）。用 Homebrew 移除時不同：`brew uninstall` 不會把「知音」從輸入方式拿掉，在 macOS 27.2.1 上實測，移除後「系統設定」裡看不到它，但 macOS 還記得，重裝後會直接回到輸入方式裡，不會再問。也想把「知音」從輸入方式拿掉的話，移除前先到「系統設定」→「鍵盤」→「輸入方式」→「編輯」，選取「知音」按「－」。
 
 ## 評測摘要
 
