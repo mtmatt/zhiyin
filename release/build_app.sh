@@ -246,10 +246,14 @@ if [ -d "$ROOT/data/personal" ]; then
   find "$APP" -type f -exec shasum -a 256 {} + | awk '{print $1}' | sort -u > "$WORK/app.sha"
   [ -z "$(comm -12 "$WORK/personal.sha" "$WORK/app.sha")" ] || die "a file of data/personal/ is inside the app"
 fi
-if find "$APP" \( -name 'model*.json' -path '*/Resources/data/*' ! -path "*/$MLX_MODEL_NAME/*" \) \
-     -o -name 'ime_log*.jsonl' -o -name 'messages.jsonl' | grep -q .; then
-  die "personal files (counts, typing log, messages) found inside the app"
-fi
+# Collected rather than tested with "if find ... | grep -q .": grep -q exits
+# at the first match, find then dies of SIGPIPE if it is still writing, and
+# under pipefail that makes the test false, so a large leak would pass. A
+# failing find stops the build (set -e).
+personal_files="$(find "$APP" \( -name 'model*.json' -path '*/Resources/data/*' ! -path "*/$MLX_MODEL_NAME/*" \) \
+  -o -name 'ime_log*.jsonl' -o -name 'messages.jsonl')"
+[ -z "$personal_files" ] || die "personal files (counts, typing log, messages) found inside the app:
+$personal_files"
 
 # Every Mach-O file must run on MIN_MACOS (its LC_BUILD_VERSION minos).
 while IFS= read -r -d '' f; do

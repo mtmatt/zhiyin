@@ -296,9 +296,13 @@ if [ -d "$ROOT/data/personal" ]; then
   find "$STAGE" -type f -exec sha256sum {} + | awk '{print $1}' | sort -u > "$WORK/stage.sha"
   [ -z "$(comm -12 "$WORK/personal.sha" "$WORK/stage.sha")" ] || die "a file of data/personal/ is inside the bundle"
 fi
-if find "$STAGE/data" -name 'model*.json' -o -name 'ime_log*.jsonl' -o -name 'messages.jsonl' | grep -q .; then
-  die "personal files found inside the bundle"
-fi
+# Collected rather than tested with "if find ... | grep -q .": grep -q exits
+# at the first match, find then dies of SIGPIPE if it is still writing, and
+# under pipefail that makes the test false, so a large leak would pass. A
+# failing find stops the build (set -e).
+personal_files="$(find "$STAGE/data" -name 'model*.json' -o -name 'ime_log*.jsonl' -o -name 'messages.jsonl')"
+[ -z "$personal_files" ] || die "personal files found inside the bundle:
+$personal_files"
 
 SMOKE_HOME="$WORK/home"
 mkdir -p "$SMOKE_HOME"
