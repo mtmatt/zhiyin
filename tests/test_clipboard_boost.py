@@ -1,4 +1,4 @@
-"""Exercise macOS clipboard checks in an isolated input controller."""
+"""Check that activating the macOS input method leaves the clipboard alone."""
 
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import unittest
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs macOS and swiftc")
 class TestClipboardBoost(unittest.TestCase):
-    def test_activation_filters_before_reading_text(self):
+    def test_activation_does_not_query_clipboard(self):
         tests = Path(__file__).resolve().parent
         mac = tests.parent / "ime" / "macos"
         sources = [
