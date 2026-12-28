@@ -352,3 +352,8 @@ RIGHT_LM_CHARS = 4
 # v0.3 learned monotonic ranking head (A0829 local MLX NDCG@4 + A0615 verified + A0572 + piece-level personal features)
 V03_RANKING = True
 V03_RERANK_TOP = 8
+# Cold-start quadratic personal unigram term (`V03_UNI_COLD_BONUS * uni_rate^2` in nats).
+# Strictly monotone in uni_rate: contributes < 0.0005 nats in steady-state personal models
+# (uni_rate <= 0.03, zero drift on personal_1000) while adding +0.50 nats at uni_rate = 1.0
+# so 5x empty-context commits lift 2-key #4 candidates to #1 on sharper Zhiyin-2 logits.
+V03_UNI_COLD_BONUS = 0.50

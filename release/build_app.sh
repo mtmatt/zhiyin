@@ -49,8 +49,8 @@ RES="$APP/Contents/Resources"
 PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only_stripped.tar.gz"  # e.g. .../releases/download/<tag>/cpython-3.12.<n>+<tag>-aarch64-apple-darwin-install_only_stripped.tar.gz
 PYTHON_SHA256="141b69743c3d14686cce46e5264152f8f906ae31d41b2d8e2987542606ce24c9"
 
-# The LM folder tools/quantize_mlx.py writes (engine.MLX_MODEL).
-MLX_MODEL_NAME=zhiyin-1-motif-0.1b-mlx-8bit
+# The LM folder tools/export_zhiyin2_mlx.py writes (engine.MLX_MODEL).
+MLX_MODEL_NAME="${MLX_MODEL_NAME:-zhiyin-2-motif-0.1b-mlx-8bit}"
 
 die() { echo "build_app.sh: $*" >&2; exit 1; }
 
@@ -220,11 +220,14 @@ import char_ngram
 char_ngram.save_packed('$RES/data/corpora/ptt/char3.pkl')
 os.remove('$RES/data/corpora/ptt/char3.pkl')
 " || die "the n-gram table could not be packed"
-mkdir -p "$RES/data/models"
-cp -R "$ROOT/data/models/$MLX_MODEL_NAME" "$RES/data/models/"
-rm -f "$RES/data/models/$MLX_MODEL_NAME/README.md"  # mlx_lm's generated card, if any
+mkdir -p "$RES/data/models/$MLX_MODEL_NAME"
+for f in config.json model.safetensors model.safetensors.index.json ple_layer0.npz tokenizer.json tokenizer_config.json; do
+  if [ -f "$ROOT/data/models/$MLX_MODEL_NAME/$f" ]; then
+    install -m 0644 "$ROOT/data/models/$MLX_MODEL_NAME/$f" "$RES/data/models/$MLX_MODEL_NAME/$f"
+  fi
+done
 # The model's license, always from the repository: a copy beside the weights may be older.
-cp "$HERE/MODEL_LICENSE.txt" "$RES/data/models/$MLX_MODEL_NAME/LICENSE"
+install -m 0644 "$HERE/MODEL_LICENSE.txt" "$RES/data/models/$MLX_MODEL_NAME/LICENSE"
 
 # --- Licenses and the uninstaller -------------------------------------------------
 cp "$ROOT/LICENSE" "$RES/LICENSE"
@@ -279,7 +282,8 @@ import char_ngram, engine, mlx.core, mlx_lm, transformers  # noqa
 assert engine.BUNDLED and engine.DATA == '$RES/data', engine.DATA
 assert engine.PERSONAL.startswith('$SMOKE_HOME/'), engine.PERSONAL
 assert engine.log_path() is None
-assert os.path.isdir(engine.MLX_MODEL) and char_ngram.table_file(engine.NGRAM)
+assert os.path.isfile(os.path.join(engine.MLX_MODEL, 'config.json')) and char_ngram.table_file(engine.NGRAM)
+assert os.path.isfile(os.path.join(engine.MLX_MODEL, 'ple_layer0.npz')), 'missing Zhiyin-2 PLE sidecar'
 from engine.v03_ranker import PureNumpyLGBM
 assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0829_monotone_lgbm.txt'))
 assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0572_dirichlet_channel.npz'))

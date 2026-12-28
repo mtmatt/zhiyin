@@ -11,12 +11,22 @@ its tree attention: every trie node is one token in sequence `node + 1`,
 tagged also with the sequence of each node below it, so it attends to the
 context (sequence 0, copied into each node's sequence), its ancestors and
 itself, and its logits are the distribution after that prefix.
+
+Zhiyin-2 Layer-0 PLE support:
+When a companion INT8 PLE sidecar (`<model_stem>.ple_layer0.npz` or
+`<model_dir>/ple_layer0.npz`) sits beside the GGUF file, LlamaContextLM
+memory-maps `token_embd.weight` directly from the GGUF file (zero extra disk
+duplication, zero external `gguf` runtime dependency), applies the exact
+same multi-head 2-gram + 3-gram hash lookup and context gate as `lm.py`,
+and feeds the resulting float32 embeddings through `llama_batch.embd` into
+standard unmodified `llama.cpp`.
 """
 
 import atexit
 import ctypes
 import math
 import os
+import struct
 import weakref
 
 import numpy as np
@@ -31,6 +41,41 @@ MAX_SEQ = 64
 # KV cells: the engine's context (at most MAX_CONTEXT_CHARS = 400 characters,
 # 4 tokens each at worst: byte tokens) plus one tree batch.
 N_CTX = 2048
+
+# GGUF metadata value type IDs (GGUF v2/v3 specification)
+_GGUF_SCALAR_SIZES = {
+    0: 1,   # UINT8
+    1: 1,   # INT8
+    2: 2,   # UINT16
+    3: 2,   # INT16
+    4: 4,   # UINT32
+    5: 4,   # INT32
+    6: 4,   # FLOAT32
+    7: 1,   # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
+_GGML_TYPE_F32 = 0
+_GGML_TYPE_F16 = 1
+_GGML_TYPE_Q8_0 = 8
+_GGML_TYPE_BF16 = 30
+
+# Fixed 64-bit primes & seeds shared bit-identically with zhiyin/lm.py and zhiyin/zhiyin2_arch.py
+_PLE_P1 = np.int64(0x9E3779B185EBCA87 - (1 << 64))
+_PLE_P2 = np.int64(0xC2B2AE3D27D4EB4F - (1 << 64))
+_PLE_P3 = np.int64(0x165667B19E3779F9)
+_PLE_MASK63 = np.int64(0x7FFFFFFFFFFFFFFF)
+_PLE_SEEDS = (
+    np.int64(0x243F6A8885A308D3),
+    np.int64(0x13198A2E03707344),
+    np.int64(0xA4093822299F31D0 - (1 << 64)),
+    np.int64(0x082EFA98EC4E6C89),
+    np.int64(0x452821E638D01377),
+    np.int64(0xBE5466CF34E90C6C - (1 << 64)),
+    np.int64(0xC0AC29B7C97C50DD - (1 << 64)),
+    np.int64(0x3F84D5B5B5470917),
+)
 
 
 # Every open LM, closed at interpreter exit: ggml-metal aborts the process
@@ -48,6 +93,120 @@ def _healable_prev(ch):
     """True when a trailing space after `ch` should be healed (ASCII/Latin/
     digits/punctuation), not after another space or a CJK character."""
     return ch != " " and not ("\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
+
+
+def _find_ple_sidecar(model_path):
+    """Locate companion Layer-0 PLE sidecar for `model_path`, or None."""
+    p = str(model_path)
+    stem = p[:-5] if p.lower().endswith(".gguf") else p
+    cand1 = stem + ".ple_layer0.npz"
+    if os.path.isfile(cand1):
+        return cand1
+    cand2 = os.path.join(os.path.dirname(os.path.abspath(p)), "ple_layer0.npz")
+    if os.path.isfile(cand2):
+        return cand2
+    return None
+
+
+class _GGUFEmbeddingTable:
+    """Zero-dependency mmap reader for `token_embd.weight` inside a GGUF v2/v3 file.
+
+    Supports F32, F16, BF16, and Q8_0 rows, dequantizing only the requested token
+    IDs per batch (L <= 64) in pure NumPy.
+    """
+
+    def __init__(self, gguf_path):
+        with open(gguf_path, "rb") as f:
+            magic = f.read(4)
+            if magic != b"GGUF":
+                raise ValueError(f"{gguf_path}: not a GGUF file (magic={magic!r})")
+            version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+            if version not in (2, 3):
+                raise ValueError(f"{gguf_path}: unsupported GGUF version {version}")
+
+            alignment = 32
+            for _ in range(n_kv):
+                klen = struct.unpack("<Q", f.read(8))[0]
+                key = f.read(klen)
+                vtype = struct.unpack("<I", f.read(4))[0]
+                if key == b"general.alignment" and vtype == 4:
+                    alignment = struct.unpack("<I", f.read(4))[0]
+                else:
+                    self._skip_value(f, vtype)
+
+            embd_info = None
+            for _ in range(n_tensors):
+                nlen = struct.unpack("<Q", f.read(8))[0]
+                name = f.read(nlen)
+                n_dims = struct.unpack("<I", f.read(4))[0]
+                dims = struct.unpack(f"<{n_dims}Q", f.read(8 * n_dims))
+                ttype, rel_off = struct.unpack("<IQ", f.read(12))
+                if name == b"token_embd.weight":
+                    embd_info = (dims, ttype, rel_off)
+
+            if embd_info is None:
+                raise RuntimeError(f"{gguf_path}: missing token_embd.weight tensor")
+
+            data_start = ((f.tell() + alignment - 1) // alignment) * alignment
+
+        dims, ttype, rel_off = embd_info
+        if len(dims) != 2:
+            raise ValueError(f"Expected 2D token_embd.weight, got dims={dims}")
+        # GGUF stores dims reversed: dims[0] = n_embd (columns), dims[1] = n_vocab (rows)
+        self.n_embd = int(dims[0])
+        self.n_vocab = int(dims[1])
+        self.ttype = int(ttype)
+        abs_off = data_start + int(rel_off)
+
+        if self.ttype == _GGML_TYPE_Q8_0:
+            if self.n_embd % 32 != 0:
+                raise ValueError(f"Q8_0 requires n_embd % 32 == 0, got {self.n_embd}")
+            self._n_blocks = self.n_embd // 32
+            row_bytes = self._n_blocks * 34
+            self._mm = np.memmap(gguf_path, dtype=np.uint8, mode="r", offset=abs_off, shape=(self.n_vocab, row_bytes))
+        elif self.ttype == _GGML_TYPE_F16:
+            self._mm = np.memmap(gguf_path, dtype=np.float16, mode="r", offset=abs_off, shape=(self.n_vocab, self.n_embd))
+        elif self.ttype == _GGML_TYPE_BF16:
+            self._mm = np.memmap(gguf_path, dtype=np.uint16, mode="r", offset=abs_off, shape=(self.n_vocab, self.n_embd))
+        elif self.ttype == _GGML_TYPE_F32:
+            self._mm = np.memmap(gguf_path, dtype=np.float32, mode="r", offset=abs_off, shape=(self.n_vocab, self.n_embd))
+        else:
+            raise ValueError(f"Unsupported token_embd.weight GGML type {self.ttype} for Layer-0 PLE")
+
+    @classmethod
+    def _skip_value(cls, f, vtype):
+        if vtype in _GGUF_SCALAR_SIZES:
+            f.seek(_GGUF_SCALAR_SIZES[vtype], 1)
+        elif vtype == 8:  # STRING
+            slen = struct.unpack("<Q", f.read(8))[0]
+            f.seek(slen, 1)
+        elif vtype == 9:  # ARRAY
+            atype, alen = struct.unpack("<IQ", f.read(12))
+            if atype in _GGUF_SCALAR_SIZES:
+                f.seek(_GGUF_SCALAR_SIZES[atype] * alen, 1)
+            else:
+                for _ in range(alen):
+                    cls._skip_value(f, atype)
+        else:
+            raise ValueError(f"Unknown GGUF metadata type {vtype}")
+
+    def lookup(self, token_ids):
+        """Return dequantized float32 embeddings [L, n_embd] for `token_ids`."""
+        idx = np.asarray(token_ids, dtype=np.int64)
+        rows = self._mm[idx]
+        if self.ttype == _GGML_TYPE_Q8_0:
+            blocks = np.ascontiguousarray(rows).reshape(len(idx), self._n_blocks, 34)
+            scales = blocks[:, :, :2].copy().view(np.float16).astype(np.float32)  # [L, B, 1]
+            qs = blocks[:, :, 2:].view(np.int8).astype(np.float32)  # [L, B, 32]
+            return (qs * scales).reshape(len(idx), self.n_embd)
+        if self.ttype == _GGML_TYPE_F16:
+            return rows.astype(np.float32)
+        if self.ttype == _GGML_TYPE_BF16:
+            return (rows.astype(np.uint32) << 16).view(np.float32)
+        return np.array(rows, dtype=np.float32, copy=True)
+
+    def close(self):
+        self._mm = None
 
 
 class LlamaContextLM:
@@ -79,7 +238,26 @@ class LlamaContextLM:
         self.n_vocab = ll.llama_vocab_n_tokens(self.vocab)
         self.n_ctx = n_ctx
         self.n_batch = n_batch
-        self.batch = ll.llama_batch_init(n_batch, 0, MAX_SEQ)
+        self.n_embd = int(ll.llama_model_n_embd(self.model))
+
+        # Optional Zhiyin-2 Layer-0 INT8 PLE sidecar (injects via llama_batch.embd)
+        self._ple = None
+        self._embd_table = None
+        self._ctx_tail = []
+        ple_path = _find_ple_sidecar(model_path)
+        if ple_path is not None:
+            self._ple = self._load_ple_layer0(ple_path)
+            self._embd_table = _GGUFEmbeddingTable(model_path)
+            if self._embd_table.n_embd != self.n_embd:
+                raise RuntimeError(
+                    f"GGUF embedding dim mismatch: header={self._embd_table.n_embd}, llama={self.n_embd}"
+                )
+            self.batch = ll.llama_batch_init(n_batch, self.n_embd, MAX_SEQ)
+            self._embd_buf = np.ctypeslib.as_array(self.batch.embd, shape=(n_batch, self.n_embd))
+        else:
+            self.batch = ll.llama_batch_init(n_batch, 0, MAX_SEQ)
+            self._embd_buf = None
+
         self._ids = {}
         self._prefix_lp = {}  # tuple(token ids) -> np.ndarray(float16, [vocab])
         self._pos = 0  # tokens of context in sequence 0
@@ -91,6 +269,76 @@ class LlamaContextLM:
         self._space_tok_ids = self._find_space_tok_ids()
         self.commit_token_id = self._find_special_token(b"<|commit|>")
         _open.add(self)
+
+    @staticmethod
+    def _load_ple_layer0(ple_path):
+        """Load Zhiyin-2 Layer-0 INT8 PLE sidecar (`ple_layer0.npz`) for NumPy CPU gating."""
+        data = np.load(ple_path)
+        h2 = int(data["h2"])
+        h3 = int(data["h3"])
+        n_heads = h2 + h3
+        tables_q = [data[f"table_q_{k}"] for k in range(n_heads)]
+        tables_s = [data[f"table_s_{k}"].astype(np.float32) for k in range(n_heads)]
+        w_q = data["w_q"].astype(np.float32)
+        w_k = data["w_k"].astype(np.float32)
+        w_v = data["w_v"].astype(np.float32)
+        return {
+            "buckets": int(data["buckets"]),
+            "h2": h2,
+            "h3": h3,
+            "head_dim": int(data["head_dim"]),
+            "eps": float(data["rms_norm_eps"]),
+            "w_q_t": np.ascontiguousarray(w_q.T),  # [D, gate_dim]
+            "w_k_t": np.ascontiguousarray(w_k.T),  # [ple_dim, gate_dim]
+            "w_v_t": np.ascontiguousarray(w_v.T),  # [ple_dim, D]
+            "q_norm": data["q_norm"].astype(np.float32),
+            "k_norm": data["k_norm"].astype(np.float32),
+            "res_scale": float(data["res_scale"]),
+            "gate_scale": float(w_q.shape[0]) ** -0.5,
+            "tables_q": tables_q,
+            "tables_s": tables_s,
+        }
+
+    def _ple_lookup_np(self, t0, t1, t2, has_p, has_gp):
+        """Bit-identical multi-head 2-gram + 3-gram INT8 PLE gather -> np.float32 [L, ple_dim]."""
+        ple = self._ple
+        mod = np.int64(ple["buckets"] - 1)
+        t0 = np.asarray(t0, dtype=np.int64)
+        t1 = np.asarray(t1, dtype=np.int64)
+        t2 = np.asarray(t2, dtype=np.int64)
+        parts = []
+        h2 = ple["h2"]
+        with np.errstate(over="ignore"):
+            for k in range(h2):
+                h = (t1 * _PLE_P1) ^ (t0 * _PLE_P2) ^ _PLE_SEEDS[k]
+                h = h ^ (h >> np.int64(33))
+                idx = np.where(has_p, ((h & _PLE_MASK63) % mod) + 1, 0)
+                q = ple["tables_q"][k][idx].astype(np.float32)
+                s = ple["tables_s"][k][idx][:, None]
+                parts.append(q * s)
+            for k in range(ple["h3"]):
+                h = (t2 * _PLE_P1) ^ (t1 * _PLE_P2) ^ (t0 * _PLE_P3) ^ _PLE_SEEDS[h2 + k]
+                h = h ^ (h >> np.int64(33))
+                idx = np.where(has_gp, ((h & _PLE_MASK63) % mod) + 1, 0)
+                q = ple["tables_q"][h2 + k][idx].astype(np.float32)
+                s = ple["tables_s"][h2 + k][idx][:, None]
+                parts.append(q * s)
+        return np.concatenate(parts, axis=-1)
+
+    def _ple_compute_embd(self, t0, t1, t2, has_p, has_gp):
+        """Compute gated Layer-0 PLE input embeddings [L, n_embd] in float32."""
+        ple = self._ple
+        h = self._embd_table.lookup(t0)  # [L, D] float32
+        e = self._ple_lookup_np(t0, t1, t2, has_p, has_gp)  # [L, ple_dim] float32
+        q = h @ ple["w_q_t"]
+        k = e @ ple["w_k_t"]
+        eps = ple["eps"]
+        q_n = (q / np.sqrt(np.mean(q * q, axis=-1, keepdims=True) + eps)) * ple["q_norm"]
+        k_n = (k / np.sqrt(np.mean(k * k, axis=-1, keepdims=True) + eps)) * ple["k_norm"]
+        dot = np.sum(q_n * k_n, axis=-1, keepdims=True) * ple["gate_scale"]
+        gate = 1.0 / (1.0 + np.exp(-np.clip(dot, -40.0, 40.0)))
+        v = e @ ple["w_v_t"]
+        return (h + ple["res_scale"] * (gate * v)).astype(np.float32, copy=False)
 
     def _find_special_token(self, raw):
         """Token ID of an exact special token `raw` (bytes), or None."""
@@ -144,6 +392,10 @@ class LlamaContextLM:
     def close(self):
         """Free the model, context and batch (again: no-op). Call before the
         process exits: ggml-metal aborts at exit if they are still held."""
+        if getattr(self, "_embd_table", None) is not None:
+            self._embd_table.close()
+            self._embd_table = None
+        self._embd_buf = None
         if getattr(self, "batch", None) is not None:
             ll.llama_batch_free(self.batch)
             self.batch = None
@@ -186,7 +438,8 @@ class LlamaContextLM:
 
     def _add(self, row, token, pos, seqs, logits):
         b = self.batch
-        b.token[row] = token
+        if self._embd_buf is None:
+            b.token[row] = token
         b.pos[row] = pos
         b.n_seq_id[row] = len(seqs)
         for j, s in enumerate(seqs):
@@ -204,6 +457,7 @@ class LlamaContextLM:
     def reset(self, text):
         ll.llama_memory_clear(self.mem, True)
         self._pos = 0
+        self._ctx_tail = []
         self._prefix_lp.clear()
         can_heal = len(self._space_tok_ids) > 0
         if can_heal and text and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
@@ -216,7 +470,7 @@ class LlamaContextLM:
             body = text or "\n"
         # Qwen3-Base has no BOS; prepending EOS acts as the position-0 attention
         # sink (fixing distorted empty/short-context probabilities) and matches
-        # the LoRA training format (colab/lora_finetune.ipynb).
+        # the training format.
         eos = ll.llama_vocab_eos(self.vocab)
         ids = ([eos] if eos >= 0 else []) + self.encode(body)
         self._feed_ids(ids)
@@ -252,13 +506,32 @@ class LlamaContextLM:
         self._prefix_lp.clear()
         if self._pos + len(ids) > self.n_ctx - MAX_SEQ:  # room for a tree batch
             raise RuntimeError("context too long for the llama.cpp window")
+        ple = self._ple
+        if ple is not None:
+            full = self._ctx_tail + list(ids)
+            off_tail = len(self._ctx_tail)
+            n = len(ids)
+            t0 = np.array(ids, dtype=np.int64)
+            t1 = np.array([full[off_tail + i - 1] if (off_tail + i - 1) >= 0 else 0 for i in range(n)], dtype=np.int64)
+            t2 = np.array([full[off_tail + i - 2] if (off_tail + i - 2) >= 0 else 0 for i in range(n)], dtype=np.int64)
+            has_p = np.array([(off_tail + i - 1) >= 0 for i in range(n)], dtype=bool)
+            has_gp = np.array([(off_tail + i - 2) >= 0 for i in range(n)], dtype=bool)
+            all_embd = self._ple_compute_embd(t0, t1, t2, has_p, has_gp)
+        else:
+            all_embd = None
+
         for start in range(0, len(ids), self.n_batch):
             chunk = ids[start : start + self.n_batch]
+            if all_embd is not None:
+                self._embd_buf[: len(chunk)] = all_embd[start : start + len(chunk)]
             for i, tok in enumerate(chunk):
                 last = start + i == len(ids) - 1
                 self._add(i, tok, self._pos + i, (0,), last)
             self._decode(len(chunk))
             self._pos += len(chunk)
+
+        if ple is not None:
+            self._ctx_tail = (self._ctx_tail + list(ids))[-2:]
         lp = self._logprobs(len(chunk) - 1)
         self._last_lp_np = lp.astype(np.float16)
         self.last_logprobs = self._last_lp_np
@@ -314,6 +587,38 @@ class LlamaContextLM:
         for i, p in enumerate(nodes):
             for d in range(1, len(p)):
                 seqs[node_id[p[:d]]].append(i + 1)
+
+        if self._ple is not None:
+            tail = self._ctx_tail
+            n_tail = len(tail)
+            t0 = np.empty(len(nodes), dtype=np.int64)
+            t1 = np.zeros(len(nodes), dtype=np.int64)
+            t2 = np.zeros(len(nodes), dtype=np.int64)
+            has_p = np.zeros(len(nodes), dtype=bool)
+            has_gp = np.zeros(len(nodes), dtype=bool)
+            for i, p in enumerate(nodes):
+                t0[i] = p[-1]
+                lp_len = len(p)
+                if lp_len == 1:
+                    if n_tail >= 1:
+                        t1[i] = tail[-1]
+                        has_p[i] = True
+                    if n_tail >= 2:
+                        t2[i] = tail[-2]
+                        has_gp[i] = True
+                elif lp_len == 2:
+                    t1[i] = p[0]
+                    has_p[i] = True
+                    if n_tail >= 1:
+                        t2[i] = tail[-1]
+                        has_gp[i] = True
+                else:
+                    t1[i] = p[-2]
+                    t2[i] = p[-3]
+                    has_p[i] = True
+                    has_gp[i] = True
+            self._embd_buf[: len(nodes)] = self._ple_compute_embd(t0, t1, t2, has_p, has_gp)
+
         for i in range(len(nodes)):
             ll.llama_memory_seq_cp(self.mem, 0, i + 1, -1, -1)
         for i, p in enumerate(nodes):
@@ -332,11 +637,26 @@ class LlamaContextLM:
         as a chain in sequence 1 decoded a batch at a time."""
         if self._pos + len(prefix) > self.n_ctx:
             raise RuntimeError("context too long for the llama.cpp window")
+        if self._ple is not None:
+            full = self._ctx_tail + list(prefix)
+            off_tail = len(self._ctx_tail)
+            n = len(prefix)
+            t0 = np.array(prefix, dtype=np.int64)
+            t1 = np.array([full[off_tail + i - 1] if (off_tail + i - 1) >= 0 else 0 for i in range(n)], dtype=np.int64)
+            t2 = np.array([full[off_tail + i - 2] if (off_tail + i - 2) >= 0 else 0 for i in range(n)], dtype=np.int64)
+            has_p = np.array([(off_tail + i - 1) >= 0 for i in range(n)], dtype=bool)
+            has_gp = np.array([(off_tail + i - 2) >= 0 for i in range(n)], dtype=bool)
+            all_embd = self._ple_compute_embd(t0, t1, t2, has_p, has_gp)
+        else:
+            all_embd = None
+
         ll.llama_memory_seq_cp(self.mem, 0, 1, -1, -1)
         out = []
         try:
             for start in range(0, len(prefix), self.n_batch):
                 chunk = prefix[start : start + self.n_batch]
+                if all_embd is not None:
+                    self._embd_buf[: len(chunk)] = all_embd[start : start + len(chunk)]
                 for i, tok in enumerate(chunk):
                     self._add(i, tok, self._pos + start + i, (1,), True)
                 self._decode(len(chunk))

@@ -3,6 +3,8 @@ word: by frequency alone, or led by the LM."""
 
 import collections
 
+import numpy as np
+
 MAX_PIECE = 4  # characters a joined word has at most
 NEXT_WORDS_LIMIT = 20_000  # texts and groups whose next words LmJoiner remembers
 
@@ -79,6 +81,7 @@ class LmJoiner:
         self.lm = lm
         self._states = {}  # _Search.key -> the partial texts that go on, exactly scored
         self._next_words = {}  # (whole, text, groups) -> the words that may follow the text
+        self._span_tokens = {}  # (whole, spaced, groups) -> (tokens_np, words_tuple)
         self._first_tokens = ({}, {})  # word -> _first_token's answer, by whether a space is pending
         self._version = lexicon.matches_version
 
@@ -92,6 +95,7 @@ class LmJoiner:
         more words typed in order (join_by_frequency offers the rest)."""
         if self._version != self.lexicon.matches_version:
             self.forget()  # built from match()'s order
+            self._span_tokens.clear()
             self._version = self.lexicon.matches_version
         searches = [_Search(job) for job in jobs]
         for i in range(max(len(s.groups) for s in searches)):
@@ -162,29 +166,49 @@ class LmJoiner:
             dist, space_logz, spaced = lm._prefix_lp[tuple(lm.encode_cand(text))], 0.0, False
         else:
             dist, space_logz, spaced = lm._last_lp_np, lm._space_logz, lm._pending_space
-        words = []
-        # Words of several tokens share their first token's estimate: a rare
-        # character's first byte token is shared by dozens. The commonest two
-        # per first token go on.
-        sharing = collections.Counter()
-        for word, quality, _ in self.lexicon.match(span):
-            if quality:
-                break  # match() sorts quality 0 first, then by frequency
-            # A character only in a reading it is joinable in, among those
-            # its group matched at quality 0 (the group starts the syllable).
-            if len(word) == 1 and not any(
-                (word, syl) in self.lexicon.joinable
-                for (syl,) in self.lexicon.readings[word] if syl.startswith(span[0])
-            ):
-                continue
-            if whole and not self.lexicon.spells(span, word):
-                continue
-            token, shared = self._first_token(word, spaced)
-            if shared is not None:
-                sharing[shared] += 1
-                if sharing[shared] > 2:
+        skey = (whole, spaced, span)
+        cached = self._span_tokens.get(skey)
+        if cached is None:
+            tokens_list = []
+            words_list = []
+            # Words of several tokens share their first token's estimate: a rare
+            # character's first byte token is shared by dozens. The commonest two
+            # per first token go on.
+            sharing = collections.Counter()
+            for word, quality, _ in self.lexicon.match(span):
+                if quality:
+                    break  # match() sorts quality 0 first, then by frequency
+                # A character only in a reading it is joinable in, among those
+                # its group matched at quality 0 (the group starts the syllable).
+                if len(word) == 1 and not any(
+                    (word, syl) in self.lexicon.joinable
+                    for (syl,) in self.lexicon.readings[word] if syl.startswith(span[0])
+                ):
                     continue
-            words.append((float(dist[token]) - space_logz, word))
+                if whole and not self.lexicon.spells(span, word):
+                    continue
+                token, shared = self._first_token(word, spaced)
+                if shared is not None:
+                    sharing[shared] += 1
+                    if sharing[shared] > 2:
+                        continue
+                tokens_list.append(token)
+                words_list.append(word)
+            if len(self._span_tokens) > NEXT_WORDS_LIMIT:
+                self._span_tokens.clear()
+            cached = (np.array(tokens_list, dtype=np.intp), tuple(words_list))
+            self._span_tokens[skey] = cached
+        tokens_np, words_tuple = cached
+        if len(words_tuple) == 0:
+            words = []
+        elif isinstance(dist, np.ndarray):
+            if space_logz:
+                vals = (dist[tokens_np].astype(np.float64) - space_logz).tolist()
+            else:
+                vals = dist[tokens_np].astype(np.float64).tolist()
+            words = list(zip(vals, words_tuple))
+        else:
+            words = [(float(dist[int(t)]) - space_logz, w) for t, w in zip(tokens_np, words_tuple)]
         if len(self._next_words) > NEXT_WORDS_LIMIT:
             self._next_words.clear()
         self._next_words[key] = words

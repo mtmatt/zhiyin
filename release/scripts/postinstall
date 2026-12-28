@@ -47,21 +47,27 @@ if [ -x "$LSREG" ]; then
     "$LSREG" -f -R -trusted "$APP" 2>/dev/null || true
 fi
 
-# An upgrade's agent is still loaded (preinstall stopped its daemon): load
-# the new plist in its place. RunAtLoad starts the daemon.
-launchctl bootout "gui/$USER_ID/$LABEL" 2>/dev/null
-# A bootout returns before launchd has finished: try a second time.
+# Stop any input method or stray daemon that macOS HIToolbox may have
+# launched mid-install while files inside Zhiyin.app were half-replaced
+# (otherwise that stale daemon keeps the socket lock and blocks the new one).
+pkill -x Zhiyin 2>/dev/null || true
+launchctl bootout "gui/$USER_ID/$LABEL" 2>/dev/null || true
+BUNDLED_DAEMON='Zhiyin\.app/Contents/Resources/engine/ime/server\.py'
+if pkill -TERM -f "$BUNDLED_DAEMON" 2>/dev/null; then
+  log "stopped stray mid-install ranking daemon(s)"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -f "$BUNDLED_DAEMON" >/dev/null || break
+    sleep 0.5
+  done
+fi
+
+# Bootstrap the freshly installed login agent. RunAtLoad starts the new daemon.
 if [ -f "$AGENT" ] && { launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null \
      || { sleep 1; launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null; }; }; then
   log "started the ranking daemon for $USER_NAME"
 else
   log "the ranking daemon of $USER_NAME starts at the first keystroke"
 fi
-
-# An input method still running is the old version (preinstall stopped it,
-# but macOS may have started it again meanwhile): stop it, and register-later
-# starts the new one once registration completes.
-pkill -x Zhiyin 2>/dev/null || true
 
 # Refresh macOS's input-source caches so 知音 shows up under System Settings ->
 # Keyboard -> Input Sources -> '+' and in the menu bar without a logout/login.

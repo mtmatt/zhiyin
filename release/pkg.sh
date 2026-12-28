@@ -6,7 +6,7 @@
 # scripts/postinstall, and refuses to install on an Intel Mac or a macOS
 # older than the app's LSMinimumSystemVersion.
 #
-# Usage: release/pkg.sh [APP]   (default: build/dist/Zhiyin.app)
+# Usage: release/pkg.sh [APP] [OUT]   (default: build/dist/Zhiyin.app -> build/dist/Zhiyin-<version>.pkg)
 # INSTALLER_IDENTITY overrides the signing identity.
 set -euo pipefail
 
@@ -23,7 +23,7 @@ security find-identity -v | grep -qF "\"$IDENTITY\"" \
   || die "no valid identity \"$IDENTITY\" in the keychain"
 VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
 MIN_MACOS="$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")"
-OUT="$ROOT/build/dist/Zhiyin-$VERSION.pkg"
+OUT="${2:-$ROOT/build/dist/Zhiyin-$VERSION.pkg}"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

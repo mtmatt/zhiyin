@@ -412,6 +412,7 @@ class V03Ranker:
         fit = ranking_obj._fit.get(word, 1.0)
         nats = (
             0.40 * math.log1p(uni_rate * 120.0)
+            + tuning.V03_UNI_COLD_BONUS * (uni_rate * uni_rate)
             + 0.55 * math.log1p(bi_rate * 35.0)
             + 0.95 * math.log1p(rec_share * 15.0)
             + 1.50 * math.log1p(scr_share * 30.0)

@@ -192,7 +192,97 @@ class ContextLM:
         self._can_pend_space = False
         self._space_logz = 0.0
         self._space_tok_ids = self._find_space_tok_ids()
+        self._ple = self._load_ple_layer0(model_id)
+        self._ctx_tail = []  # last up to 2 context token IDs for Layer-0 PLE tree lookup
         self._init_tree_kernel()
+
+    def _load_ple_layer0(self, model_id):
+        """Load optional Zhiyin-2 Layer-0 INT8 PLE sidecar (`ple_layer0.npz`)."""
+        ple_path = os.path.join(str(model_id), "ple_layer0.npz")
+        if not os.path.isfile(ple_path):
+            return None
+        np = self.np
+        mx = self.mx
+        data = np.load(ple_path)
+        h2 = int(data["h2"])
+        h3 = int(data["h3"])
+        n_heads = h2 + h3
+        tables_q = [data[f"table_q_{k}"] for k in range(n_heads)]
+        tables_s = [data[f"table_s_{k}"].astype(np.float32) for k in range(n_heads)]
+        return {
+            "buckets": int(data["buckets"]),
+            "h2": h2,
+            "h3": h3,
+            "head_dim": int(data["head_dim"]),
+            "eps": float(data["rms_norm_eps"]),
+            "w_q": mx.array(data["w_q"]),  # [gate_dim, D]
+            "w_k": mx.array(data["w_k"]),  # [gate_dim, ple_dim]
+            "w_v": mx.array(data["w_v"]),  # [D, ple_dim]
+            "q_norm": mx.array(data["q_norm"]),
+            "k_norm": mx.array(data["k_norm"]),
+            "res_scale": float(data["res_scale"]),
+            "gate_dim": int(data["w_q"].shape[0]),
+            "tables_q": tables_q,
+            "tables_s": tables_s,
+        }
+
+    def _ple_lookup_np(self, t0, t1, t2, has_p, has_gp):
+        """Exact bit-identical multi-head 2-gram + 3-gram INT8 PLE gather -> np.float32 [L, ple_dim]."""
+        np = self.np
+        ple = self._ple
+        mod = np.int64(ple["buckets"] - 1)
+        mask63 = np.int64(0x7FFFFFFFFFFFFFFF)
+        p1 = np.int64(0x9E3779B185EBCA87 - (1 << 64))
+        p2 = np.int64(0xC2B2AE3D27D4EB4F - (1 << 64))
+        p3 = np.int64(0x165667B19E3779F9)
+        seeds = (
+            np.int64(0x243F6A8885A308D3),
+            np.int64(0x13198A2E03707344),
+            np.int64(0xA4093822299F31D0 - (1 << 64)),
+            np.int64(0x082EFA98EC4E6C89),
+            np.int64(0x452821E638D01377),
+            np.int64(0xBE5466CF34E90C6C - (1 << 64)),
+            np.int64(0xC0AC29B7C97C50DD - (1 << 64)),
+            np.int64(0x3F84D5B5B5470917),
+        )
+        t0 = np.asarray(t0, dtype=np.int64)
+        t1 = np.asarray(t1, dtype=np.int64)
+        t2 = np.asarray(t2, dtype=np.int64)
+        parts = []
+        h2 = ple["h2"]
+        with np.errstate(over="ignore"):
+            for k in range(h2):
+                h = (t1 * p1) ^ (t0 * p2) ^ seeds[k]
+                h = h ^ (h >> np.int64(33))
+                idx = np.where(has_p, ((h & mask63) % mod) + 1, 0)
+                q = ple["tables_q"][k][idx].astype(np.float32)
+                s = ple["tables_s"][k][idx][:, None]
+                parts.append(q * s)
+            for k in range(ple["h3"]):
+                h = (t2 * p1) ^ (t1 * p2) ^ (t0 * p3) ^ seeds[h2 + k]
+                h = h ^ (h >> np.int64(33))
+                idx = np.where(has_gp, ((h & mask63) % mod) + 1, 0)
+                q = ple["tables_q"][h2 + k][idx].astype(np.float32)
+                s = ple["tables_s"][h2 + k][idx][:, None]
+                parts.append(q * s)
+        return np.concatenate(parts, axis=-1)
+
+    def _ple_apply_mx(self, tok_ids_mx, e_np):
+        """Compute gated Layer-0 PLE input embeddings `[1, L, D]` in MLX."""
+        mx = self.mx
+        ple = self._ple
+        h = self.model.model.embed_tokens(tok_ids_mx)  # [1, L, D]
+        orig_dtype = h.dtype
+        e = mx.array(e_np[None, :, :]).astype(orig_dtype)  # [1, L, ple_dim]
+        q_raw = h @ ple["w_q"].astype(orig_dtype).T
+        k_raw = e @ ple["w_k"].astype(orig_dtype).T
+        q_f = q_raw.astype(mx.float32)
+        k_f = k_raw.astype(mx.float32)
+        q_n = (q_f * mx.rsqrt(mx.mean(q_f * q_f, axis=-1, keepdims=True) + ple["eps"])) * ple["q_norm"]
+        k_n = (k_f * mx.rsqrt(mx.mean(k_f * k_f, axis=-1, keepdims=True) + ple["eps"])) * ple["k_norm"]
+        gate = mx.sigmoid(mx.sum(q_n * k_n, axis=-1, keepdims=True) * (ple["gate_dim"] ** -0.5)).astype(orig_dtype)
+        v = e @ ple["w_v"].astype(orig_dtype).T
+        return h + mx.array(ple["res_scale"], dtype=orig_dtype) * (gate * v)
 
     def _find_space_tok_ids(self):
         """Token IDs whose vocab piece starts with a single leading ASCII space."""
@@ -252,8 +342,10 @@ class ContextLM:
         mx.eval(inv_freq)
         self._inv_freq = inv_freq
 
-        def tree_forward(toks, mask_arr, cos, sin, *kvs):
-            h = inner.embed_tokens(toks)
+        use_ple = self._ple is not None
+
+        def tree_forward(inp, mask_arr, cos, sin, *kvs):
+            h = inp if use_ple else inner.embed_tokens(inp)
             for idx, layer in enumerate(layers):
                 k_ctx = kvs[idx]
                 v_ctx = kvs[n_layers + idx]
@@ -340,6 +432,7 @@ class ContextLM:
 
         self.cache = make_prompt_cache(self.model)
         self._prefix_lp.clear()
+        self._ctx_tail = []
         can_heal = len(self._space_tok_ids) > 0
         if can_heal and text and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
             self._pending_space = True
@@ -385,7 +478,22 @@ class ContextLM:
 
     def _feed_ids(self, ids):
         self._prefix_lp.clear()
-        h = self.model.model(self.mx.array([ids]), cache=self.cache)
+        if self._ple is not None:
+            np = self.np
+            n = len(ids)
+            full = self._ctx_tail + list(ids)
+            off_tail = len(self._ctx_tail)
+            t0 = np.array(ids, dtype=np.int64)
+            t1 = np.array([full[off_tail + i - 1] if (off_tail + i - 1) >= 0 else 0 for i in range(n)], dtype=np.int64)
+            t2 = np.array([full[off_tail + i - 2] if (off_tail + i - 2) >= 0 else 0 for i in range(n)], dtype=np.int64)
+            has_p = np.array([(off_tail + i - 1) >= 0 for i in range(n)], dtype=bool)
+            has_gp = np.array([(off_tail + i - 2) >= 0 for i in range(n)], dtype=bool)
+            e_np = self._ple_lookup_np(t0, t1, t2, has_p, has_gp)
+            emb = self._ple_apply_mx(self.mx.array([ids]), e_np)
+            h = self.model.model(None, cache=self.cache, input_embeddings=emb)
+            self._ctx_tail = (self._ctx_tail + list(ids))[-2:]
+        else:
+            h = self.model.model(self.mx.array([ids]), cache=self.cache)
         lp = self._log_softmax(self._head(h[0, -1]))
         self._sync_ctx_buffers()
         if self._k_buf is not None:
@@ -480,7 +588,37 @@ class ContextLM:
         cos = mx.cos(freqs).astype(self._kv_dtype)[None, None, :, :]
         sin = mx.sin(freqs).astype(self._kv_dtype)[None, None, :, :]
 
-        lp = self._tree_fn(toks, mask_arr, cos, sin, *self._k_buf, *self._v_buf)
+        if self._ple is not None:
+            t0 = tok_arr[0].astype(np.int64)
+            t1 = np.zeros(M_pad, dtype=np.int64)
+            t2 = np.zeros(M_pad, dtype=np.int64)
+            has_p = np.zeros(M_pad, dtype=bool)
+            has_gp = np.zeros(M_pad, dtype=bool)
+            tail = self._ctx_tail
+            lt = len(tail)
+            for i, p in enumerate(nodes):
+                lp_len = len(p)
+                if lp_len >= 2:
+                    t1[i] = p[-2]
+                    has_p[i] = True
+                elif lt >= 1:
+                    t1[i] = tail[-1]
+                    has_p[i] = True
+                if lp_len >= 3:
+                    t2[i] = p[-3]
+                    has_gp[i] = True
+                elif lp_len == 2 and lt >= 1:
+                    t2[i] = tail[-1]
+                    has_gp[i] = True
+                elif lp_len == 1 and lt >= 2:
+                    t2[i] = tail[-2]
+                    has_gp[i] = True
+            e_np = self._ple_lookup_np(t0, t1, t2, has_p, has_gp)
+            tree_inp = self._ple_apply_mx(toks, e_np)
+        else:
+            tree_inp = toks
+
+        lp = self._tree_fn(tree_inp, mask_arr, cos, sin, *self._k_buf, *self._v_buf)
         lp16 = lp[:M].astype(mx.float16)
         mx.eval(lp16)
         lp_np = np.array(lp16, copy=False)

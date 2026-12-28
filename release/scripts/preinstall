@@ -31,6 +31,20 @@ wait_gone() {
   log "still running after 5 s: $(pgrep "$@" | tr '\n' ' ')"
 }
 
+USER_NAME="$(stat -f %Su /dev/console 2>/dev/null || true)"
+case "$USER_NAME" in
+  "" | root | loginwindow | _mbsetupuser)
+    ;;
+  *)
+    USER_ID="$(id -u "$USER_NAME")"
+    # Unload the release app's login agent BEFORE killing the daemon so launchd
+    # does not respawn a stale daemon mid-install.
+    if launchctl bootout "gui/$USER_ID/org.zhiyin.engine.app" 2>/dev/null; then
+      log "stopped the login agent org.zhiyin.engine.app of $USER_NAME"
+    fi
+    ;;
+esac
+
 for name in Zhiyin Shouma; do
   if pkill -x "$name"; then
     log "stopped the running $name input method"
@@ -42,7 +56,6 @@ if pkill -TERM -f "$BUNDLED_DAEMON"; then
   wait_gone -f "$BUNDLED_DAEMON"
 fi
 
-USER_NAME="$(stat -f %Su /dev/console 2>/dev/null || true)"
 case "$USER_NAME" in
   "" | root | loginwindow | _mbsetupuser)
     log "no user at the console: development setups left as they are"
@@ -50,10 +63,6 @@ case "$USER_NAME" in
   *)
     USER_ID="$(id -u "$USER_NAME")"
     USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
-    # The release app's own login agent (postinstall loads the new one).
-    if launchctl bootout "gui/$USER_ID/org.zhiyin.engine.app" 2>/dev/null; then
-      log "stopped the login agent org.zhiyin.engine.app of $USER_NAME"
-    fi
     for label in org.zhiyin.engine org.bestjuein.engine; do
       if launchctl bootout "gui/$USER_ID/$label" 2>/dev/null; then
         log "stopped the development launchd agent $label of $USER_NAME"
@@ -65,7 +74,7 @@ case "$USER_NAME" in
     done
     # A Python running some checkout's ime/server.py. Any case (-i): Homebrew's
     # framework Python runs as .../Python.app/Contents/MacOS/Python.
-    DEV_DAEMON='/python[0-9.]* (.* )?([^ ]*/)?ime/server\.py( |$)'
+    DEV_DAEMON='/(python[0-9.]*|zhiyind) (.* )?([^ ]*/)?ime/server\.py( |$)'
     stopped=
     # The daemon writes its pid into its lock file: stop that one first, if
     # it still runs ime/server.py (the pid may since belong to another process).

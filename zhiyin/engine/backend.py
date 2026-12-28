@@ -48,7 +48,7 @@ def load_lm(model_id=LM_ID, mlx_cache_mb=tuning.MLX_CACHE_MB, quantize_bits=tuni
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     hub.HF_HUB_OFFLINE = True  # read at import time; set it for this process too
-    if model_id == LM_ID and (quantize_bits == tuning.QUANTIZE_BITS or quantize_bits is None) and os.path.isdir(MLX_MODEL):
+    if model_id == LM_ID and (quantize_bits == tuning.QUANTIZE_BITS or quantize_bits is None) and os.path.isfile(os.path.join(MLX_MODEL, "config.json")):
         # Saved quantized: ContextLM sees QuantizedLinear layers and leaves them.
         return ContextLM(MLX_MODEL, 64, mlx_cache_mb, quantize_bits=quantize_bits)
     try:
