@@ -6,10 +6,12 @@ class IMKInputController: InputMethodKit.IMKInputController {
     override func activateServer(_ sender: Any!) {}
 }
 
-// Reject even background queries at compile time, without racing a worker queue
-// or touching the user's clipboard.
+// Activation must leave the clipboard alone, even in the background: asking only
+// for its types can contact another device (Universal Clipboard). So any use of
+// NSPasteboard.general in the sources compiled here is an error; a feature that
+// reads it when the user asks will have to relax this stub.
 enum NSPasteboard {
-    @available(*, unavailable, message: "Activation must not query the general pasteboard")
+    @available(*, unavailable, message: "The input method must not query the clipboard on its own")
     static var general: AppKit.NSPasteboard { fatalError() }
 }
 

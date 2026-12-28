@@ -17,7 +17,9 @@ One JSON object per line in each direction:
   {"op": "commit_english", "word": "Rust", "context": ...} -> {"ok": true}
       an English word typed outside the candidates; learned as a term
       once seen twice (also from English found in "context")
-  {"op": "boost", "text": ...} -> {"ok": true}    text just copied
+  {"op": "boost", "text": ...} -> {"ok": true}    text the user copied. No
+      front end sends this now: it is kept for a boost the user asks for,
+      as reading the clipboard unasked can contact another device
   {"op": "screen", "text": ...} -> {"ok": true}   text above the field a
       message is started in ("": none); both rank its words higher for a
       while, are kept in memory only and never logged
