@@ -7,6 +7,7 @@ from char_ngram import toneless
 from . import tuning
 from .english import is_known_english_word, match_english_string
 from .joining import JoinJob, join_by_frequency
+from .mixed import mixed_candidates, symbols_to_raw_keys
 from .zhuyin import KEY_OF, category, has_tone, segmentations
 
 JOINED_SPLITS = 16  # splits that words are joined for
@@ -27,12 +28,13 @@ class CandidateSearch:
     English term gets _add_english's).
     """
 
-    def __init__(self, engine, symbols):
+    def __init__(self, engine, symbols, raw_keys=None):
         self.engine = engine  # read only
         self.lexicon = engine.lexicon
         self.symbols = symbols
+        self.raw_keys = raw_keys if raw_keys is not None else symbols_to_raw_keys(symbols)
         self.typed = "".join(symbols)
-        self.splits = segmentations(symbols)
+        self.splits = segmentations(symbols) if all(s in KEY_OF for s in symbols) else []
         # Keys that no split reads as whole syllables throughout: an
         # abbreviation, or a syllable typed in full but not finished yet.
         # With the n-gram, they get the wider searches (LM_BEAM_ABBREVIATED,
@@ -46,8 +48,9 @@ class CandidateSearch:
         spelled_word = 0 in self.costs.values()
         has_lexicon_word = any(c <= 1 for c in self.costs.values())
         self._english_phrase = self._add_english_phrases(has_lexicon_word)
+        self._mixed = self._add_mixed()
         self._add_joins()
-        if engine.swaps and not self._english_phrase:
+        if engine.swaps and not self._english_phrase and not self._mixed:
             self._add_swapped()
         if engine.fusion is not None and not has_tone(symbols) and not (self._english_phrase and len(symbols) >= 8):
             self._add_lattice_texts(engine.fusion)
@@ -85,9 +88,34 @@ class CandidateSearch:
 
     def _add_joins(self):
         """Several words joined: by frequency for the first splits, and by the
-        LM for the likely ones of those."""
-        splits = [split for split in self.splits[:JOINED_SPLITS] if len(split[0]) >= 2]
-        by_lm = self._joined_by_lm(splits)
+        LM for the likely ones of those (or unified exact phonetic-DAG for
+        whole-syllable inputs)."""
+        dag_used = False
+        fewest = min((len(groups) for groups, _ in self.splits), default=0)
+        if (
+            tuning.DAG_WHOLE_SYLLABLE
+            and not self.abbreviated
+            and not has_tone(self.symbols)
+            and fewest >= tuning.LM_MIN_GROUPS
+            and not (self._english_phrase and len(self.symbols) >= 6)
+            and self.engine.joiner is not None
+            and self.engine.joiner.lm.has_tree_kernel()
+        ):
+            dag_joins = self.engine.joiner.dag_join(
+                self.typed, False, tuning.DAG_BEAM, tuning.DAG_KEEP, fusion=self.engine.fusion
+            )
+            if dag_joins:
+                dag_used = True
+                for text, pieces, quality in dag_joins:
+                    if text in self.lexicon.readings:
+                        own = self.lexicon.readings_of(text)
+                        spelled = any("".join(map(toneless, r)) == self.typed for r in own)
+                        if not spelled:
+                            quality += 1
+                    self._offer(text, quality, pieces)
+
+        splits = [split for split in self.splits[: (4 if dag_used else JOINED_SPLITS)] if len(split[0]) >= 2]
+        by_lm = {} if dag_used else self._joined_by_lm(splits)
         for groups, split_cost in splits:
             for text, pieces, quality in by_lm.get(groups, []) + join_by_frequency(self.lexicon, groups):
                 # A lexicon word joined from pieces read some other way (不 +
@@ -181,7 +209,20 @@ class CandidateSearch:
     def _add_english_phrases(self, has_lexicon_word):
         """Multi-word English phrases, CLI commands, and hyphen/slash/dot
         technical strings typed without switching out of Zhuyin."""
+        if not all(s in KEY_OF for s in self.symbols):
+            return False
         matched = match_english_string(self.engine, self.symbols, self.splits, has_lexicon_word)
+        for text, cost in matched:
+            if cost < self.costs.get(text, math.inf):
+                self.costs[text] = cost
+        return bool(matched)
+
+    def _add_mixed(self):
+        """Space-delimited mixed Chinese-English sentences with automatic Pangu
+        spacing and exact Shift-case / dynamic-domain support."""
+        if not getattr(tuning, "MIXED_CODE_SWITCHING", True):
+            return False
+        matched = mixed_candidates(self.engine, self.raw_keys)
         for text, cost in matched:
             if cost < self.costs.get(text, math.inf):
                 self.costs[text] = cost
@@ -196,6 +237,8 @@ class CandidateSearch:
         Else a general English word, if no lexicon word is typed as is
         (`spelled_word`): the user forgot to switch, and the LM picks genuine
         English over the Chinese joins at the same cost."""
+        if not all(s in KEY_OF for s in self.symbols):
+            return
         letters = "".join(KEY_OF[s] for s in self.symbols)
         if not (letters.isascii() and letters.isalnum()):
             return

@@ -66,6 +66,7 @@ final class ZhiyinInputController: IMKInputController {
     private static let panel = CandidatePanel()
 
     private var symbols: [String] = []
+    private var rawKeys: [String] = []  // 1-to-1 raw keystrokes matching `symbols` (preserves Shift casing & _@:)
     private var cursor = 0  // where in `symbols` keys add and delete: before symbols[cursor]
     private var keys: [String] = []
     private var context: String?  // text before the cursor when composing began
@@ -387,19 +388,46 @@ final class ZhiyinInputController: IMKInputController {
             appBehind = true
         }
 
-        // Shift+letter starts an English word: it and the letters after it stay
-        // English until a space, punctuation or Enter (Rust, DMA, Qwen3), or
-        // only Enter with Settings.englishUntilEnter.
+        // Shift+letter:
+        // - Inside an existing composition (after a space or inside a mixed
+        //   English island), keep the exact Shift-cased letter in the SAME
+        //   composition buffer so mixed sentences like `我用 PyTorch 訓練` or
+        //   `買 iPhone 17` stay one unified composition with exact casing.
+        // - Outside composition, start the standalone Shift-English word mode.
         if flags.contains(.shift), chars.count == 1, chars.first!.isASCII, chars.first!.isLetter {
-            if composing {
-                // The engine already holds the word just committed; the app
-                // may not show it yet, so its text would be out of date.
-                commit(.highlighted, client: client, strict: false)
-                appBehind = true
+            if composing, symbols.count < maxSymbols {
+                symbols.insert(chars, at: cursor)
+                rawKeys.insert(chars, at: cursor)
+                cursor += 1
+                keys.append(chars)
+                if typed.count > peak.count {
+                    peak = typed
+                    peakShown = []
+                }
+                refresh(client)
+                return true
             }
             prepareContext(client, appBehind: appBehind)
             englishCase = 0
             markEnglish(chars, client: client)
+            return true
+        }
+
+        // Non-Zhuyin technical symbols (`_`, `@`, and `:` inside an active
+        // space-delimited Latin/numeric token) while composing stay inside the
+        // unified buffer for mixed code-switching (`snake_case`, `matt@gmail.com`,
+        // `https://...`), without stealing full-width `：` after pure Chinese.
+        if composing, chars.count == 1, symbols.count < maxSymbols,
+           chars == "_" || chars == "@" || (chars == ":" && rawKeys.contains(" ")) {
+            symbols.insert(chars, at: cursor)
+            rawKeys.insert(chars, at: cursor)
+            cursor += 1
+            keys.append(chars)
+            if typed.count > peak.count {
+                peak = typed
+                peakShown = []
+            }
+            refresh(client)
             return true
         }
 
@@ -420,6 +448,7 @@ final class ZhiyinInputController: IMKInputController {
                 }
                 cursor -= 1
                 symbols.remove(at: cursor)
+                if cursor < rawKeys.count { rawKeys.remove(at: cursor) }
                 keys.append("⌫")
                 if composing { refresh(client) } else { abandon("backspace", client: client) }
                 return true
@@ -497,6 +526,7 @@ final class ZhiyinInputController: IMKInputController {
                 return true
             }
             symbols.insert(symbol, at: cursor)
+            rawKeys.insert(chars, at: cursor)
             cursor += 1
             keys.append(chars)
             if typed.count > peak.count {
@@ -634,7 +664,9 @@ final class ZhiyinInputController: IMKInputController {
     }
 
     private func rankRequest(_ text: String) -> [String: Any] {
-        ["op": "rank", "symbols": text].merging(contextFields()) { a, _ in a }
+        var req: [String: Any] = ["op": "rank", "symbols": text]
+        if !rawKeys.isEmpty { req["raw_keys"] = rawKeys.joined() }
+        return req.merging(contextFields()) { a, _ in a }
     }
 
     private func accept(_ reply: [String: Any]?, for text: String) {
@@ -727,6 +759,7 @@ final class ZhiyinInputController: IMKInputController {
         english = nil
         englishCase = 0
         symbols = []
+        rawKeys = []
         cursor = 0
         keys = []
         peak = ""

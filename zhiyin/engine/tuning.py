@@ -70,10 +70,22 @@ LM_SPLITS = 2  # splits of the typed symbols it joins words for
 # characters each let in dozens of words to estimate.
 LM_MIN_GROUPS = 3
 LM_MAX_ABBREVIATED_GROUPS = 6
-LM_CHAR_SHARE = 0.02  # a character it joins: this share of its commonest homophone's frequency
+LM_CHAR_SHARE = 0.0005  # a character it joins: lowered from 0.02 now that Zhiyin-2/3 is 100% Traditional TW
 # And a reading it joins it with, as the n-gram's lattices read it too
 # (Lexicon.reading_in_use): this share of the character's use in words.
 LM_READING_SHARE = 0.005
+
+# Unified Exact Phonetic-DAG inside LmJoiner for whole-syllable inputs (both
+# toned and toneless): searches all legal syllable splits in a single cached DP
+# instead of LM_SPLITS separate pre-split beams, eliminating split-merge drops
+# (不是網紅 vs 不爽紅) and segmentations(limit=256) truncation at <= v0.4 latency.
+DAG_WHOLE_SYLLABLE = True
+DAG_BEAM = 8
+DAG_KEEP = 10
+DAG_READING_PRIOR_WEIGHT = 1.0
+DAG_NGRAM_WEIGHT = 0.15
+DAG_CHAR_BONUS = 0.50
+FULL_CHAR_BONUS = 0.50
 
 # ------------------------------------------------------------ other candidates
 
@@ -92,6 +104,7 @@ BOOST_BONUS = 8.0       # nats added to LM mixture score so copied rare nouns be
 BOOST_COMMON_OCC = 2_000  # skip common lexicon words when extracting from long text
 
 ENGLISH_FALLBACK = True  # offer general English words the keys spell when no lexicon word matches
+MIXED_CODE_SWITCHING = True  # space-delimited mixed Chinese-English with Shift casing & Pangu spacing
 ENGLISH_MAX_LEN = 20  # longer tokens are hashes, base64, paths: never terms
 ENGLISH_MIN_COUNT = 2  # sightings before a learned English term becomes a candidate
 SEEN_LIMIT = 5000  # remembered English occurrences in context, for dedup
@@ -172,7 +185,8 @@ TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it 
 #   messages  81.0 / 80.3 -> 89.0%       89.7 / 89.7 -> 93.3%
 #   GSD       78.3 / 78.0 -> 86.3%       92.0 / 91.3 -> 93.7%
 #   PTT       62.3 / 64.0 -> 74.7%       82.3 / 81.7 -> 86.0%
-NGRAM_WEIGHT = 0.3  # nats added to a candidate's LM score per nat of its n-gram log-probability
+NGRAM_WEIGHT = 0.15  # nats added to a candidate's LM score per nat of its n-gram log-probability
+NGRAM_WEIGHT_NO_CTX = 0.22  # slightly stronger n-gram prior when there is no left context
 # Whole-syllable lattice (char_ngram.SyllableLattice): every character typed
 # as its whole syllable.
 NGRAM_NBEST = 12  # its best texts (of 2+ characters) added as candidates
@@ -352,8 +366,34 @@ RIGHT_LM_CHARS = 4
 # v0.3 learned monotonic ranking head (A0829 local MLX NDCG@4 + A0615 verified + A0572 + piece-level personal features)
 V03_RANKING = True
 V03_RERANK_TOP = 8
+V03_LGBM_WEIGHT = 0.08
 # Cold-start quadratic personal unigram term (`V03_UNI_COLD_BONUS * uni_rate^2` in nats).
 # Strictly monotone in uni_rate: contributes < 0.0005 nats in steady-state personal models
 # (uni_rate <= 0.03, zero drift on personal_1000) while adding +0.50 nats at uni_rate = 1.0
 # so 5x empty-context commits lift 2-key #4 candidates to #1 on sharper Zhiyin-2 logits.
 V03_UNI_COLD_BONUS = 0.50
+
+# Context-aware default gender-neutral pronoun preference: prefer 他 over 她 and
+# 你 over 妳 when neither context nor PersonalModel indicates 她/妳.
+PRONOUN_PREFER_DEFAULT = True
+PRONOUN_DEFAULT_NATS = 0.35
+
+# Plan C: Slot-preserving traditional single-character ordering ONLY when the
+# user explicitly types a complete toned single syllable (`has_tone(typed)`)
+# with no CJK left context. Preserves 0/224 untoned 2-key abbreviation drift,
+# 0/92 VARIANT_CLASSES flips, 0 cross-page personalization slot pollution, and
+# works identically when COMMIT_TOP == 0.
+SINGLE_CHAR_POLISH = True
+SINGLE_CHAR_LM_WEIGHT = 0.20
+SINGLE_CHAR_OCC_WEIGHT = 0.80
+SINGLE_CHAR_KEYS_WEIGHT = 1.15
+
+# Fast 1-pass right-context homophone polish on whole sentences (>= 6 chars):
+# rescues single-character left-context beam drops (漁業 vs 與業, 前綴 vs 前追,
+# 直潭 vs 之潭, 族人 vs 組人, 威斯特法倫 vs 維斯特法倫) in one batched
+# score_tree pass (~2.5 ms; 0 ms on everyday 2-5 char phrases).
+HOMOPHONE_POLISH = True
+HOMOPHONE_POLISH_MIN_CHARS = 6
+HOMOPHONE_POLISH_POS = 5
+HOMOPHONE_POLISH_PER_POS = 3
+HOMOPHONE_POLISH_MARGIN = 0.8

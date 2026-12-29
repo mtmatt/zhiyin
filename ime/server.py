@@ -341,7 +341,14 @@ class Service:
                         self._ctx_gen += 1
             if op == "rank":
                 symbols = list(req.get("symbols", ""))
-                ranked, timing = self.engine.rank(symbols) if symbols else ([], {"total": 0.0})
+                raw_keys = req.get("raw_keys")
+                if not isinstance(raw_keys, str):
+                    raw_keys = None
+                ranked, timing = (
+                    self.engine.rank(symbols, raw_keys=raw_keys)
+                    if (symbols or raw_keys)
+                    else ([], {"total": 0.0})
+                )
                 return {
                     "ok": True,
                     "candidates": ranked[:MAX_CANDIDATES],

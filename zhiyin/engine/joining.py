@@ -5,6 +5,11 @@ import collections
 
 import numpy as np
 
+from char_ngram import toneless
+
+from . import tuning
+from .lexicon import is_traditional
+
 MAX_PIECE = 4  # characters a joined word has at most
 NEXT_WORDS_LIMIT = 20_000  # texts and groups whose next words LmJoiner remembers
 
@@ -80,14 +85,20 @@ class LmJoiner:
         self.lexicon = lexicon
         self.lm = lm
         self._states = {}  # _Search.key -> the partial texts that go on, exactly scored
+        self._dag_states = {}  # (toned, beam, use_fusion, typed_prefix) -> [(rank_sc, lm_sc, rp_sc, text, pieces)]
         self._next_words = {}  # (whole, text, groups) -> the words that may follow the text
         self._span_tokens = {}  # (whole, spaced, groups) -> (tokens_np, words_tuple)
+        self._dag_span_tokens = {}  # (toned, spaced, span_key) -> (tokens_np, words_tuple, rpriors_tuple)
         self._first_tokens = ({}, {})  # word -> _first_token's answer, by whether a space is pending
         self._version = lexicon.matches_version
+        self._dag_readings_version = -1
+        self._dag_toneless_idx = None
+        self._dag_max_toneless = 0
 
     def forget(self):
         """The context changed."""
         self._states.clear()
+        self._dag_states.clear()
         self._next_words.clear()
 
     def join(self, jobs):
@@ -190,7 +201,7 @@ class LmJoiner:
                 token, shared = self._first_token(word, spaced)
                 if shared is not None:
                     sharing[shared] += 1
-                    if sharing[shared] > 2:
+                    if sharing[shared] > 6:
                         continue
                 tokens_list.append(token)
                 words_list.append(word)
@@ -225,3 +236,210 @@ class LmJoiner:
             shared = None if len(ids) == 1 else tuple(ids[:2]) if spaced else ids[0]
             hit = known[word] = (ids[0], shared)
         return hit
+
+    # ------------------------------------------------------------ Unified Exact Phonetic-DAG
+
+    def _ensure_dag_index(self):
+        """Build compact toneless whole-syllable lookup table over Traditional
+        lexicon words (len 1..MAX_PIECE with corpus/personal support) & phrases."""
+        lex = self.lexicon
+        if self._dag_toneless_idx is not None and self._dag_readings_version == lex.readings_version:
+            return
+        toneless_map = collections.defaultdict(list)
+        seen_toneless = collections.defaultdict(set)
+        occ = lex.occ
+        p_uni = lex.personal.uni
+        joinable = lex.joinable
+        standalone = {
+            (ch, syl) for ch, syls in tuning.STANDALONE_READINGS.items() for syl in syls
+        }
+        items = []
+        for word, rs in lex.readings.items():
+            if len(word) > MAX_PIECE or not is_traditional(word):
+                continue
+            c = occ.get(word, 0)
+            if len(word) > 1 and c <= 0 and p_uni[word] <= 0:
+                continue
+            items.append((c + 100 * p_uni[word], word, rs))
+        for word, (_, rs) in lex._phrases.items():
+            if len(word) <= MAX_PIECE:
+                items.append((occ.get(word, 0) + 100 * p_uni[word], word, rs))
+        items.sort(key=lambda x: -x[0])
+
+        for _, word, rs in items:
+            is_single = len(word) == 1
+            for r in rs:
+                if is_single:
+                    syl = r[0]
+                    if (word, syl) not in joinable and (word, syl) not in standalone:
+                        continue
+                tlk = toneless("".join(r))
+                if word not in seen_toneless[tlk]:
+                    seen_toneless[tlk].add(word)
+                    toneless_map[tlk].append(word)
+
+        self._dag_toneless_idx = {k: tuple(v) for k, v in toneless_map.items()}
+        self._dag_max_toneless = max((len(k) for k in self._dag_toneless_idx), default=0)
+        self._dag_span_tokens.clear()
+        self._dag_readings_version = lex.readings_version
+
+    def _dag_span_table(self, toned, spaced, span_key, idx_map, fusion):
+        skey = (toned, spaced, bool(fusion), span_key)
+        cached = self._dag_span_tokens.get(skey)
+        if cached is not None:
+            return cached
+        entries = idx_map.get(span_key)
+        if not entries:
+            self._dag_span_tokens[skey] = (None, (), ())
+            return self._dag_span_tokens[skey]
+        prior_map = None
+        if fusion is not None:
+            prior_map = fusion.typing._toned_prior if toned else fusion.typing._prior
+        tokens_list, words_list, rp_list = [], [], []
+        sharing = collections.Counter()
+        for word in entries:
+            token, shared = self._first_token(word, spaced)
+            if shared is not None:
+                sharing[shared] += 1
+                if sharing[shared] > 6:
+                    continue
+            rp = 0.0
+            if prior_map is not None and len(word) == 1:
+                rp = prior_map.get(word, {}).get(span_key, tuning.READING_PRIOR_FLOOR)
+            tokens_list.append(token)
+            words_list.append(word)
+            rp_list.append(rp)
+        if len(self._dag_span_tokens) > NEXT_WORDS_LIMIT:
+            self._dag_span_tokens.clear()
+        cached = (np.array(tokens_list, dtype=np.intp), tuple(words_list), tuple(rp_list))
+        self._dag_span_tokens[skey] = cached
+        return cached
+
+    def dag_join(self, typed, toned, beam=None, keep=None, fusion=None):
+        """Unified exact phonetic-DAG beam search over toneless whole-syllable
+        `typed`, exploring all legal syllable splits simultaneously in a single
+        prefix-cached pass (1 GPU tree pass per active position)."""
+        if toned:
+            return []
+        if self._version != self.lexicon.matches_version:
+            self.forget()
+            self._span_tokens.clear()
+            self._dag_span_tokens.clear()
+            self._version = self.lexicon.matches_version
+        self._ensure_dag_index()
+        beam = tuning.DAG_BEAM if beam is None else beam
+        keep = tuning.DAG_KEEP if keep is None else keep
+        idx_map = self._dag_toneless_idx
+        max_len = self._dag_max_toneless
+        n = len(typed)
+        if n == 0 or max_len == 0:
+            return []
+
+        # Forward + backward reachability DP: only visit symbol positions on a
+        # complete valid decomposition from 0 to n.
+        fwd = [False] * (n + 1)
+        fwd[0] = True
+        edges_by_end = [[] for _ in range(n + 1)]
+        for i in range(n):
+            if not fwd[i]:
+                continue
+            hi = min(n, i + max_len)
+            for j in range(i + 1, hi + 1):
+                if typed[i:j] in idx_map:
+                    fwd[j] = True
+                    edges_by_end[j].append(i)
+        if not fwd[n]:
+            return []
+        bwd = [False] * (n + 1)
+        bwd[n] = True
+        for j in range(n, 0, -1):
+            if not bwd[j]:
+                continue
+            for i in edges_by_end[j]:
+                bwd[i] = True
+
+        lm = self.lm
+        use_fusion = fusion is not None
+        rp_w = tuning.DAG_READING_PRIOR_WEIGHT if use_fusion else 0.0
+        ng_w = fusion.ngram_weight() if use_fusion else 0.0
+        ch_b = tuning.DAG_CHAR_BONUS
+        states_at = {0: [(0.0, 0.0, 0.0, "", ())]}
+
+        for pos in range(1, n + 1):
+            if not (fwd[pos] and bwd[pos]):
+                continue
+            ckey = (False, beam, use_fusion, typed[:pos])
+            cached_states = self._dag_states.get(ckey)
+            if cached_states is not None:
+                states_at[pos] = cached_states
+                continue
+
+            valid_prevs = [i for i in edges_by_end[pos] if fwd[i] and bwd[i] and i in states_at]
+            need_eval = []
+            for i in valid_prevs:
+                for _, _, _, text, _ in states_at[i]:
+                    if text:
+                        pref = tuple(lm.encode_cand(text))
+                        if pref not in lm._prefix_lp:
+                            need_eval.append(pref)
+            if need_eval:
+                lm._eval_prefixes(list(dict.fromkeys(need_eval)))
+
+            raw_ext = {}
+            for i in valid_prevs:
+                span_key = typed[i:pos]
+                for _, lm_sc, rp_sc, text, pieces in states_at[i]:
+                    if text:
+                        dist = lm._prefix_lp[tuple(lm.encode_cand(text))]
+                        space_logz, spaced = 0.0, False
+                    else:
+                        dist = lm._last_lp_np
+                        space_logz, spaced = lm._space_logz, lm._pending_space
+                    tokens_np, words_tuple, rps_tuple = self._dag_span_table(
+                        False, spaced, span_key, idx_map, fusion
+                    )
+                    if not words_tuple:
+                        continue
+                    if isinstance(dist, np.ndarray):
+                        vals = (dist[tokens_np].astype(np.float64) - space_logz).tolist()
+                    else:
+                        vals = [float(dist[int(t)]) - space_logz for t in tokens_np]
+                    for val, word, wrp in zip(vals, words_tuple, rps_tuple):
+                        cand = text + word
+                        new_rp = rp_sc + wrp
+                        est = lm_sc + val + rp_w * new_rp + ch_b * len(cand)
+                        old = raw_ext.get(cand)
+                        if old is None or est > old[0]:
+                            raw_ext[cand] = (est, new_rp, pieces + (word,))
+
+            if not raw_ext:
+                states_at[pos] = []
+                continue
+
+            # Single GPU tree pass per position:
+            # - For intermediate pos < n, evaluate FULL prefixes so both
+            #   `score_cached` AND the next step's `_prefix_lp` are ready in ONE pass!
+            # - For final pos == n, `score_tree` skips final next-token distribution.
+            top_limit = max(2 * beam, 2 * keep) if pos == n else 2 * beam
+            top_cands = sorted(raw_ext.items(), key=lambda kv: -kv[1][0])[:top_limit]
+            cand_texts = [t for t, _ in top_cands]
+            if pos < n:
+                self._evaluate(cand_texts)
+                exact_lps = lm.score_cached(cand_texts)
+            else:
+                exact_lps = lm.score_tree(cand_texts)
+
+            scored = []
+            for (cand, (_, cum_rp, pieces)), ex_lp in zip(top_cands, exact_lps):
+                ng_sc = fusion.logp(cand) if (use_fusion and ng_w > 0.0) else 0.0
+                rk_sc = ex_lp + rp_w * cum_rp + ng_w * ng_sc + ch_b * len(cand)
+                scored.append((rk_sc, ex_lp, cum_rp, cand, pieces))
+            scored.sort(key=lambda x: -x[0])
+            kept = scored[: (keep if pos == n else beam)]
+            if len(self._dag_states) > NEXT_WORDS_LIMIT:
+                self._dag_states.clear()
+            self._dag_states[ckey] = kept
+            states_at[pos] = kept
+
+        finals = states_at.get(n, [])
+        return [(text, pieces, 0) for _, _, _, text, pieces in finals if len(pieces) > 1][:keep]

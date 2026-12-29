@@ -74,7 +74,13 @@ def _load_from_mlx_dir(mlx_dir: Path):
         norm_weights[nk] = v
 
     ple_src = mlx_dir / "ple_layer0.npz"
-    return cfg, norm_weights, mlx_dir, (ple_src if ple_src.is_file() else None), None
+    if not ple_src.is_file():
+        ple_mmap = mlx_dir / "ple_mmap"
+        if (ple_mmap / "ple_meta.json").is_file():
+            ple_src = ple_mmap
+        else:
+            ple_src = None
+    return cfg, norm_weights, mlx_dir, ple_src, None
 
 
 def _load_from_ckpt(ckpt_path: Path, tokenizer_dir: Path):
@@ -228,6 +234,32 @@ def _write_ple_sidecar(out_path: Path, ple_src: Path | None, cfg: dict, ckpt_sd:
     sidecar = out_path.with_suffix(".ple_layer0.npz")
     if ple_src is not None and ple_src.is_file():
         shutil.copy2(ple_src, sidecar)
+        return sidecar
+    if ple_src is not None and ple_src.is_dir() and (ple_src / "ple_meta.json").is_file():
+        meta = json.loads((ple_src / "ple_meta.json").read_text(encoding="utf-8"))
+        proj = np.load(ple_src / "ple_proj.npz")
+        buckets = int(meta["buckets"])
+        h2, h3 = int(meta["h2"]), int(meta["h3"])
+        head_dim = int(meta["head_dim"])
+        ple_npz = {
+            "buckets": np.array(buckets, dtype=np.int64),
+            "h2": np.array(h2, dtype=np.int32),
+            "h3": np.array(h3, dtype=np.int32),
+            "head_dim": np.array(head_dim, dtype=np.int32),
+            "rms_norm_eps": np.array(float(meta.get("rms_norm_eps", 1e-6)), dtype=np.float32),
+            "w_q": proj["w_q"],
+            "w_k": proj["w_k"],
+            "w_v": proj["w_v"],
+            "q_norm": proj["q_norm"],
+            "k_norm": proj["k_norm"],
+            "res_scale": proj["res_scale"],
+        }
+        for k in range(h2 + h3):
+            q = np.fromfile(ple_src / f"table_q8_{k}.bin", dtype=np.int8).reshape(buckets, head_dim)
+            s = np.fromfile(ple_src / f"table_s_{k}.bin", dtype=np.float16).reshape(buckets)
+            ple_npz[f"table_q_{k}"] = q
+            ple_npz[f"table_s_{k}"] = s
+        np.savez(sidecar, **ple_npz)
         return sidecar
     if ckpt_sd is not None and cfg.get("ple_mode") == "layer0":
         ple_npz = {

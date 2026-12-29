@@ -58,6 +58,8 @@ class Engine:
             lm = load_lm(model_id, mlx_cache_mb, quantize_bits=quantize_bits)
             self.attach_lm(lm)
             lm.warmup_tree()
+            if tuning.DAG_WHOLE_SYLLABLE:
+                self.joiner._ensure_dag_index()
             self.attach_ngram(self.load_ngram())
 
     # ------------------------------------------------------------ parts loaded later
@@ -91,15 +93,16 @@ class Engine:
 
     # ------------------------------------------------------------ ranking
 
-    def rank(self, symbols):
+    def rank(self, symbols, raw_keys=None):
         """Ranked candidates for the typed symbols (a list), and timings in ms:
         {'total', 'lm', 'scored'}."""
-        return ranking.rank(self, symbols)
+        return ranking.rank(self, symbols, raw_keys=raw_keys)
 
-    def candidates(self, symbols):
+    def candidates(self, symbols, raw_keys=None):
         """{candidate: cost} (CandidateSearch), unranked."""
-        search = CandidateSearch(self, symbols)
+        search = CandidateSearch(self, symbols, raw_keys=raw_keys)
         self.pieces = search.pieces
+        self._last_abbreviated = search.abbreviated
         return search.costs
 
     def boost_text(self, text, ttl=tuning.BOOST_TTL):

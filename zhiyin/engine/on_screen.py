@@ -20,13 +20,23 @@ class OnScreenWords:
         self.set_text("")
 
     def set_text(self, text):
-        runs = _CJK_RUN.findall(text[-tuning.SCREEN_CHARS:])
+        window = text[-tuning.SCREEN_CHARS:] if text else ""
+        self._raw_text = window
+        runs = _CJK_RUN.findall(window)
         self._counts = collections.Counter(word for run in runs for word in self._segment(run))
         self._total = max(sum(self._counts.values()), tuning.SCREEN_MIN_WORDS)
         self._expiry = time.monotonic() + tuning.SCREEN_TTL
+
+    def active_text(self):
+        """Raw recent screen window while non-expired (memory only, never logged)."""
+        if self._raw_text and time.monotonic() > self._expiry:
+            self._counts.clear()
+            self._raw_text = ""
+        return self._raw_text
 
     def share(self, word):
         """How much of the text is `word`."""
         if self._counts and time.monotonic() > self._expiry:
             self._counts.clear()
+            self._raw_text = ""
         return self._counts.get(word, 0) / self._total

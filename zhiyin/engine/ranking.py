@@ -22,13 +22,18 @@ reach page one get exact ones.
 import math
 import time
 
+from char_ngram import toneless
+
 from . import fuzzy, tuning
+from .lexicon import is_traditional
+from .mixed import is_mixed_cjk_latin
+from .zhuyin import has_tone
 
 
-def rank(engine, symbols):
+def rank(engine, symbols, raw_keys=None):
     """Ranked candidates and timings in ms: {'total', 'lm', 'scored'}."""
     start = time.perf_counter()
-    costs = engine.candidates(symbols)
+    costs = engine.candidates(symbols, raw_keys=raw_keys)
     if not costs:
         return [], {"total": 0.0, "lm": 0.0, "scored": 0}
     scores = engine.scores
@@ -36,7 +41,7 @@ def rank(engine, symbols):
         scores.seconds = 0.0
     ranking = Ranking(engine, symbols, costs)
     ranked = ranking.order()
-    if scores and engine.fuzzy and len(symbols) >= 3:
+    if scores and engine.fuzzy and len(symbols) >= 3 and not any(is_mixed_cjk_latin(w) for w in ranked[:4]):
         ranked = fuzzy.rescue(engine, symbols, ranked)
     return ranked, {
         "total": 1000 * (time.perf_counter() - start),
@@ -71,6 +76,7 @@ class Ranking:
         # (NgramFusion.adjustments and variant_groups).
         self._adjust, self._variants, self._right = {}, {}, ""
         self._commit_bonus = {}
+        self._single_override = {}
         # How well each word explains the keys, 1 for the best: what the
         # user writes often should not win for keys it is rarely typed as.
         self._fit = {}
@@ -86,6 +92,25 @@ class Ranking:
         for word in copied:
             if word in self._scored_set:
                 self._adjust[word] = self._adjust.get(word, 0.0) + tuning.BOOST_BONUS
+        if tuning.FULL_CHAR_BONUS > 0.0 and not has_tone(symbols) and not getattr(engine, "_last_abbreviated", True):
+            cb = tuning.FULL_CHAR_BONUS
+            for word in self.scored:
+                if costs.get(word, 1) == 0 and word and "\u3400" <= word[0] <= "\u9fff" and not is_mixed_cjk_latin(word):
+                    self._adjust[word] = self._adjust.get(word, 0.0) + cb * len(word)
+        if tuning.PRONOUN_PREFER_DEFAULT and tuning.PRONOUN_DEFAULT_NATS > 0.0:
+            ctx = engine.context
+            pen = tuning.PRONOUN_DEFAULT_NATS
+            pen_ta = ("她" not in ctx) and (self.personal.uni["她"] == 0)
+            pen_ni = ("妳" not in ctx) and (self.personal.uni["妳"] == 0)
+            if pen_ta or pen_ni:
+                for word in self.scored:
+                    delta = 0.0
+                    if pen_ta and "她" in word and word.replace("她", "他") in self._scored_set:
+                        delta -= pen * word.count("她")
+                    if pen_ni and "妳" in word and word.replace("妳", "你") in self._scored_set:
+                        delta -= pen * word.count("妳")
+                    if delta:
+                        self._adjust[word] = self._adjust.get(word, 0.0) + delta
 
     def _words_to_score(self, copied):
         uni, readings, top_k = self.personal.uni, self.engine.lexicon.readings, self.engine.top_k
@@ -144,6 +169,9 @@ class Ranking:
         how far the n-gram puts it below the group's best spelling. Siblings
         count with bounds only as the word does, so a key with bounds still
         bounds the key once all are scored."""
+        override = self._single_override.get(word)
+        if override is not None:
+            return override + self._commit_bonus.get(word, 0.0)
         own = self._own_logp(word, bounds)
         if own is None or word not in self._variants:
             return own
@@ -190,12 +218,443 @@ class Ranking:
             and getattr(self.scores.lm, "commit_token_id", None) is not None
         ):
             ranked = self._commit_boundary(ranked, by_bounds)
+        if not right and tuning.HOMOPHONE_POLISH and len(ranked) >= 1:
+            ranked = self._homophone_polish(ranked)
+        if not right and getattr(tuning, "SINGLE_CHAR_POLISH", False) and len(ranked) >= 2:
+            ranked = self._polish_single_chars(ranked, by_bounds)
         if not right and tuning.V03_RANKING and getattr(self.engine, "v03", None) and self.engine.v03.ready:
             ranked = self.engine.v03.rerank(
                 self, ranked, self.symbols,
                 copy_scores=getattr(self.engine, "_last_copy_scores", None),
             )
         return ranked
+
+    def _polish_single_chars(self, ranked, by_bounds):
+        """Plan C: Order-statistic (slot-preserving) traditional standalone
+        single-character ordering ONLY when the user explicitly typed a complete
+        toned single Zhuyin syllable with no CJK left context.
+
+        Invariants verified against Carbon audit:
+          - Untoned input (including all 224 two-key abbreviations & 2-letter
+            English) is 100% untouched (gated by `has_tone(typed)`).
+          - Uses `self._single_override` instead of mutating `_adjust` or
+            popping `_variants` (0/92 VARIANT_CLASSES flips; BidiReranker safe).
+          - Filters `singles` against the non-personal floor `outside_ceil` of
+            `ranked[top_n:]` so low-rank personalized words never pollute slots
+            or create page-1 `#8 < #9` inversions.
+          - Works identically when `COMMIT_TOP == 0` or `COMMIT_WEIGHT == 0`.
+          - Reading-conditioned traditional key (`log1p(occ)` paired with
+            `keys_logp` + `VARIANT_CLASSES` max-pooling) prevents polyphone
+            leaks (`的` on `ㄉㄧˋ`, `沒` on `ㄇㄛˋ`, `把` on `ㄅㄚˋ`).
+        """
+        if self.scores is None or self.fusion is None or self.fusion._left:
+            return ranked
+        typed = "".join(self.symbols)
+        if not has_tone(typed) or toneless(typed) not in self.engine.lexicon.syllables:
+            return ranked
+
+        page = min(self.engine.exact_top or 9, len(ranked))
+        cw = tuning.COMMIT_WEIGHT
+        use_commit = (
+            cw > 0.0
+            and tuning.COMMIT_TOP > 0
+            and bool(self.scores._commit)
+            and getattr(self.scores.lm, "commit_token_id", None) is not None
+        )
+        top_n = min(page, tuning.COMMIT_TOP) if use_commit else page
+        head = ranked[:top_n]
+        if len(head) < 2:
+            return ranked
+
+        # Non-personal score ceiling outside `head` (before `_commit_bonus`,
+        # apples-to-apples). Any candidate in `head` below this ceiling only
+        # reached page 1 via personal/pick bonuses and must NOT enter `slots`.
+        outside_ceil = max(
+            (
+                wl for u in ranked[top_n:]
+                if self.costs.get(u, 1) == 0 and u in self._scored_set
+                for wl in (self._word_logp(u, bounds=by_bounds),)
+                if wl is not None
+            ),
+            default=-1e9,
+        )
+
+        singles = []
+        for w in head:
+            if (
+                len(w) == 1
+                and self.costs.get(w, 1) == 0
+                and w in self._keys_logps
+                and w in self.scores.exact
+                and (not use_commit or w in self.scores._commit)
+            ):
+                raw_no_cm = self._word_logp(w, bounds=False)
+                if raw_no_cm is not None and raw_no_cm >= outside_ceil:
+                    singles.append(w)
+        if len(singles) < 2:
+            return ranked
+
+        saved_cm = dict(self._commit_bonus)
+        try:
+            if use_commit:
+                for sw, sclp in self.scores._commit.items():
+                    self._commit_bonus[sw] = cw * float(sclp)
+
+            # Capture exact original non-personal `_word_logp` slots (with commit
+            # active when `use_commit`), sorted descending.
+            slots = sorted(
+                (self._word_logp(w, bounds=False) for w in singles),
+                reverse=True,
+            )
+
+            w_lm = getattr(tuning, "SINGLE_CHAR_LM_WEIGHT", 0.20)
+            w_occ = getattr(tuning, "SINGLE_CHAR_OCC_WEIGHT", 0.80)
+            w_klp = getattr(tuning, "SINGLE_CHAR_KEYS_WEIGHT", 1.15)
+            ctx = self.engine.context
+            pen = tuning.PRONOUN_DEFAULT_NATS if tuning.PRONOUN_PREFER_DEFAULT else 0.0
+            pen_ta = pen > 0.0 and ("她" not in ctx) and (self.personal.uni["她"] == 0) and ("他" in singles)
+            pen_ni = pen > 0.0 and ("妳" not in ctx) and (self.personal.uni["妳"] == 0) and ("你" in singles)
+
+            # Step 1: Raw reading-conditioned traditional score per single char
+            # (using `_own_logp` so VARIANT_CLASSES max-pooling is applied cleanly once;
+            # variant-group siblings pool their shared corpus counts so 裡/里/裏
+            # is not penalized by corpus spelling fragmentation).
+            raw_sc = {}
+            for w in singles:
+                own = self._own_logp(w, bounds=False)
+                if w in self._variants:
+                    group, _ = self._variants[w]
+                    eff_occ = sum(self.occ.get(v, 0) for v in group)
+                else:
+                    eff_occ = self.occ.get(w, 0)
+                sc = (
+                    w_lm * own
+                    + w_occ * math.log1p(eff_occ)
+                    + w_klp * self._keys_logps.get(w, 0.0)
+                )
+                if pen_ta and w == "她":
+                    sc -= pen
+                elif pen_ni and w == "妳":
+                    sc -= pen
+                raw_sc[w] = sc
+
+            # Step 2: Preserve VARIANT_CLASSES group max-pooling (`裡 > 里`, etc.).
+            final_sc = {}
+            for w in singles:
+                if w in self._variants:
+                    group, best_spelling = self._variants[w]
+                    g_best = max(raw_sc[v] for v in group if v in raw_sc)
+                    final_sc[w] = g_best + tuning.VARIANT_NGRAM_WEIGHT * (
+                        self.fusion.spelling_logp(w, self._right) - best_spelling
+                    )
+                else:
+                    final_sc[w] = raw_sc[w]
+
+            ordered = sorted(
+                singles,
+                key=lambda w: (final_sc[w], self.occ.get(w, 0), w),
+                reverse=True,
+            )
+
+            # Map ordered[k] 1-to-1 onto slots[k] via `_single_override` (leaving
+            # `_adjust` and `_variants` untouched). Synchronize every member of
+            # any touched VARIANT_CLASSES group (both inside `singles` and in
+            # `ranked[top_n:]`) to its group anchor slot so variant gaps are
+            # never compressed or inverted by downstream rerankers.
+            assigned_slot = dict(zip(ordered, slots))
+            touched_groups = {}
+            for w in ordered:
+                if w in self._variants:
+                    group, best_spelling = self._variants[w]
+                    g_key = tuple(group)
+                    if g_key not in touched_groups:
+                        touched_groups[g_key] = (w, best_spelling)
+
+            for w, target_slot in assigned_slot.items():
+                self._single_override[w] = target_slot - self._commit_bonus.get(w, 0.0)
+
+            for g_key, (w_rep, best_spelling) in touched_groups.items():
+                rep_sp = self.fusion.spelling_logp(w_rep, self._right)
+                g_slot = assigned_slot[w_rep] - tuning.VARIANT_NGRAM_WEIGHT * (rep_sp - best_spelling)
+                for v in g_key:
+                    if v == w_rep:
+                        continue
+                    v_var_slot = g_slot + tuning.VARIANT_NGRAM_WEIGHT * (
+                        self.fusion.spelling_logp(v, self._right) - best_spelling
+                    )
+                    if v in assigned_slot:
+                        # Preserve full VARIANT_NGRAM_WEIGHT gap below w_rep
+                        # without inflating v above its assigned slot.
+                        v_slot = min(assigned_slot[v], v_var_slot)
+                        self._single_override[v] = v_slot - self._commit_bonus.get(v, 0.0)
+                    elif v in self._scored_set:
+                        # Tail variant sibling in ranked[top_n:]: anchor strictly
+                        # below w_rep both with and without `_commit_bonus`.
+                        self._single_override[v] = v_var_slot - self._commit_bonus.get(v, 0.0)
+
+            reordered_head = sorted(head, key=lambda w: self.key(w, bounds=by_bounds), reverse=True)
+            return reordered_head + ranked[top_n:]
+        finally:
+            self._commit_bonus.clear()
+            self._commit_bonus.update(saved_cm)
+
+    def _homophone_polish(self, ranked):
+        """Rescue 1-char left-context beam drops on whole sentences (>= 6 chars)
+        in ONE batched score_tree pass (~2 ms; 0 ms on 2-5 char inputs)."""
+        top1 = ranked[0]
+        if (
+            len(top1) < tuning.HOMOPHONE_POLISH_MIN_CHARS
+            or self.costs.get(top1, 1) != 0
+            or self.scores is None
+            or not self.scores.lm.has_tree_kernel()
+            or getattr(self.engine, "_last_abbreviated", True)
+            or not all("\u3400" <= ch <= "\u9fff" for ch in top1)
+        ):
+            return ranked
+
+        typed = "".join(self.symbols)
+        toned = has_tone(self.symbols)
+        lex = self.engine.lexicon
+        # Build lazy syllable -> [(occ, char)] table on lexicon once (~1 ms)
+        cache_attr = "_polish_toned_chars" if toned else "_polish_toneless_chars"
+        syl_chars = getattr(lex, cache_attr, None)
+        if syl_chars is None:
+            tmp = {}
+            for ch, rs in lex.readings.items():
+                if len(ch) != 1 or not is_traditional(ch):
+                    continue
+                c_occ = lex.occ.get(ch, 0)
+                for (syl,) in rs:
+                    if not lex.reading_in_use(ch, syl):
+                        continue
+                    k = syl if toned else toneless(syl)
+                    tmp.setdefault(k, {})[ch] = max(tmp.get(k, {}).get(ch, -1), c_occ)
+            syl_chars = {
+                k: tuple(sorted(v, key=lambda x: -v[x]))
+                for k, v in tmp.items()
+            }
+            setattr(lex, cache_attr, syl_chars)
+
+        # Align `top1` characters to exact syllables in `typed` via DP
+        n_ch = len(top1)
+        n_ty = len(typed)
+        dp = {0: ()}
+        for ci, ch in enumerate(top1):
+            rs = lex.readings.get(ch)
+            if not rs:
+                return ranked
+            opts = tuple(dict.fromkeys((r[0] if toned else toneless(r[0])) for r in rs))
+            nxt = {}
+            for pos, path in dp.items():
+                for syl in opts:
+                    end = pos + len(syl)
+                    if end <= n_ty and typed[pos:end] == syl and end not in nxt:
+                        nxt[end] = path + (syl,)
+            dp = nxt
+            if not dp:
+                return ranked
+        syls = dp.get(n_ty)
+        if syls is None or len(syls) != n_ch:
+            return ranked
+
+        # Identify the worst positions using exact cached token-level LM surprise
+        # mapped onto characters + right-neighbor blame propagation (a wrong
+        # character at i often looks plausible from the left and spikes surprise
+        # at i+1, e.g. 之潭 / 維斯特法倫 / 部分組人 / 條碼前追). Zero extra GPU calls
+        # when top1's prefixes are already cached!
+        lm = self.scores.lm
+        fusion = self.fusion
+        ng = fusion.ngram if fusion is not None else None
+        top1_ids = lm.encode_cand(top1)
+        need_p = [tuple(top1_ids[:d]) for d in range(1, len(top1_ids)) if tuple(top1_ids[:d]) not in lm._prefix_lp]
+        if need_p:
+            lm._eval_prefixes(need_p)
+
+        # Map exact per-token LM log-probs onto character indices 0..n_ch-1
+        tok_lp = []
+        for ti, tid in enumerate(top1_ids):
+            if ti == 0:
+                lp = float(lm._last_lp_np[tid]) - lm._space_logz
+            else:
+                dist_t = lm._prefix_lp.get(tuple(top1_ids[:ti]))
+                lp = float(dist_t[tid]) if dist_t is not None else 0.0
+            tok_lp.append(lp)
+
+        char_lm = [0.0] * n_ch
+        n_tok = len(top1_ids)
+        if n_tok > 0:
+            # Assign each character i to the token(s) covering top1[:i+1]
+            # (backend-agnostic: no tokenizer.decode required).
+            pref_lens = [0] + [len(lm.encode_cand(top1[: k + 1])) for k in range(n_ch)]
+            i = 0
+            while i < n_ch:
+                start_t = pref_lens[i]
+                j = i + 1
+                while j < n_ch and pref_lens[j] == start_t:
+                    j += 1
+                end_t = min(n_tok, max(start_t + 1, pref_lens[j]))
+                seg_lp = sum(tok_lp[start_t:end_t])
+                share = seg_lp / max(1, j - i)
+                for k in range(i, j):
+                    char_lm[k] = share
+                i = j
+
+        char_ng = [0.0] * n_ch
+        if ng is not None:
+            for i in range(n_ch):
+                left = (fusion._left + top1[:i])[-2:]
+                char_ng[i] = ng.char_logp(left, top1[i])
+
+        # Blame position i for both its own surprise and the surprise it causes at i+1
+        pos_scores = []
+        for i in range(n_ch):
+            lm_blame = char_lm[i] + (1.25 * char_lm[i + 1] if i + 1 < n_ch else 0.0)
+            ng_blame = char_ng[i] + (1.5 * char_ng[i + 1] if i + 1 < n_ch else 0.0)
+            pos_scores.append((lm_blame + 0.5 * ng_blame, i))
+        pos_scores.sort(key=lambda x: x[0])
+        n_pos = min(n_ch, max(tuning.HOMOPHONE_POLISH_POS, n_ch // 3))
+        pick_pos = [i for _, i in pos_scores[:n_pos]]
+
+        # Generate 1-char homophone perturbations not yet exact-scored:
+        # (a) First, rescue any homophone forming an exact bigram seen in `ctx_text`
+        #     (e.g. repeated technical term / proper noun like 條碼前綴; ~0.02 ms CPU).
+        new_cands = []
+        seen = set(ranked)
+        ctx_text = self.engine.context or ""
+        if ctx_text:
+            ctx_added = 0
+            for i in range(n_ch):
+                if ctx_added >= 4:
+                    break
+                left1 = top1[i - 1] if i > 0 else ctx_text[-1]
+                right1 = top1[i + 1] if i + 1 < n_ch else ""
+                for alt in syl_chars.get(syls[i], ()):
+                    if alt == top1[i]:
+                        continue
+                    if (left1 and (left1 + alt) in ctx_text) or (right1 and (alt + right1) in ctx_text):
+                        cand = top1[:i] + alt + top1[i + 1 :]
+                        if cand not in seen:
+                            seen.add(cand)
+                            new_cands.append(cand)
+                            ctx_added += 1
+                            if ctx_added >= 4:
+                                break
+
+        # (b) Second, propose top LM+right-bigram homophones at the worst positions
+        base_per = tuning.HOMOPHONE_POLISH_PER_POS
+        for rank_idx, i in enumerate(pick_pos):
+            alters = [ch for ch in syl_chars.get(syls[i], ()) if ch != top1[i]]
+            if not alters:
+                continue
+            pref_str = top1[:i]
+            if pref_str:
+                dist = lm._prefix_lp.get(tuple(lm.encode_cand(pref_str)))
+                spaced = False
+            else:
+                dist = lm._last_lp_np
+                spaced = True
+            left1 = top1[i - 1] if i > 0 else (ctx_text[-1] if ctx_text else "")
+            right1 = top1[i + 1] if i + 1 < n_ch else ""
+            right2 = top1[i + 1 : i + 3] if i + 1 < n_ch else ""
+            left = (fusion._left + top1[:i])[-2:] if fusion is not None else ""
+
+            def _alt_score(a):
+                s = 0.0
+                if ctx_text:
+                    if left1 and (left1 + a) in ctx_text:
+                        s += 12.0
+                    if right1 and (a + right1) in ctx_text:
+                        s += 12.0
+                if dist is not None:
+                    tok = lm.encode_cand(a)[0] if spaced else lm.encode(a)[0]
+                    s += 0.6 * float(dist[tok])
+                if ng is not None:
+                    s += ng.char_logp(left, a)
+                    if right1:
+                        s += 2.2 * ng.char_logp((left + a)[-2:], right1)
+                    if len(right2) == 2:
+                        s += 1.5 * ng.char_logp((a + right2[0]), right2[1])
+                return s
+
+            per_pos = (base_per + 1) if rank_idx < 3 else base_per
+            alters = sorted(alters[:64], key=_alt_score, reverse=True)
+            for alt in alters[:per_pos]:
+                cand = top1[:i] + alt + top1[i + 1 :]
+                if cand not in seen:
+                    seen.add(cand)
+                    new_cands.append(cand)
+
+        if not new_cands:
+            return ranked
+
+        # Score all perturbations in ONE batched tree pass
+        new_lps = self.scores.of(new_cands)
+        if self.scores._commit and tuning.COMMIT_WEIGHT > 0.0:
+            cm_lps = self.scores.commit_logps(new_cands)
+        else:
+            cm_lps = [0.0] * len(new_cands)
+
+        # Register into Ranking state with consistent adjustments & exact scores
+        for cand, lp in new_lps.items():
+            self.costs[cand] = 0
+            self.scores.exact[cand] = lp
+            self._scored_set.add(cand)
+        if fusion is not None:
+            ng_w = fusion.ngram_weight()
+            new_k = fusion.keys_logps(new_cands, self.costs, self.symbols)
+            self._keys_logps.update(new_k)
+            best_k = max(self._keys_logps.values(), default=0.0)
+            for w in new_cands:
+                self._fit[w] = math.exp(self._keys_logps.get(w, 0.0) - best_k)
+                nats = ng_w * fusion.logp(w) + self._keys_logps.get(w, 0.0)
+                self._adjust[w] = nats
+            # Apply the exact same shift as top1 so scores are 100% comparable!
+            base_top1_raw = ng_w * fusion.logp(top1) + self._keys_logps.get(top1, 0.0)
+            top1_shift = self._adjust.get(top1, 0.0) - base_top1_raw
+            if tuning.FULL_CHAR_BONUS > 0.0 and not toned and not getattr(self.engine, "_last_abbreviated", True):
+                top1_shift -= tuning.FULL_CHAR_BONUS * len(top1)
+            for w in new_cands:
+                self._adjust[w] += top1_shift
+        if tuning.FULL_CHAR_BONUS > 0.0 and not toned and not getattr(self.engine, "_last_abbreviated", True):
+            cb = tuning.FULL_CHAR_BONUS
+            for w in new_cands:
+                self._adjust[w] = self._adjust.get(w, 0.0) + cb * len(w)
+        if tuning.PRONOUN_PREFER_DEFAULT and tuning.PRONOUN_DEFAULT_NATS > 0.0:
+            ctx = self.engine.context
+            pen = tuning.PRONOUN_DEFAULT_NATS
+            pen_ta = ("她" not in ctx) and (self.personal.uni["她"] == 0)
+            pen_ni = ("妳" not in ctx) and (self.personal.uni["妳"] == 0)
+            if pen_ta or pen_ni:
+                for w in new_cands:
+                    delta = 0.0
+                    if pen_ta and "她" in w and w.replace("她", "他") in self._scored_set:
+                        delta -= pen * w.count("她")
+                    if pen_ni and "妳" in w and w.replace("妳", "你") in self._scored_set:
+                        delta -= pen * w.count("妳")
+                    if delta:
+                        self._adjust[w] = self._adjust.get(w, 0.0) + delta
+
+        if self.scores._commit and tuning.COMMIT_WEIGHT > 0.0:
+            cw = tuning.COMMIT_WEIGHT
+            for sw, sclp in self.scores._commit.items():
+                self._commit_bonus[sw] = cw * float(sclp)
+        try:
+            top1_sc = self.key(top1, bounds=False)[2]
+            margin = getattr(tuning, "HOMOPHONE_POLISH_MARGIN", 0.8)
+            # Only let freshly synthesized polish candidates displace top1 when
+            # they win by >= margin nats (eliminates razor-thin proper-noun jitter
+            # while keeping all real +3..+19 nat left-context beam rescues).
+            accepted = [
+                w for w in new_cands
+                if (self.key(w, bounds=False)[2] - top1_sc) >= margin
+                or self.key(w, bounds=False)[2] <= top1_sc - 0.05
+            ]
+            pool = list(dict.fromkeys(ranked[: max(tuning.EXACT_TOP, 12)] + accepted))
+            tail = [w for w in ranked if w not in set(pool)]
+            pool.sort(key=lambda w: self.key(w, bounds=False), reverse=True)
+            return pool + tail
+        finally:
+            self._commit_bonus.clear()
 
     def _score_page(self, ranked, page):
         """Score what page one needs. Returns whether the bounds of the other

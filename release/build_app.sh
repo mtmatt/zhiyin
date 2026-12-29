@@ -50,7 +50,7 @@ PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/downlo
 PYTHON_SHA256="141b69743c3d14686cce46e5264152f8f906ae31d41b2d8e2987542606ce24c9"
 
 # The LM folder tools/export_zhiyin2_mlx.py writes (engine.MLX_MODEL).
-MLX_MODEL_NAME="${MLX_MODEL_NAME:-zhiyin-2-motif-0.1b-mlx-8bit}"
+MLX_MODEL_NAME="${MLX_MODEL_NAME:-zhiyin-2.1-motif-0.1b-mlx-8bit}"
 
 die() { echo "build_app.sh: $*" >&2; exit 1; }
 
@@ -226,6 +226,12 @@ for f in config.json model.safetensors model.safetensors.index.json ple_layer0.n
     install -m 0644 "$ROOT/data/models/$MLX_MODEL_NAME/$f" "$RES/data/models/$MLX_MODEL_NAME/$f"
   fi
 done
+if [ -d "$ROOT/data/models/$MLX_MODEL_NAME/ple_mmap" ]; then
+  mkdir -p "$RES/data/models/$MLX_MODEL_NAME/ple_mmap"
+  for f in "$ROOT/data/models/$MLX_MODEL_NAME/ple_mmap"/*; do
+    [ -f "$f" ] && install -m 0644 "$f" "$RES/data/models/$MLX_MODEL_NAME/ple_mmap/$(basename "$f")"
+  done
+fi
 # The model's license, always from the repository: a copy beside the weights may be older.
 install -m 0644 "$HERE/MODEL_LICENSE.txt" "$RES/data/models/$MLX_MODEL_NAME/LICENSE"
 
@@ -283,7 +289,10 @@ assert engine.BUNDLED and engine.DATA == '$RES/data', engine.DATA
 assert engine.PERSONAL.startswith('$SMOKE_HOME/'), engine.PERSONAL
 assert engine.log_path() is None
 assert os.path.isfile(os.path.join(engine.MLX_MODEL, 'config.json')) and char_ngram.table_file(engine.NGRAM)
-assert os.path.isfile(os.path.join(engine.MLX_MODEL, 'ple_layer0.npz')), 'missing Zhiyin-2 PLE sidecar'
+assert (
+    os.path.isfile(os.path.join(engine.MLX_MODEL, 'ple_layer0.npz'))
+    or os.path.isfile(os.path.join(engine.MLX_MODEL, 'ple_mmap', 'ple_meta.json'))
+), 'missing Zhiyin-2/2.1 PLE sidecar'
 from engine.v03_ranker import PureNumpyLGBM
 assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0829_monotone_lgbm.txt'))
 assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0572_dirichlet_channel.npz'))

@@ -29,8 +29,8 @@ FILES=(
   data/corpora/ptt/lexicon.txt
   data/corpora/ptt/counts.occ
   data/corpora/ptt/char3.pkl
-  data/models/zhiyin-2-motif-0.1b-q8_0.gguf
-  data/models/zhiyin-2-motif-0.1b-q8_0.ple_layer0.npz
+  data/models/zhiyin-2.1-motif-0.1b-q8_0.gguf
+  data/models/zhiyin-2.1-motif-0.1b-q8_0.ple_layer0.npz
   data/models/v03/a0829_monotone_lgbm.txt
   data/models/v03/a0572_dirichlet_channel.npz
 )

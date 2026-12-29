@@ -40,7 +40,7 @@ $ZipPath = Join-Path $Dist "$StageName.zip"
 # CPython 3.12.16 from python-build-standalone (matches release/build_app.sh).
 $PythonUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 $PythonSha256 = "82436afd216d3c0b6475bca0a89303805e1f06078403daee00704f702759c7d8"
-$GgufName = "zhiyin-2-motif-0.1b-q8_0.gguf"
+$GgufName = "zhiyin-2.1-motif-0.1b-q8_0.gguf"
 $PleName = ($GgufName -replace '\.gguf$', '.ple_layer0.npz')
 
 $DataFiles = @(

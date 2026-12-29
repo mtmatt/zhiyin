@@ -440,26 +440,32 @@ class V03Ranker:
         cw = tuning.COMMIT_WEIGHT
 
         # Compute Ranking._word_logp (includes exact LM, NgramFusion adjustments,
-        # VARIANT_GROUPS sibling best-spelling, BOOST_BONUS, and commit bonus)
+        # VARIANT_GROUPS sibling best-spelling, BOOST_BONUS, and commit bonus).
+        # Set _commit_bonus for ALL commit-scored words simultaneously before
+        # querying _word_logp so variant-spelling siblings cannot bypass the
+        # commit term and steal a free +2..+3 nat bonus.
         word_lps = []
         cm_lps = []
         base_scs = []
-        for w in cands:
-            cm_lp = float(scores._commit.get(w, 0.0)) if (scores is not None and w in scores._commit) else 0.0
-            cm_lps.append(cm_lp)
-            # Include commit bonus when commit was scored
-            if w in scores._commit and cw > 0.0 and not right_txt:
-                ranking_obj._commit_bonus[w] = cw * cm_lp
-            wlp = ranking_obj._word_logp(w, bounds=False)
-            if wlp is None:
-                wlp = ranking_obj._word_logp(w, bounds=True)
-            wlp = float(wlp) if wlp is not None else -30.0
-            k_tuple = ranking_obj.key(w, bounds=False)
-            b_sc = float(k_tuple[2]) if k_tuple[1] == 1 else wlp
-            if w in ranking_obj._commit_bonus:
-                del ranking_obj._commit_bonus[w]
-            word_lps.append(wlp)
-            base_scs.append(b_sc)
+        saved_commit_bonus = dict(ranking_obj._commit_bonus)
+        try:
+            if scores is not None and cw > 0.0 and not right_txt:
+                for sw, sclp in scores._commit.items():
+                    ranking_obj._commit_bonus[sw] = cw * float(sclp)
+            for w in cands:
+                cm_lp = float(scores._commit.get(w, 0.0)) if (scores is not None and w in scores._commit) else 0.0
+                cm_lps.append(cm_lp)
+                wlp = ranking_obj._word_logp(w, bounds=False)
+                if wlp is None:
+                    wlp = ranking_obj._word_logp(w, bounds=True)
+                wlp = float(wlp) if wlp is not None else -30.0
+                k_tuple = ranking_obj.key(w, bounds=False)
+                b_sc = float(k_tuple[2]) if k_tuple[1] == 1 else wlp
+                word_lps.append(wlp)
+                base_scs.append(b_sc)
+        finally:
+            ranking_obj._commit_bonus.clear()
+            ranking_obj._commit_bonus.update(saved_commit_bonus)
 
         arr = np.asarray(word_lps, dtype=np.float64)
         mx = float(arr.max()) if len(arr) else 0.0
@@ -582,7 +588,7 @@ class V03Ranker:
         and scale invariance regardless of LightGBM tree count."""
         base_nats = X[:, 1].astype(np.float64)
         lgbm_delta = self.lgbm.predict(X).astype(np.float64)
-        return (base_nats + 0.35 * lgbm_delta).astype(np.float32)
+        return (base_nats + tuning.V03_LGBM_WEIGHT * lgbm_delta).astype(np.float32)
 
     def verify_deletion_monotonicity(self, X):
         """Verify that lowering any personal/ephemeral feature column NEVER

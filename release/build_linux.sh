@@ -52,7 +52,7 @@ ARCHIVE="$DIST/${STAGE_NAME}.tar.gz"
 # CPython 3.12.16 from python-build-standalone (matches release/build_app.sh).
 PYTHON_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 PYTHON_SHA256="540c6895268822c90e4e285ce22badfce6846c3b36cf8aef62be97cd081a6b0b"
-GGUF_NAME="${GGUF_NAME:-zhiyin-2-motif-0.1b-q8_0.gguf}"
+GGUF_NAME="${GGUF_NAME:-zhiyin-2.1-motif-0.1b-q8_0.gguf}"
 PLE_NAME="${GGUF_NAME%.gguf}.ple_layer0.npz"
 
 die() { echo "build_linux.sh: $*" >&2; exit 1; }

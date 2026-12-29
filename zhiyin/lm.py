@@ -171,6 +171,7 @@ class ContextLM:
         # MLX keeps freed GPU buffers for reuse; uncapped, that pool grows with
         # every new batch shape and pushes the machine into swap.
         mx.set_cache_limit(cache_limit_mb * 1024 * 1024)
+        self.model_id = model_id
         self.mx = mx
         self.np = np
         self.model, self.tokenizer = load_mlx_model(model_id, quantize_bits, group_size)
@@ -197,12 +198,62 @@ class ContextLM:
         self._init_tree_kernel()
 
     def _load_ple_layer0(self, model_id):
-        """Load optional Zhiyin-2 Layer-0 INT8 PLE sidecar (`ple_layer0.npz`)."""
+        """Load optional Zhiyin-2/3 Layer-0 PLE sidecar (`ple_mmap/` zero-copy mmap
+        INT4/INT8 preferred, falling back to legacy `ple_layer0.npz`)."""
+        import json
+
+        np = self.np
+        mx = self.mx
+        mmap_dir = os.path.join(str(model_id), "ple_mmap")
+        if os.path.isdir(mmap_dir) and os.path.isfile(os.path.join(mmap_dir, "ple_meta.json")):
+            with open(os.path.join(mmap_dir, "ple_meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            buckets = int(meta["buckets"])
+            h2 = int(meta["h2"])
+            h3 = int(meta["h3"])
+            head_dim = int(meta["head_dim"])
+            ple_bits = int(meta.get("ple_bits", 8))
+            n_heads = h2 + h3
+            proj = np.load(os.path.join(mmap_dir, "ple_proj.npz"))
+            tables_q, tables_s = [], []
+            for k in range(n_heads):
+                if ple_bits == 4:
+                    q_mm = np.memmap(
+                        os.path.join(mmap_dir, f"table_q4_{k}.bin"),
+                        dtype=np.uint8, mode="r", shape=(buckets, head_dim // 2),
+                    )
+                else:
+                    q_mm = np.memmap(
+                        os.path.join(mmap_dir, f"table_q8_{k}.bin"),
+                        dtype=np.int8, mode="r", shape=(buckets, head_dim),
+                    )
+                s_mm = np.memmap(
+                    os.path.join(mmap_dir, f"table_s_{k}.bin"),
+                    dtype=np.float16, mode="r", shape=(buckets,),
+                )
+                tables_q.append(q_mm)
+                tables_s.append(s_mm)
+            return {
+                "buckets": buckets,
+                "h2": h2,
+                "h3": h3,
+                "head_dim": head_dim,
+                "ple_bits": ple_bits,
+                "eps": float(meta.get("rms_norm_eps", 1e-6)),
+                "w_q": mx.array(proj["w_q"]),
+                "w_k": mx.array(proj["w_k"]),
+                "w_v": mx.array(proj["w_v"]),
+                "q_norm": mx.array(proj["q_norm"]),
+                "k_norm": mx.array(proj["k_norm"]),
+                "res_scale": float(proj["res_scale"]),
+                "gate_dim": int(proj["w_q"].shape[0]),
+                "tables_q": tables_q,
+                "tables_s": tables_s,
+            }
+
         ple_path = os.path.join(str(model_id), "ple_layer0.npz")
         if not os.path.isfile(ple_path):
             return None
-        np = self.np
-        mx = self.mx
         data = np.load(ple_path)
         h2 = int(data["h2"])
         h3 = int(data["h3"])
@@ -214,6 +265,7 @@ class ContextLM:
             "h2": h2,
             "h3": h3,
             "head_dim": int(data["head_dim"]),
+            "ple_bits": 8,
             "eps": float(data["rms_norm_eps"]),
             "w_q": mx.array(data["w_q"]),  # [gate_dim, D]
             "w_k": mx.array(data["w_k"]),  # [gate_dim, ple_dim]
@@ -226,8 +278,22 @@ class ContextLM:
             "tables_s": tables_s,
         }
 
+    def _ple_gather_head(self, k, idx):
+        np = self.np
+        ple = self._ple
+        s = ple["tables_s"][k][idx].astype(np.float32)[..., None]
+        if ple.get("ple_bits", 8) == 4:
+            packed = ple["tables_q"][k][idx]
+            lo = (packed & 0x0F).astype(np.int8) - 8
+            hi = ((packed >> 4) & 0x0F).astype(np.int8) - 8
+            w = np.empty(idx.shape + (ple["head_dim"],), dtype=np.float32)
+            w[..., 0::2] = lo
+            w[..., 1::2] = hi
+            return w * s
+        return ple["tables_q"][k][idx].astype(np.float32) * s
+
     def _ple_lookup_np(self, t0, t1, t2, has_p, has_gp):
-        """Exact bit-identical multi-head 2-gram + 3-gram INT8 PLE gather -> np.float32 [L, ple_dim]."""
+        """Exact bit-identical multi-head 2-gram + 3-gram INT4/INT8 PLE gather -> np.float32 [L, ple_dim]."""
         np = self.np
         ple = self._ple
         mod = np.int64(ple["buckets"] - 1)
@@ -255,25 +321,21 @@ class ContextLM:
                 h = (t1 * p1) ^ (t0 * p2) ^ seeds[k]
                 h = h ^ (h >> np.int64(33))
                 idx = np.where(has_p, ((h & mask63) % mod) + 1, 0)
-                q = ple["tables_q"][k][idx].astype(np.float32)
-                s = ple["tables_s"][k][idx][:, None]
-                parts.append(q * s)
+                parts.append(self._ple_gather_head(k, idx))
             for k in range(ple["h3"]):
                 h = (t2 * p1) ^ (t1 * p2) ^ (t0 * p3) ^ seeds[h2 + k]
                 h = h ^ (h >> np.int64(33))
                 idx = np.where(has_gp, ((h & mask63) % mod) + 1, 0)
-                q = ple["tables_q"][h2 + k][idx].astype(np.float32)
-                s = ple["tables_s"][h2 + k][idx][:, None]
-                parts.append(q * s)
+                parts.append(self._ple_gather_head(h2 + k, idx))
         return np.concatenate(parts, axis=-1)
 
     def _ple_apply_mx(self, tok_ids_mx, e_np):
-        """Compute gated Layer-0 PLE input embeddings `[1, L, D]` in MLX."""
+        """Compute gated Layer-0 PLE input embeddings `[B, L, D]` in MLX."""
         mx = self.mx
         ple = self._ple
-        h = self.model.model.embed_tokens(tok_ids_mx)  # [1, L, D]
+        h = self.model.model.embed_tokens(tok_ids_mx)  # [B, L, D]
         orig_dtype = h.dtype
-        e = mx.array(e_np[None, :, :]).astype(orig_dtype)  # [1, L, ple_dim]
+        e = mx.array(e_np[None, :, :] if e_np.ndim == 2 else e_np).astype(orig_dtype)  # [B, L, ple_dim]
         q_raw = h @ ple["w_q"].astype(orig_dtype).T
         k_raw = e @ ple["w_k"].astype(orig_dtype).T
         q_f = q_raw.astype(mx.float32)
@@ -713,7 +775,38 @@ class ContextLM:
         depth = 1
         while prefixes:
             row = {p: i for i, p in enumerate(prefixes)}
-            h = self.model.model(mx.array([[p[-1]] for p in prefixes]), cache=cache)
+            tok_mx = mx.array([[p[-1]] for p in prefixes])
+            if self._ple is not None:
+                np = self.np
+                n_p = len(prefixes)
+                t0 = np.array([p[-1] for p in prefixes], dtype=np.int64)[:, None]
+                t1 = np.zeros((n_p, 1), dtype=np.int64)
+                t2 = np.zeros((n_p, 1), dtype=np.int64)
+                has_p = np.zeros((n_p, 1), dtype=bool)
+                has_gp = np.zeros((n_p, 1), dtype=bool)
+                tail = self._ctx_tail
+                lt = len(tail)
+                for idx_p, p in enumerate(prefixes):
+                    lp_len = len(p)
+                    if lp_len >= 2:
+                        t1[idx_p, 0] = p[-2]
+                        has_p[idx_p, 0] = True
+                    elif lt >= 1:
+                        t1[idx_p, 0] = tail[-1]
+                        has_p[idx_p, 0] = True
+                    if lp_len >= 3:
+                        t2[idx_p, 0] = p[-3]
+                        has_gp[idx_p, 0] = True
+                    elif lp_len == 2 and lt >= 1:
+                        t2[idx_p, 0] = tail[-1]
+                        has_gp[idx_p, 0] = True
+                    elif lp_len == 1 and lt >= 2:
+                        t2[idx_p, 0] = tail[-2]
+                        has_gp[idx_p, 0] = True
+                e_np = self._ple_lookup_np(t0, t1, t2, has_p, has_gp)
+                h = self.model.model(None, cache=cache, input_embeddings=self._ple_apply_mx(tok_mx, e_np))
+            else:
+                h = self.model.model(tok_mx, cache=cache)
             lp = self._log_softmax(self._head(h[:, 0, :]))  # one row per prefix
             need = [(i, row[tuple(s[:depth])], s[depth]) for i, s in enumerate(seqs) if len(s) > depth]
             got = lp[mx.array([r for _, r, _ in need]), mx.array([t for _, _, t in need])].tolist()
@@ -788,9 +881,40 @@ class ContextLM:
                 inputs.append(s[:-1] + [0] * pad)  # right padding: causal, harmless
                 targets.append(s[1:] + [0] * pad)
                 mask.append([1.0] * (len(s) - 1) + [0.0] * pad)
-            h = self.model.model(
-                mx.array(inputs), cache=self._expanded_cache(len(rows))
-            )
+            inp_mx = mx.array(inputs)
+            if self._ple is not None:
+                np = self.np
+                n_r = len(inputs)
+                t0 = np.asarray(inputs, dtype=np.int64)
+                t1 = np.zeros_like(t0)
+                t2 = np.zeros_like(t0)
+                has_p = np.zeros((n_r, width), dtype=bool)
+                has_gp = np.zeros((n_r, width), dtype=bool)
+                tail = self._ctx_tail
+                lt = len(tail)
+                if width > 1:
+                    t1[:, 1:] = t0[:, :-1]
+                    has_p[:, 1:] = True
+                if lt >= 1:
+                    t1[:, 0] = tail[-1]
+                    has_p[:, 0] = True
+                if width > 2:
+                    t2[:, 2:] = t0[:, :-2]
+                    has_gp[:, 2:] = True
+                if width > 1 and lt >= 1:
+                    t2[:, 1] = tail[-1]
+                    has_gp[:, 1] = True
+                if lt >= 2:
+                    t2[:, 0] = tail[-2]
+                    has_gp[:, 0] = True
+                e_np = self._ple_lookup_np(t0, t1, t2, has_p, has_gp)
+                h = self.model.model(
+                    None, cache=self._expanded_cache(n_r), input_embeddings=self._ple_apply_mx(inp_mx, e_np)
+                )
+            else:
+                h = self.model.model(
+                    inp_mx, cache=self._expanded_cache(len(rows))
+                )
             lp = self._log_softmax(self._head(h))
             picked = mx.take_along_axis(lp, mx.array(targets)[..., None], axis=-1)
             extra = (picked[..., 0] * mx.array(mask)).sum(axis=1).tolist()

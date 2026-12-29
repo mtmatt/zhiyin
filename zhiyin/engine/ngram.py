@@ -10,6 +10,7 @@ import collision_stats as cs
 
 from . import tuning
 from .lexicon import is_traditional
+from .mixed import cjk_runs, is_mixed_cjk_latin
 from .paths import NGRAM
 from .typing_model import TypingModel, reading_prior
 from .zhuyin import has_tone
@@ -63,6 +64,7 @@ class NgramFusion:
         self.ngram, self.lattice, self.prefix_lattice, prior, toned_prior = parts
         self.typing = TypingModel(lexicon, prior, toned_prior)
         self._left = ""  # the Chinese right before the cursor, as far as the n-gram sees
+        self._has_context = False
         self._logps = {}  # text -> its log-probability after _left
         # (text, what follows it) -> the log-probability of the latter. Keyed
         # by both, so a score never outlives the text it is of.
@@ -81,6 +83,7 @@ class NgramFusion:
                 break
             left = ch + left
         self._left = left
+        self._has_context = bool(context and context.strip())
         self._logps.clear()
         self._right_logps.clear()
         self.lattice.set_left(left)
@@ -125,10 +128,18 @@ class NgramFusion:
         within the text: TypingModel.alignment), for toneless input with the
         typing model's. For input with tones the prior alone, as the n-gram,
         blind to readings, would otherwise favour a common character typed in
-        a reading it rarely has (和 for ㄏㄨㄛˋ)."""
+        a reading it rarely has (和 for ㄏㄨㄛˋ). Mixed CJK+Latin sentences are
+        excluded so ASCII spans are never penalized by CJK alignment."""
         logp = self.typing.prior_logp if has_tone(symbols) else self.typing.logp
         typed = "".join(symbols)
-        return {w: logp(w, typed) for w in words if costs[w] == 0 and cs.is_cjk(w[0])}
+        return {
+            w: logp(w, typed)
+            for w in words
+            if costs[w] == 0 and cs.is_cjk(w[0]) and not is_mixed_cjk_latin(w)
+        }
+
+    def ngram_weight(self):
+        return tuning.NGRAM_WEIGHT if self._has_context else tuning.NGRAM_WEIGHT_NO_CTX
 
     def adjustments(self, words, keys_logps, right, scores):
         """{word: nats added to its LM log-probability} for those of `words`
@@ -158,10 +169,23 @@ class NgramFusion:
         would lift a 2-letter term 3 to 5 nats above every Chinese
         candidate."""
         adjust = {}
+        ng_w = self.ngram_weight()
         for w in words:
+            if is_mixed_cjk_latin(w):
+                # Score only the CJK spans in char_ngram so English islands
+                # never take an out-of-vocabulary penalty against pure Chinese.
+                runs = cjk_runs(w)
+                ng_sum = 0.0
+                for ri, run in enumerate(runs):
+                    ng_sum += self.logp(run) if (ri == 0 and cs.is_cjk(w[0])) else self.ngram.logp(run, "")
+                nats = ng_w * ng_sum
+                if right and cs.is_cjk(w[-1]):
+                    nats += tuning.RIGHT_NGRAM_WEIGHT * self.right_logp(runs[-1], right)
+                adjust[w] = nats
+                continue
             if not cs.is_cjk(w[0]):
                 continue
-            nats = tuning.NGRAM_WEIGHT * self.logp(w)
+            nats = ng_w * self.logp(w)
             if right:
                 nats += tuning.RIGHT_NGRAM_WEIGHT * self.right_logp(w, right)
             adjust[w] = nats + keys_logps.get(w, 0.0)

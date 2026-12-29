@@ -34,16 +34,26 @@ LEXICON = os.path.join(DATA, "mcbopomofo")
 # n-gram of the same text (its chartable).
 MODERN = os.path.join(DATA, "corpora", "ptt")
 NGRAM = os.path.join(MODERN, char_ngram.TABLE_NAME)
-GGUF_MODEL = os.path.join(DATA, "models", "zhiyin-2-motif-0.1b-q8_0.gguf")
+GGUF_MODEL = os.path.join(DATA, "models", "zhiyin-2.1-motif-0.1b-q8_0.gguf")
+if not os.path.isfile(GGUF_MODEL):
+    _legacy_gguf = os.path.join(DATA, "models", "zhiyin-2-motif-0.1b-q8_0.gguf")
+    if os.path.isfile(_legacy_gguf):
+        GGUF_MODEL = _legacy_gguf
 LM_ID = "mtmattqq/Zhiyin-2-Motif-0.1B"
-# The same LM saved already quantized to tuning.QUANTIZE_BITS for MLX by
-# tools/export_zhiyin2_mlx.py (with companion INT8 Layer-0 PLE sidecar); the
-# release ships it, so the installed app never reaches the network.
-MLX_MODEL = os.path.join(DATA, "models", "zhiyin-2-motif-0.1b-mlx-8bit")
+# The same LM saved already quantized to tuning.QUANTIZE_BITS for MLX (with
+# companion zero-copy INT8 Layer-0 PLE mmap or .npz sidecar); the release ships
+# it, so the installed app never reaches the network.
+MLX_MODEL = os.path.join(DATA, "models", "zhiyin-2.1-motif-0.1b-mlx-8bit")
 if not os.path.isfile(os.path.join(MLX_MODEL, "config.json")):
-    _tone_mlx = os.path.join(DATA, "models", "zhiyin-2-tone-30m-mlx-8bit")
-    if os.path.isfile(os.path.join(_tone_mlx, "config.json")):
-        MLX_MODEL = _tone_mlx
+    for _cand in (
+        "zhiyin-2.1-tone-30m-mlx-8bit",
+        "zhiyin-2-motif-0.1b-mlx-8bit",
+        "zhiyin-2-tone-30m-mlx-8bit",
+    ):
+        _cand_path = os.path.join(DATA, "models", _cand)
+        if os.path.isfile(os.path.join(_cand_path, "config.json")):
+            MLX_MODEL = _cand_path
+            break
 V03_MODELS = os.path.join(DATA, "models", "v03")
 SUPPORT = platforms.SUPPORT
 # Where SUPPORT was before the input method was renamed 知音 (config.adopt_old_support).

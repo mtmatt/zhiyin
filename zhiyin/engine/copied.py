@@ -9,6 +9,7 @@ from . import tuning
 from .lexicon import first_symbols, match_quality
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]{2,}")
+_LATIN_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*")
 TEXT_LIMIT = 2000  # characters of a copied text that are looked at, whatever the front end sends
 LONGEST_WORD = 6
 
@@ -17,6 +18,7 @@ class CopiedWords:
     def __init__(self, lexicon):
         self.lexicon = lexicon
         self._words = {}  # word -> (when it expires, its readings)
+        self._english = {}  # lowercase -> (expiry, exact_form) in memory only
 
     def active(self):
         """{word: readings} of the words not expired."""
@@ -24,6 +26,13 @@ class CopiedWords:
         for word in [w for w, (expiry, _) in self._words.items() if expiry <= now]:
             del self._words[word]
         return {word: readings for word, (_, readings) in self._words.items()}
+
+    def active_english(self):
+        """{lowercase: exact_form} of non-expired copied Latin/alnum tokens."""
+        now = time.monotonic()
+        for low in [k for k, (expiry, _) in self._english.items() if expiry <= now]:
+            del self._english[low]
+        return {low: form for low, (_, form) in self._english.items()}
 
     def matches(self, splits):
         """{word: cost} of the active words that some split (segmentations())
@@ -57,6 +66,14 @@ class CopiedWords:
             readings = self._readings_of(word)
             if readings:
                 self._words[word] = (expiry, readings)
+        for m in _LATIN_TOKEN.finditer(text[:TEXT_LIMIT]):
+            tok = m.group().strip(".,;:!?()[]{}<>\"'")
+            if 2 <= len(tok) <= 32 and any(ch.isalpha() for ch in tok):
+                self._english[tok.lower()] = (expiry, tok)
+        excess_en = len(self._english) - tuning.BOOST_MAX_WORDS
+        if excess_en > 0:
+            for low, _ in sorted(self._english.items(), key=lambda item: item[1][0])[:excess_en]:
+                del self._english[low]
         # Past the limit, the first to expire go (the first added, of equals).
         excess = len(self._words) - tuning.BOOST_MAX_WORDS
         if excess > 0:
