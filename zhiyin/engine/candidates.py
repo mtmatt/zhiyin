@@ -8,6 +8,7 @@ from . import tuning
 from .english import is_known_english_word, match_english_string
 from .joining import JoinJob, join_by_frequency
 from .mixed import mixed_candidates, symbols_to_raw_keys
+from .reorder import reorder_variants
 from .zhuyin import KEY_OF, category, has_tone, segmentations
 
 JOINED_SPLITS = 16  # splits that words are joined for
@@ -28,7 +29,7 @@ class CandidateSearch:
     English term gets _add_english's).
     """
 
-    def __init__(self, engine, symbols, raw_keys=None):
+    def __init__(self, engine, symbols, raw_keys=None, allow_mixed=True):
         self.engine = engine  # read only
         self.lexicon = engine.lexicon
         self.symbols = symbols
@@ -47,10 +48,10 @@ class CandidateSearch:
         self._add_words()
         spelled_word = 0 in self.costs.values()
         has_lexicon_word = any(c <= 1 for c in self.costs.values())
-        self._english_phrase = self._add_english_phrases(has_lexicon_word)
-        self._mixed = self._add_mixed()
+        self._english_phrase = self._add_english_phrases(has_lexicon_word) if allow_mixed else False
+        self._mixed = self._add_mixed() if allow_mixed else False
         self._add_joins()
-        if engine.swaps and not self._english_phrase and not self._mixed:
+        if engine.swaps and not self._english_phrase and all(s in KEY_OF for s in self.symbols):
             self._add_swapped()
         if engine.fusion is not None and not has_tone(symbols) and not (self._english_phrase and len(symbols) >= 8):
             self._add_lattice_texts(engine.fusion)
@@ -151,9 +152,9 @@ class CandidateSearch:
         return dict(zip(jobs, joiner.join(list(jobs.values())))) if jobs else {}
 
     def _add_swapped(self):
-        """Words matching the keys with two adjacent ones swapped, one tier
-        down: typed in the wrong order (ㄧㄐ for ㄐㄧ, ㄇ˙ㄣ for ㄇㄣ˙, ㄇㄨ for
-        ㄨㄇ)."""
+        """Words matching the keys with two adjacent ones swapped or
+        intra-syllable symbols reordered, one tier down: typed in the wrong
+        order (ㄧㄐ for ㄐㄧ, ㄇ˙ㄣ for ㄇㄣ˙, ㄉˋㄧㄢ for ㄉㄧㄢˋ, ㄇㄨ for ㄨㄇ)."""
         symbols = self.symbols
         if len(symbols) > self.lexicon.max_word_symbols():
             return
@@ -164,6 +165,9 @@ class CandidateSearch:
             for groups, split_cost in segmentations(swapped):
                 for word, quality, _ in self.lexicon.match(groups):
                     self._offer(word, split_cost + quality + tuning.SWAP_COST)
+        for groups, _, _ in reorder_variants(symbols, self.lexicon):
+            for word, quality, _ in self.lexicon.match(groups):
+                self._offer(word, quality + tuning.SWAP_COST)
 
     def _add_lattice_texts(self, fusion):
         """The n-gram's best readings of toneless keys, as texts of 2+

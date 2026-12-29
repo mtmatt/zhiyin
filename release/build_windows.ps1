@@ -50,6 +50,8 @@ $DataFiles = @(
     "corpora\ptt\lexicon.txt",
     "corpora\ptt\counts.occ",
     "corpora\ptt\char3.pkl",
+    "corpora\domain\lexicon.txt",
+    "corpora\domain\counts.occ",
     "models\v03\a0829_monotone_lgbm.txt",
     "models\v03\a0572_dirichlet_channel.npz"
 )

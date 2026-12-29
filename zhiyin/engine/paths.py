@@ -33,6 +33,7 @@ LEXICON = os.path.join(DATA, "mcbopomofo")
 # with McBopomofo's when present (tuning.MODERN_WEIGHT), and the character
 # n-gram of the same text (its chartable).
 MODERN = os.path.join(DATA, "corpora", "ptt")
+DOMAIN = os.path.join(DATA, "corpora", "domain")
 NGRAM = os.path.join(MODERN, char_ngram.TABLE_NAME)
 GGUF_MODEL = os.path.join(DATA, "models", "zhiyin-2.1-motif-0.1b-q8_0.gguf")
 if not os.path.isfile(GGUF_MODEL):

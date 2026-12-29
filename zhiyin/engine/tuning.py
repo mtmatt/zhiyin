@@ -23,6 +23,9 @@ import os
 # McBopomofo's: its words, and its counts scaled to the same total times this,
 # added to McBopomofo's. 0 leaves them out.
 MODERN_WEIGHT = float(os.environ.get("ZHIYIN_MODERN_WEIGHT", "1"))
+# Clean modern multi-domain terminology (data/corpora/domain/{lexicon.txt,counts.occ}):
+# additive only for words absent from McBopomofo & PTT, on McBopomofo's phrase.occ scale.
+DOMAIN_WEIGHT = float(os.environ.get("ZHIYIN_DOMAIN_WEIGHT", "1"))
 PHRASE_READINGS = 16  # readings indexed per learned phrase (its pieces' combined, commonest first)
 
 # ------------------------------------------------------------ the LM
@@ -90,6 +93,10 @@ FULL_CHAR_BONUS = 0.50
 # ------------------------------------------------------------ other candidates
 
 SWAP_COST = 1  # extra cost of a candidate found by swapping two adjacent keys
+SWAP_RESCUE_PENALTY = 4.0  # nats margin a reordered candidate must beat a cost-0 non-lexicon top-1 by
+SWAP_RESCUE_GATE_OCC = 50  # skip swap rescue when cost-0 top-1 is already a lexicon word >= this count
+SWAP_RESCUE_MAX_CANDS = 16  # cap on reordered candidates scored by the LM
+SWAP_MAX_REORDERS = 3  # max reordered syllables within one composition
 FUZZY_PENALTY = 4.0     # nats penalty: fuzzy candidate must be >e^4 (~55x) likelier in LM
 FUZZY_MIN_OCC = 10      # minimum corpus count for a fuzzy lexicon match (unless user typed it)
 FUZZY_GATE_OCC = 50     # skip fuzzy rescue if exact top-1 is already a lexicon word >= this count

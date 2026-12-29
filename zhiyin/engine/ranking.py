@@ -24,7 +24,7 @@ import time
 
 from char_ngram import toneless
 
-from . import fuzzy, tuning
+from . import fuzzy, reorder, tuning
 from .lexicon import is_traditional
 from .mixed import is_mixed_cjk_latin
 from .zhuyin import has_tone
@@ -41,7 +41,10 @@ def rank(engine, symbols, raw_keys=None):
         scores.seconds = 0.0
     ranking = Ranking(engine, symbols, costs)
     ranked = ranking.order()
-    if scores and engine.fuzzy and len(symbols) >= 3 and not any(is_mixed_cjk_latin(w) for w in ranked[:4]):
+    rescued_swap = False
+    if scores and engine.swaps and len(symbols) >= 2:
+        ranked, rescued_swap = reorder.rescue(engine, symbols, ranked, costs)
+    if not rescued_swap and scores and engine.fuzzy and len(symbols) >= 3 and not any(is_mixed_cjk_latin(w) for w in ranked[:4]):
         ranked = fuzzy.rescue(engine, symbols, ranked)
     return ranked, {
         "total": 1000 * (time.perf_counter() - start),

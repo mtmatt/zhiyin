@@ -199,6 +199,32 @@ def _is_plausible_whole_zhuyin(raw_lower: str, lexicon) -> bool:
     return False
 
 
+def _is_plausible_zhuyin_any(raw_lower: str, lexicon) -> bool:
+    """True if `raw_lower` is a valid Dachen Zhuyin sequence (whole syllables
+    or normal Taiwanese abbreviated initials such as ㄌ/ㄒ/ㄍ)."""
+    syms = raw_keys_to_zhuyin(raw_lower)
+    if not syms:
+        return False
+    splits = segmentations(syms, limit=16)
+    if not splits:
+        return False
+    return any(scost == 0 for _, scost in splits[:8])
+
+
+def _is_known_english_part(part: str, english_dict, personal_forms: dict[str, str], ctx_forms: dict[str, str]) -> bool:
+    if not part:
+        return False
+    if part.isdigit():
+        return True
+    if part in personal_forms or part in ctx_forms:
+        return True
+    if len(part) == 1 and part.isalpha():
+        return True
+    if part in SHORT_PHRASE_WORDS or part in SHORT_TECH_TOKENS or part in english_dict:
+        return True
+    return is_known_english_word(part, _ALL_ENGLISH_BASE, personal_forms)
+
+
 def _is_known_or_dynamic_prefix(low: str, dynamic_keys) -> bool:
     if len(low) < 2:
         return False
@@ -268,17 +294,52 @@ def classify_english_island(
     if tok.isdigit() and prev_is_english and len(tok) <= 6:
         return True, True, False
 
-    # Hyphenated / dotted / slashed compounds (kebab-case, wi-fi, llama.cpp, main.py, a/b, 24/7)
-    if "-" in low and _COMPOUND_HYPHEN_RE.fullmatch(low):
-        if not _is_plausible_whole_zhuyin(low, lexicon):
-            return True, False, True
-    if "." in low and _COMPOUND_DOT_RE.fullmatch(low):
+    # Hyphenated / dotted / slashed compounds (kebab-case, wi-fi, llama.cpp, main.py, a/b, 24/7).
+    # CRITICAL: In Dachen Zhuyin, `.` = ㄡ, `/` = ㄥ, `-` = ㄦ are high-frequency vowels!
+    # Never classify a valid (even abbreviated) Dachen Zhuyin sequence such as
+    # `uru/u.1urulclx` (已經有比較好了) or `suc9dkuvu.uv5ke` (你還可以修一下這個) as
+    # an English tech compound!
+    if low in personal_forms or low in ctx_forms:
+        if any(ch in low for ch in "-./"):
+            return True, False, False
+
+    if "-" in low and _COMPOUND_HYPHEN_RE.fullmatch(low) and "/" not in low and "." not in low:
+        parts = low.split("-")
+        if len(parts) <= 4 and all(
+            _is_known_english_part(p, english_dict, personal_forms, ctx_forms) for p in parts
+        ) and not _is_plausible_whole_zhuyin(low, lexicon):
+            return True, False, False
+        if not _is_plausible_zhuyin_any(low, lexicon):
+            return True, False, False
+
+    if "." in low and _COMPOUND_DOT_RE.fullmatch(low) and "/" not in low:
         segs = low.split(".")
-        if segs[-1] in KNOWN_EXTENSIONS or not _is_plausible_whole_zhuyin(low, lexicon):
+        if (
+            len(segs) <= 4
+            and segs[-1] in KNOWN_EXTENSIONS
+            and all(re.fullmatch(r"[a-z0-9_-]+", s) for s in segs)
+            and any(ch.isalpha() for ch in segs[0])
+        ):
             return True, False, True
+        if not _is_plausible_zhuyin_any(low, lexicon) and all(
+            _is_known_english_part(s, english_dict, personal_forms, ctx_forms) for s in segs
+        ):
+            return True, False, False
+
     if "/" in low and _COMPOUND_SLASH_RE.fullmatch(low):
-        if not _is_plausible_whole_zhuyin(low, lexicon):
-            return True, False, True
+        segs = low.split("/")
+        # Allow path ending in a known extension (e.g. src/main.py)
+        if "." in segs[-1]:
+            ext = segs[-1].rsplit(".", 1)[-1]
+            if ext in KNOWN_EXTENSIONS and all(re.fullmatch(r"[a-z0-9._-]+", s) for s in segs):
+                return True, False, True
+        elif (
+            len(segs) <= 3
+            and all(len(s) <= 8 for s in segs)
+            and all(_is_known_english_part(s, english_dict, personal_forms, ctx_forms) for s in segs)
+            and not _is_plausible_whole_zhuyin(low, lexicon)
+        ):
+            return True, False, False
 
     # Tier 2: Dynamic personal / screen / clipboard / context terms
     in_dynamic = (low in personal_forms) or (low in ctx_forms)
@@ -498,65 +559,30 @@ def _casing_options(seg: dict) -> list[str]:
     return opts
 
 
-def _decode_zh_segment(engine, zh_raw: str, allow_tone1_opt: bool, max_cands: int = 6) -> list[str]:
+def _decode_zh_segment(engine, zh_raw: str, allow_tone1_opt: bool, max_cands: int = 8) -> list[str]:
     """Decode one Chinese keystroke slice into top `max_cands` Chinese candidates
-    using the engine's existing lexicon, n-gram lattice, and joiner (no recursion)."""
+    using the engine's full pure-Chinese CandidateSearch (prefix lattice,
+    abbreviated LM joiner, DAG, lexicon) with mixed recursion disabled."""
+    from .candidates import CandidateSearch
+
     variants = [zh_raw]
     if allow_tone1_opt and not zh_raw.endswith(" "):
         variants.append(zh_raw + " ")
 
     pool: dict[str, int] = {}
     lex = engine.lexicon
-    fusion = engine.fusion
-    joiner = engine.joiner
 
     for raw_v in variants:
         syms = raw_keys_to_zhuyin(raw_v)
         if not syms:
             continue
-        splits = segmentations(syms, limit=64)
-        if not splits:
-            continue
-        typed = "".join(syms)
-        toned = has_tone(syms)
-
-        # 1) Direct lexicon / learned phrase matches
-        for groups, scost in splits[:12]:
-            for w, q, _ in lex.match(groups)[:8]:
-                c = scost + q
-                if c < pool.get(w, 999):
-                    pool[w] = c
-
-        # 2) Unified toneless DAG or frequency joins
-        abbreviated = not any(
-            all(toneless(g) in lex.syllables for g in groups) for groups, _ in splits
-        )
-        fewest = min((len(groups) for groups, _ in splits), default=0)
-        if (
-            tuning.DAG_WHOLE_SYLLABLE
-            and not abbreviated
-            and not toned
-            and fewest >= tuning.LM_MIN_GROUPS
-            and joiner is not None
-            and joiner.lm.has_tree_kernel()
-        ):
-            for text, _, q in joiner.dag_join(typed, False, min(6, tuning.DAG_BEAM), max_cands, fusion=fusion):
-                if q < pool.get(text, 999):
-                    pool[text] = q
-        else:
-            for groups, scost in splits[:4]:
-                if len(groups) < 2:
-                    continue
-                for text, _, q in join_by_frequency(lex, groups, beam=4, keep=4):
-                    c = scost + q
-                    if c < pool.get(text, 999):
-                        pool[text] = c
-
-        # 3) Toneless char-ngram lattice
-        if fusion is not None and not toned:
-            for _, text in fusion.lattice.nbest(typed, 6):
-                if len(text) >= 2 and 0 < pool.get(text, 999):
-                    pool[text] = 0
+        search = CandidateSearch(engine, syms, raw_keys=raw_v, allow_mixed=False)
+        for w, c in search.costs.items():
+            # Keep only Chinese candidates (no ASCII-only English fallbacks inside a zh span)
+            if not any(cs.is_cjk(ch) for ch in w):
+                continue
+            if c < pool.get(w, 999):
+                pool[w] = c
 
     if not pool:
         return []
@@ -565,10 +591,12 @@ def _decode_zh_segment(engine, zh_raw: str, allow_tone1_opt: bool, max_cands: in
     # Pre-rank by LM/frequency to keep beam tight
     if engine.lm is not None and len(tier) > max_cands:
         if engine.lm.has_tree_kernel():
-            lps = engine.lm.score_tree(tier[:24])
-            tier = [w for _, w in sorted(zip(lps, tier[:24]), key=lambda x: -x[0])][:max_cands]
+            tier.sort(key=lambda w: (pool[w], -(lex.occ.get(w, 0) + 100 * engine.personal.uni[w])))
+            head = tier[:32]
+            lps = engine.lm.score_tree(head)
+            tier = [w for _, w in sorted(zip(lps, head), key=lambda x: -x[0])][:max_cands]
         else:
-            tier.sort(key=lambda w: -(lex.occ.get(w, 0) + 100 * engine.personal.uni[w]))
+            tier.sort(key=lambda w: (pool[w], -(lex.occ.get(w, 0) + 100 * engine.personal.uni[w])))
             tier = tier[:max_cands]
     else:
         tier.sort(key=lambda w: (pool[w], -(lex.occ.get(w, 0) + 100 * engine.personal.uni[w])))

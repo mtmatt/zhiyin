@@ -188,6 +188,18 @@ class TestMixedWithRealLM(unittest.TestCase):
         ranked4, _ = self.eng.rank(_keys_to_symbols(raw4), raw_keys=raw4)
         self.assertEqual(ranked4[0], "今天天氣真好", ranked4[:5])
 
+        # 5. Regression guard: Dachen `.` (ㄡ) and `/` (ㄥ) + abbreviated syllables
+        #    must NEVER be misclassified as English dotted/slashed tech compounds!
+        #    (a) 不過至少我們的 English 已經有比較好了 (`uru/u.1urulclx` has `/` and `.` and trailing `ㄌ`)
+        raw5 = "1jeji454gljiap2k7 english uru/u.1urulclx"
+        ranked5, _ = self.eng.rank(_keys_to_symbols(raw5), raw_keys=raw5)
+        self.assertEqual(ranked5[0], "不過至少我們的 English 已經有比較好了", ranked5[:5])
+
+        #    (b) 你還可以修一下這個 bug (`suc9dkuvu.uv5ke` has `.` and abbreviated `ㄒ`/`ㄍ`)
+        raw6 = "suc9dkuvu.uv5ke bug"
+        ranked6, _ = self.eng.rank(_keys_to_symbols(raw6), raw_keys=raw6)
+        self.assertEqual(ranked6[0], "你還可以修一下這個 bug", ranked6[:5])
+
 
 if __name__ == "__main__":
     unittest.main()

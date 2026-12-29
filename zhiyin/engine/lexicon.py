@@ -11,14 +11,15 @@ from char_ngram import toneless
 from lm import make_segmenter
 
 from . import tuning
-from .paths import LEXICON, MODERN
+from .paths import DOMAIN, LEXICON, MODERN
 
 MEMO_LIMIT = 20_000  # typed groups whose matches are remembered
 
 
-def load_lexicon(modern_weight=None):
+def load_lexicon(modern_weight=None, domain_weight=None):
     """(occ, readings): McBopomofo's lexicon, with the modern words and
-    counts merged in when MODERN holds both files (see tuning.MODERN_WEIGHT)."""
+    counts merged in when MODERN holds both files (see tuning.MODERN_WEIGHT),
+    plus optional additive multi-domain terminology from DOMAIN."""
     occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))
     readings = cs.load_readings(
         os.path.join(LEXICON, "BPMFMappings.txt"), os.path.join(LEXICON, "BPMFBase.txt")
@@ -26,15 +27,27 @@ def load_lexicon(modern_weight=None):
     weight = tuning.MODERN_WEIGHT if modern_weight is None else modern_weight
     lexicon_path = os.path.join(MODERN, "lexicon.txt")
     counts_path = os.path.join(MODERN, "counts.occ")
-    if weight <= 0 or not (os.path.exists(lexicon_path) and os.path.exists(counts_path)):
-        return occ, readings
-    for word, rs in cs.load_readings(lexicon_path, None).items():
-        if word not in readings:
-            readings[word] = rs
-    modern = cs.load_occ(counts_path)
-    scale = weight * sum(c for c in occ.values() if c > 0) / max(1, sum(modern.values()))
-    for word, c in modern.items():
-        occ[word] = occ.get(word, 0) + c * scale
+    if weight > 0 and os.path.exists(lexicon_path) and os.path.exists(counts_path):
+        for word, rs in cs.load_readings(lexicon_path, None).items():
+            if word not in readings:
+                readings[word] = rs
+        modern = cs.load_occ(counts_path)
+        scale = weight * sum(c for c in occ.values() if c > 0) / max(1, sum(modern.values()))
+        for word, c in modern.items():
+            occ[word] = occ.get(word, 0) + c * scale
+    if domain_weight is None:
+        d_weight = 0.0 if (modern_weight is not None and modern_weight <= 0) else tuning.DOMAIN_WEIGHT
+    else:
+        d_weight = domain_weight
+    dom_lex = os.path.join(DOMAIN, "lexicon.txt")
+    dom_occ = os.path.join(DOMAIN, "counts.occ")
+    if d_weight > 0 and os.path.exists(dom_lex) and os.path.exists(dom_occ):
+        for word, rs in cs.load_readings(dom_lex, None).items():
+            if word not in readings:
+                readings[word] = rs
+        for word, c in cs.load_occ(dom_occ).items():
+            if word not in occ:
+                occ[word] = c * d_weight
     # Key both by the same strings: each file read made its own.
     names = {word: word for word in readings}
     return {names.get(word, word): c for word, c in occ.items()}, readings

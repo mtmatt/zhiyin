@@ -153,6 +153,10 @@ In the input menu (the menu bar's input source icon), off unless noted:
 - **用數字鍵選標點** (on by default) — choose a numbered punctuation row
   directly. This option appears only while **標點符號選字** is on and remembers
   your choice when you turn the list off. Zhuyin candidate keys stay the same.
+- **候選視窗風格** — choose the candidate and punctuation panel's visual style
+  and color palette (`系統預設`, `極簡側標`, `知音青黛`, `溫潤宣紙`, `抹茶森林`,
+  `深夜極簡`, `夜幕紫韻`). The choice applies immediately with a brief preview
+  and persists across restarts.
 - **參考畫面上的字** — as a message is started in an empty text field, the
   text above the field in the same window (in a chat, the last messages) is
   read through Accessibility, and its words rank higher: answers repeat them.

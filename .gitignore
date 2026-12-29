@@ -16,6 +16,8 @@
 results/
 
 # Local state
+.agent/
+.agents/
 .venv/
 __pycache__/
 # Builds and their downloads: build/macos/ (ime/macos/build.sh),

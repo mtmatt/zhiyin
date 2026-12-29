@@ -31,6 +31,14 @@ enum Settings {
     static var numberPicksMark: Bool {
         UserDefaults.standard.object(forKey: numberPicksMarkKey) as? Bool ?? true
     }
+    static let panelThemeKey = "PanelTheme"
+    static var panelTheme: PanelTheme {
+        guard let raw = UserDefaults.standard.string(forKey: panelThemeKey),
+              let theme = PanelTheme(rawValue: raw) else {
+            return .system
+        }
+        return theme
+    }
     /// An English word started with Shift goes on through spaces and
     /// punctuation until Enter (a phrase), not only letters and digits.
     static var englishUntilEnter: Bool { UserDefaults.standard.bool(forKey: englishUntilEnterKey) }
@@ -63,7 +71,8 @@ private enum Key {
 /// Lock keys pass straight through (terms typed so are learned from context).
 @objc(ZhiyinInputController)
 final class ZhiyinInputController: IMKInputController {
-    private static let panel = CandidatePanel()
+    private static let panel = CandidatePanel(theme: Settings.panelTheme)
+    static var activePanel: CandidatePanel { panel }
 
     private var symbols: [String] = []
     private var rawKeys: [String] = []  // 1-to-1 raw keystrokes matching `symbols` (preserves Shift casing & _@:)
@@ -81,6 +90,7 @@ final class ZhiyinInputController: IMKInputController {
     private var selected = 0
     // A menu action has no key event. Keep the client that owns the marked text.
     private var pendingMark: (choices: [Punctuation], client: IMKTextInput)?
+    private weak var lastClient: AnyObject?
     private var lastMs: Double = 0
     private var status = ""
     private var serial = 0
@@ -126,6 +136,7 @@ final class ZhiyinInputController: IMKInputController {
         if Settings.punctuationCandidates {
             addToggle("用數字鍵選標點", Settings.numberPicksMark, #selector(toggleNumberPicksMark(_:)))
         }
+        addThemeMenu(to: menu)
         menu.addItem(.separator())
         addScreenItems(to: menu)
         menu.addItem(.separator())
@@ -209,6 +220,61 @@ final class ZhiyinInputController: IMKInputController {
         if !enabled { finishMark() }
     }
 
+    private func addThemeMenu(to menu: NSMenu) {
+        let current = Settings.panelTheme
+        let submenu = NSMenu(title: "候選視窗風格")
+        for theme in PanelTheme.allCases {
+            let item = NSMenuItem(
+                title: theme.displayName,
+                action: #selector(selectPanelTheme(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = theme.rawValue
+            item.state = theme == current ? .on : .off
+            submenu.addItem(item)
+        }
+        let parent = NSMenuItem(title: "候選視窗風格", action: nil, keyEquivalent: "")
+        parent.submenu = submenu
+        menu.addItem(parent)
+    }
+
+    @objc func selectPanelTheme(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem,
+              let raw = item.representedObject as? String,
+              let theme = PanelTheme(rawValue: raw) else { return }
+        UserDefaults.standard.set(theme.rawValue, forKey: Settings.panelThemeKey)
+        Self.panel.applyTheme(theme)
+        if composing, let c = lastClient as? IMKTextInput {
+            showPanel(c)
+        } else if pendingMark != nil {
+            showMarks()
+        } else {
+            previewTheme(theme)
+        }
+    }
+
+    /// Briefly previews a newly chosen candidate panel theme near the caret
+    /// (or mouse pointer) so the user can see the look right away; typing
+    /// cancels it immediately via `endFlash()`.
+    private func previewTheme(_ theme: PanelTheme) {
+        var caret = NSRect.zero
+        if let c = lastClient as? IMKTextInput {
+            _ = c.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
+        }
+        if caret == .zero { caret = NSRect(origin: NSEvent.mouseLocation, size: .zero) }
+        Self.panel.show(
+            page: ["知音", "直覺", "注音", "自然"],
+            selected: 0,
+            footer: "\(theme.displayName)  1/3",
+            caret: caret
+        )
+        Self.flashSerial += 1
+        let mine = Self.flashSerial
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            if Self.flashSerial == mine { Self.panel.hide() }
+        }
+    }
+
     @objc func toggleNumberPicksMark(_ sender: Any?) {
         UserDefaults.standard.set(!Settings.numberPicksMark, forKey: Settings.numberPicksMarkKey)
     }
@@ -261,6 +327,7 @@ final class ZhiyinInputController: IMKInputController {
         var caret = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
         if caret == .zero { caret = NSRect(origin: NSEvent.mouseLocation, size: .zero) }
+        Self.panel.applyTheme(Settings.panelTheme)
         Self.panel.show(page: [], selected: nil, footer: Self.bypass ? "英" : "中", caret: caret)
         Self.flashSerial += 1
         let mine = Self.flashSerial
@@ -285,6 +352,7 @@ final class ZhiyinInputController: IMKInputController {
 
     override func deactivateServer(_ sender: Any!) {
         if let client = sender as? IMKTextInput { finishAll(client) }
+        lastClient = nil
         clear()
         super.deactivateServer(sender)
     }
@@ -295,6 +363,7 @@ final class ZhiyinInputController: IMKInputController {
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event, let client = sender as? IMKTextInput else { return false }
+        lastClient = client as AnyObject
         if event.type == .flagsChanged {
             handleFlags(event, client: client)
             return false
@@ -611,6 +680,7 @@ final class ZhiyinInputController: IMKInputController {
             replacementRange: NSRange(location: NSNotFound, length: 0))
         var caret = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
+        Self.panel.applyTheme(Settings.panelTheme)
         Self.panel.showMarks(marks, selected: selected, caret: caret) { [weak self] index in
             guard let self, let choices = self.pendingMark?.choices, choices.indices.contains(index) else { return }
             self.selected = index
@@ -780,12 +850,10 @@ final class ZhiyinInputController: IMKInputController {
             Self.panel.hide()
             return
         }
-        // While the latest key's ranking is pending, the previous one's page
-        // stays up undimmed (dimming caused per-keystroke flicker), with
-        // nothing highlighted: a pick then takes the new ranking (see commit),
-        // not that page. On a word's first key
-        // there is no page yet, and the panel stays hidden.
-        let fresh = rankedFor == typed
+        // Keep the active candidate steadily highlighted across keystrokes
+        // (no off/on flash while the next ranking is in flight); commit()
+        // still waits for the fresh ranking whenever rankedFor != typed.
+        // On a word's first key there is no page yet, and the panel stays hidden.
         if candidates.isEmpty && status.isEmpty { return }
         let start = (selected / pageSize) * pageSize
         let page = Array(candidates.dropFirst(start).prefix(pageSize))
@@ -796,10 +864,17 @@ final class ZhiyinInputController: IMKInputController {
         }
         var caret = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
+        Self.panel.applyTheme(Settings.panelTheme)
         Self.panel.show(
             page: page,
-            selected: fresh && !candidates.isEmpty ? selected - start : nil,
-            footer: footer, caret: caret)
+            selected: !candidates.isEmpty ? selected - start : nil,
+            footer: footer,
+            caret: caret
+        ) { [weak self] index in
+            guard let self else { return }
+            self.keys.append(index < shiftDigits.count ? shiftDigits[index] : "")
+            self.commit(.onPage(index), client: client, strict: true)
+        }
     }
 
     /// Capture the cursor before marking text. After a commit on this same key,
