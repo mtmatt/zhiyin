@@ -1126,6 +1126,9 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         syncControlsFromConfig()
         refreshPreview()
         window?.center()
+        let cp = NSColorPanel.shared
+        cp.level = .popUpMenu
+        cp.hidesOnDeactivate = false
         window?.orderFrontRegardless()
         window?.makeKey()
     }

@@ -98,9 +98,20 @@ class TestPlanCTonedSingleCharRanking(unittest.TestCase):
                 ("ㄋㄚˋㄧㄤˋ", "那樣"),
                 ("ㄋㄚˋㄍㄜ˙", "那個"),
                 ("ㄓㄜˋㄍㄜˋ", "這個"),
+                ("ㄗㄨㄛˋㄗㄞˋㄋㄚˋㄅㄧㄢˉ", "坐在那邊"),
+                ("ㄧˇㄑㄧㄢˊㄋㄚˋㄧㄤˋ", "以前那樣"),
+                ("ㄐㄧˋㄉㄜˊㄋㄚˋㄕˊ", "記得那時"),
+                ("ㄕㄤˋㄇㄧㄢˋㄋㄚˋㄆㄧㄢˉ", "上面那篇"),
+                ("ㄉㄚˋㄌㄨˋㄋㄚˋㄅㄧㄢˉ", "大陸那邊"),
             ]:
                 ranked, _ = eng.rank(list(syms))
                 self.assertEqual(ranked[0], expected_top1, f"{name} {syms}: {ranked[:6]}")
+
+            # Untoned ㄋㄟ after 在 must stay 內 (never hijacked by 哪=ㄋㄟˇ).
+            eng.set_context("包括台灣在")
+            r_nei, _ = eng.rank(list("ㄋㄟ"))
+            self.assertEqual(r_nei[0], "內", f"{name} 包括台灣在+ㄋㄟ: {r_nei[:6]}")
+            eng.set_context("")
 
             # Polyphone protection: 的 stays behind 第 & 地 on ㄉㄧˋ; 沒 stays behind 末 & 莫 on ㄇㄛˋ.
             r_di, _ = eng.rank(list("ㄉㄧˋ"))

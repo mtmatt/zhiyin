@@ -50,18 +50,34 @@ def load_lexicon(modern_weight=None, domain_weight=None):
                 occ[word] = c * d_weight
     # Key both by the same strings: each file read made its own.
     names = {word: word for word in readings}
-    # Prune archaic 3rd-tone readings (ㄋㄚˇ/ㄋㄟˇ) on multi-character `那`
-    # compounds that already carry the modern Taiwan 4th-tone reading (ㄋㄚˋ/ㄋㄟˋ),
-    # e.g. 那個/那邊/那樣/那時候; otherwise typing explicit 3rd tone (ㄋㄚˇㄍㄜ˙,
-    # ㄋㄚˇㄅㄧㄢˉ, ㄋㄚˇ) falsely matches `那` ahead of `哪`.
+    # Prune/normalize archaic 3rd-tone readings (ㄋㄚˇ/ㄋㄟˇ) on multi-character
+    # `那` compounds (except genuine literary 3rd-tone words 那怕/那怕是/那能/那堪):
+    # - Dual-reading compounds (那個/那邊/那樣/那時候) drop archaic ㄋㄚˇ/ㄋㄟˇ.
+    # - Single-reading PTT compounds that inherited McBopomofo's old 1st reading
+    #   ㄋㄚˇ (記得那時/以前那樣/上面那篇/坐在那邊/大陸那邊) normalize to ㄋㄚˋ/ㄋㄟˋ
+    #   so modern Taiwan 4th-tone typing stays at cost 0 while explicit 3rd-tone
+    #   ㄋㄚˇ prefers 哪.
+    _NA_THIRD_EXCEPTIONS = frozenset(("那怕", "那怕是", "那能", "那堪"))
     for word, rs in list(readings.items()):
-        if len(word) > 1 and "那" in word and len(rs) > 1:
+        if len(word) > 1 and "那" in word and word not in _NA_THIRD_EXCEPTIONS:
             modern_rs = [
                 r for r in rs
                 if not any(ch == "那" and syl in ("ㄋㄚˇ", "ㄋㄟˇ") for ch, syl in zip(word, r))
             ]
-            if modern_rs and len(modern_rs) < len(rs):
-                readings[word] = modern_rs
+            if modern_rs:
+                if len(modern_rs) < len(rs):
+                    readings[word] = modern_rs
+            else:
+                norm_rs = []
+                for r in rs:
+                    nr = tuple(
+                        ("ㄋㄚˋ" if syl == "ㄋㄚˇ" else "ㄋㄟˋ" if syl == "ㄋㄟˇ" else syl)
+                        if ch == "那" else syl
+                        for ch, syl in zip(word, r)
+                    )
+                    if nr not in norm_rs:
+                        norm_rs.append(nr)
+                readings[word] = norm_rs
     return {names.get(word, word): c for word, c in occ.items()}, readings
 
 

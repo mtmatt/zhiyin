@@ -32,9 +32,12 @@ def reading_prior(lexicon, toned):
         total = sum(shares.values())
         if char in tuning.STANDALONE_READINGS:
             alone = {shown(syl) for syl in tuning.STANDALONE_READINGS[char]}
-            if toned:  # the first tone stands in for a neutral one, and 得 is ㄉㄜˊ too
+            if toned:  # the first tone stands in for a neutral one; 得 is ㄉㄜˊ and 哪 is ㄋㄟˇ too
                 alone |= {syl[:-1] + cs.TONE1 for syl in alone if syl.endswith("˙")}
-                alone |= {"ㄉㄜˊ"} if char == "得" else set()
+                if char == "得":
+                    alone |= {"ㄉㄜˊ"}
+                elif char == "哪":
+                    alone |= {"ㄋㄟˇ"}
             other = math.log(tuning.STANDALONE_OTHER_SHARE)
             prior[char] = {syl: 0.0 if syl in alone else other for syl in shares}
         elif total <= 0:
