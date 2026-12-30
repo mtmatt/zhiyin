@@ -1078,12 +1078,30 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
     private let radiusSlider = NSSlider(value: 8, minValue: 0, maxValue: 16, target: nil, action: nil)
     private let radiusLabel = NSTextField(labelWithString: "8 pt")
 
-    private let bgWell = NSColorWell()
-    private let borderWell = NSColorWell()
-    private let selectionWell = NSColorWell()
-    private let selectedTextWell = NSColorWell()
-    private let textWell = NSColorWell()
-    private let mutedWell = NSColorWell()
+    enum ColorSlot: Int, CaseIterable {
+        case background = 0
+        case border
+        case selection
+        case selectedText
+        case text
+        case muted
+
+        var title: String {
+            switch self {
+            case .background: return "背景顏色"
+            case .border: return "邊框顏色"
+            case .selection: return "選取反白"
+            case .selectedText: return "選取文字"
+            case .text: return "候選文字"
+            case .muted: return "快捷鍵／頁碼"
+            }
+        }
+    }
+
+    private var colorSwatches: [ColorSlot: ColorSwatchButton] = [:]
+    private var colorPicker: FloatingColorPickerController?
+    private(set) var activeColorSlot: ColorSlot?
+    var isColorPickerVisible: Bool { colorPicker?.window?.isVisible ?? false }
     private let statusLabel = NSTextField(labelWithString: "")
 
     init(
@@ -1126,15 +1144,12 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         syncControlsFromConfig()
         refreshPreview()
         window?.center()
-        let cp = NSColorPanel.shared
-        cp.level = .popUpMenu
-        cp.hidesOnDeactivate = false
         window?.orderFrontRegardless()
         window?.makeKey()
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSColorPanel.shared.orderOut(nil)
+        closeColorPicker()
     }
 
     private func buildUI(in win: NSWindow) {
@@ -1302,29 +1317,27 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         card.addSubview(innerSep)
         cy += 10
 
-        // 2x3 Color wells grid
-        let wells: [(String, NSColorWell)] = [
-            ("背景顏色", bgWell), ("邊框顏色", borderWell),
-            ("選取反白", selectionWell), ("選取文字", selectedTextWell),
-            ("候選文字", textWell), ("快捷鍵／頁碼", mutedWell),
-        ]
+        // 2x3 interactive color swatches (custom non-activating buttons:
+        // standard NSColorWell calls NSColorPanel.orderFront(nil), which
+        // macOS ignores in LSBackgroundOnly input method processes).
         let colGap: CGFloat = 20
         let colW: CGFloat = floor((cInnerW - colGap) / 2)
-        for (idx, pair) in wells.enumerated() {
+        for (idx, slot) in ColorSlot.allCases.enumerated() {
             let col = idx % 2
             let row = idx / 2
             let x = cPadX + CGFloat(col) * (colW + colGap)
             let wy = cy + CGFloat(row) * 30
-            let lbl = NSTextField(labelWithString: pair.0)
+            let lbl = NSTextField(labelWithString: slot.title)
             lbl.font = .systemFont(ofSize: 12)
             lbl.textColor = .labelColor
             lbl.frame = NSRect(x: x, y: wy + 4, width: colW - 50, height: 16)
             card.addSubview(lbl)
-            let well = pair.1
-            well.frame = NSRect(x: x + colW - 44, y: wy, width: 44, height: 24)
-            well.target = self
-            well.action = #selector(colorChanged(_:))
-            card.addSubview(well)
+            let swatch = ColorSwatchButton(slot: slot)
+            swatch.frame = NSRect(x: x + colW - 44, y: wy, width: 44, height: 24)
+            swatch.target = self
+            swatch.action = #selector(swatchClicked(_:))
+            card.addSubview(swatch)
+            colorSwatches[slot] = swatch
         }
         y += cardH + 8
 
@@ -1374,13 +1387,30 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         radiusSlider.doubleValue = config.cornerRadius
         radiusLabel.stringValue = "\(Int(round(config.cornerRadius))) pt"
 
-        bgWell.color = NSColor.fromHex(config.backgroundColor) ?? .black
-        bgWell.isEnabled = !config.useSystemGlass
-        borderWell.color = NSColor.fromHex(config.borderColor) ?? .gray
-        selectionWell.color = NSColor.fromHex(config.selectionColor) ?? .systemBlue
-        selectedTextWell.color = NSColor.fromHex(config.selectedTextColor) ?? .white
-        textWell.color = NSColor.fromHex(config.textColor) ?? .labelColor
-        mutedWell.color = NSColor.fromHex(config.mutedColor) ?? .secondaryLabelColor
+        syncColorSwatches()
+    }
+
+    private func color(for slot: ColorSlot) -> NSColor {
+        switch slot {
+        case .background: return NSColor.fromHex(config.backgroundColor) ?? .black
+        case .border: return NSColor.fromHex(config.borderColor) ?? .gray
+        case .selection: return NSColor.fromHex(config.selectionColor) ?? .systemBlue
+        case .selectedText: return NSColor.fromHex(config.selectedTextColor) ?? .white
+        case .text: return NSColor.fromHex(config.textColor) ?? .labelColor
+        case .muted: return NSColor.fromHex(config.mutedColor) ?? .secondaryLabelColor
+        }
+    }
+
+    private func syncColorSwatches() {
+        for slot in ColorSlot.allCases {
+            guard let btn = colorSwatches[slot] else { continue }
+            let enabled = slot != .background || !config.useSystemGlass
+            btn.swatchColor = color(for: slot)
+            btn.isEnabled = enabled
+            btn.isActivePicker = enabled && activeColorSlot == slot && isColorPickerVisible
+            btn.toolTip = enabled ? "\(slot.title)：\(btn.swatchColor.srgbHex)（點擊調色）" : "關閉「使用系統毛玻璃背景」後可自訂背景顏色"
+            btn.needsDisplay = true
+        }
     }
 
     private func refreshPreview() {
@@ -1410,6 +1440,13 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         config = theme == .custom ? CustomThemeStore.load() : CustomThemeConfig.fromPreset(theme)
         syncThemeButtons()
         syncControlsFromConfig()
+        if let slot = activeColorSlot, isColorPickerVisible {
+            if slot == .background && config.useSystemGlass {
+                closeColorPicker()
+            } else {
+                colorPicker?.updateColor(color(for: slot), resetOriginal: true)
+            }
+        }
         refreshPreview()
         onSelectTheme(theme)
         statusLabel.stringValue = "已切換為「\(theme.displayName)」"
@@ -1467,25 +1504,68 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         next.cornerRadius = round(radiusSlider.doubleValue)
         next.selectionRadius = min(5, next.cornerRadius)
         alphaSlider.isEnabled = !next.useSystemGlass
-        bgWell.isEnabled = !next.useSystemGlass
+        if next.useSystemGlass && activeColorSlot == .background {
+            closeColorPicker()
+        }
         alphaLabel.stringValue = "\(Int(round(next.backgroundAlpha * 100)))%"
         radiusLabel.stringValue = "\(Int(round(next.cornerRadius))) pt"
         commitCustomConfig(next, message: "已即時儲存至 theme.json")
+        syncColorSwatches()
     }
 
-    @objc private func colorChanged(_ sender: NSColorWell) {
-        let cp = NSColorPanel.shared
-        cp.level = .popUpMenu
-        cp.hidesOnDeactivate = false
-        cp.orderFrontRegardless()
+    @objc private func swatchClicked(_ sender: NSButton) {
+        guard let slot = ColorSlot(rawValue: sender.tag) else { return }
+        if activeColorSlot == slot && isColorPickerVisible {
+            closeColorPicker()
+        } else {
+            openColorPicker(for: slot)
+        }
+    }
+
+    func openColorPicker(for slot: ColorSlot) {
+        if slot == .background && config.useSystemGlass {
+            statusLabel.stringValue = "請先取消勾選「使用系統毛玻璃背景」再調整背景顏色"
+            return
+        }
+        let picker = colorPicker ?? FloatingColorPickerController(
+            onColorChange: { [weak self] pickedSlot, pickedColor in
+                self?.applyPickedColor(pickedColor, for: pickedSlot)
+            },
+            onClose: { [weak self] in
+                self?.activeColorSlot = nil
+                self?.syncColorSwatches()
+            }
+        )
+        colorPicker = picker
+        activeColorSlot = slot
+        picker.present(
+            slot: slot,
+            initialColor: color(for: slot),
+            beside: window
+        )
+        syncColorSwatches()
+    }
+
+    func closeColorPicker() {
+        activeColorSlot = nil
+        colorPicker?.closePicker()
+        NSColorPanel.shared.orderOut(nil)
+        syncColorSwatches()
+    }
+
+    func applyPickedColor(_ newColor: NSColor, for slot: ColorSlot) {
+        let hex = newColor.srgbHex
         var next = config
-        next.backgroundColor = bgWell.color.srgbHex
-        next.borderColor = borderWell.color.srgbHex
-        next.selectionColor = selectionWell.color.srgbHex
-        next.selectedTextColor = selectedTextWell.color.srgbHex
-        next.textColor = textWell.color.srgbHex
-        next.mutedColor = mutedWell.color.srgbHex
-        commitCustomConfig(next, message: "已即時儲存至 theme.json")
+        switch slot {
+        case .background: next.backgroundColor = hex
+        case .border: next.borderColor = hex
+        case .selection: next.selectionColor = hex
+        case .selectedText: next.selectedTextColor = hex
+        case .text: next.textColor = hex
+        case .muted: next.mutedColor = hex
+        }
+        commitCustomConfig(next, message: "已更新\(slot.title)為 \(hex)（已儲存至 theme.json）")
+        syncColorSwatches()
     }
 
     @objc private func exportJSONFile(_ sender: Any?) {
@@ -1540,7 +1620,467 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         if selectedTheme == .custom {
             _ = CustomThemeStore.save(config)
         }
+        closeColorPicker()
         window?.close()
+    }
+}
+
+// MARK: - Non-Activating Color Swatch & Floating Color Picker
+
+/// Rounded color pill button that works reliably inside a `.nonactivatingPanel`
+/// of an `LSBackgroundOnly` input method process.
+private final class ColorSwatchButton: NSButton {
+    let slot: CustomThemeWindowController.ColorSlot
+    var swatchColor: NSColor = .systemBlue
+    var isActivePicker = false
+
+    init(slot: CustomThemeWindowController.ColorSlot) {
+        self.slot = slot
+        super.init(frame: .zero)
+        tag = slot.rawValue
+        isBordered = false
+        title = ""
+    }
+
+    required init?(coder: NSCoder) { fatalError("ColorSwatchButton is created in code") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let outerRect = bounds.insetBy(dx: 1.5, dy: 1.5)
+        let outerRadius = outerRect.height / 2
+        let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: outerRadius, yRadius: outerRadius)
+
+        if isActivePicker {
+            NSColor.controlAccentColor.setStroke()
+            outerPath.lineWidth = 2.0
+            outerPath.stroke()
+        } else {
+            NSColor.separatorColor.withAlphaComponent(isEnabled ? 0.55 : 0.25).setStroke()
+            outerPath.lineWidth = 1.0
+            outerPath.stroke()
+        }
+
+        let fillRect = outerRect.insetBy(dx: 2.5, dy: 2.5)
+        let fillRadius = max(2, fillRect.height / 2)
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: fillRadius, yRadius: fillRadius)
+
+        let alpha: CGFloat = isEnabled ? (isHighlighted ? 0.82 : 1.0) : 0.30
+        swatchColor.withAlphaComponent(alpha).setFill()
+        fillPath.fill()
+
+        NSColor.labelColor.withAlphaComponent(isEnabled ? 0.22 : 0.12).setStroke()
+        fillPath.lineWidth = 0.6
+        fillPath.stroke()
+
+        if !isEnabled {
+            let slash = NSBezierPath()
+            slash.move(to: NSPoint(x: fillRect.minX + 6, y: fillRect.minY + 3))
+            slash.line(to: NSPoint(x: fillRect.maxX - 6, y: fillRect.maxY - 3))
+            slash.lineWidth = 1.25
+            NSColor.secondaryLabelColor.withAlphaComponent(0.75).setStroke()
+            slash.stroke()
+        }
+    }
+}
+
+/// Self-contained floating HSB + Swatch color picker built as a `.nonactivatingPanel`,
+/// avoiding AppKit's `NSColorWell` / `NSColorPanel.orderFront(nil)` failure under
+/// `LSBackgroundOnly = true`, while also exposing the native `NSColorPanel` with
+/// `.nonactivatingPanel` + `orderFrontRegardless()` as an optional button.
+final class FloatingColorPickerController: NSWindowController, NSWindowDelegate {
+    private static let paletteHexes: [String] = [
+        "#FFFFFF", "#FAF6EE", "#EDF3FA", "#94A3B8", "#334155", "#1E293B", "#14161A", "#000000",
+        "#0A84FF", "#286B94", "#102038", "#14B8A6", "#3E7B52", "#D97706", "#E11D48", "#8B5CF6",
+    ]
+
+    private var slot: CustomThemeWindowController.ColorSlot = .selection
+    private var hue: CGFloat = 0.58
+    private var saturation: CGFloat = 0.7
+    private var brightness: CGFloat = 0.8
+    private var originalColor: NSColor = .systemBlue
+    private let onColorChange: (CustomThemeWindowController.ColorSlot, NSColor) -> Void
+    private let onClose: () -> Void
+
+    private let sbCanvas = HSBCanvasView()
+    private let hueBar = HueSliderView()
+    private var presetButtons: [QuickColorChip] = []
+    private let compareChip = ColorCompareChip()
+    private let hexLabel = NSTextField(labelWithString: "#000000")
+
+    init(
+        onColorChange: @escaping (CustomThemeWindowController.ColorSlot, NSColor) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.onColorChange = onColorChange
+        self.onClose = onClose
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 256, height: 296),
+            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "調整顏色"
+        panel.level = .popUpMenu
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+
+        super.init(window: panel)
+        panel.delegate = self
+        buildUI(in: panel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("FloatingColorPickerController is created in code") }
+
+    private var currentColor: NSColor {
+        NSColor(hue: hue, saturation: saturation, brightness: brightness, alpha: 1)
+            .usingColorSpace(.sRGB) ?? .systemBlue
+    }
+
+    private func buildUI(in panel: NSPanel) {
+        let root = FlippedView(frame: panel.contentView?.bounds ?? .zero)
+        root.autoresizingMask = [.width, .height]
+        panel.contentView = root
+
+        let W: CGFloat = 256
+        let pad: CGFloat = 14
+        let innerW = W - 2 * pad
+        var y: CGFloat = 12
+
+        // 1. 2D Saturation x Brightness canvas
+        sbCanvas.frame = NSRect(x: pad, y: y, width: innerW, height: 144)
+        sbCanvas.onChange = { [weak self] s, b in
+            guard let self else { return }
+            self.saturation = s
+            self.brightness = b
+            self.emitCurrentColor()
+        }
+        root.addSubview(sbCanvas)
+        y += 144 + 10
+
+        // 2. Hue rainbow slider bar
+        hueBar.frame = NSRect(x: pad, y: y, width: innerW, height: 16)
+        hueBar.onChange = { [weak self] h in
+            guard let self else { return }
+            self.hue = h
+            self.sbCanvas.hue = h
+            self.sbCanvas.needsDisplay = true
+            self.emitCurrentColor()
+        }
+        root.addSubview(hueBar)
+        y += 16 + 12
+
+        // 3. Curated 2x8 quick-pick palette chips
+        let cols = 8
+        let chipGap: CGFloat = 6
+        let chipSize = floor((innerW - CGFloat(cols - 1) * chipGap) / CGFloat(cols))
+        for (idx, hex) in Self.paletteHexes.enumerated() {
+            let col = idx % cols
+            let row = idx / cols
+            let chip = QuickColorChip(hex: hex, color: NSColor.fromHex(hex) ?? .gray)
+            chip.frame = NSRect(
+                x: pad + CGFloat(col) * (chipSize + chipGap),
+                y: y + CGFloat(row) * (chipSize + chipGap),
+                width: chipSize,
+                height: chipSize
+            )
+            chip.target = self
+            chip.action = #selector(quickChipClicked(_:))
+            root.addSubview(chip)
+            presetButtons.append(chip)
+        }
+        y += 2 * chipSize + chipGap + 12
+
+        // 4. Bottom compare swatch (original | current) + Hex readout + System Color Panel button
+        compareChip.frame = NSRect(x: pad, y: y + 2, width: 44, height: 22)
+        compareChip.target = self
+        compareChip.action = #selector(revertToOriginal(_:))
+        compareChip.toolTip = "左側為原始顏色（點擊還原），右側為目前顏色"
+        root.addSubview(compareChip)
+
+        hexLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        hexLabel.textColor = .labelColor
+        hexLabel.frame = NSRect(x: pad + 52, y: y + 5, width: 72, height: 16)
+        root.addSubview(hexLabel)
+
+        let sysBtn = NSButton(title: "系統調色盤…", target: self, action: #selector(openSystemColorPanel(_:)))
+        sysBtn.bezelStyle = .rounded
+        sysBtn.controlSize = .small
+        sysBtn.frame = NSRect(x: W - pad - 92, y: y + 2, width: 92, height: 22)
+        root.addSubview(sysBtn)
+    }
+
+    func present(slot: CustomThemeWindowController.ColorSlot, initialColor: NSColor, beside parentWindow: NSWindow?) {
+        self.slot = slot
+        window?.title = "調整顏色 — \(slot.title)"
+        updateColor(initialColor, resetOriginal: true)
+
+        if let panel = window, let parent = parentWindow {
+            let pFrame = parent.frame
+            let screen = parent.screen ?? NSScreen.main
+            let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let gap: CGFloat = 10
+            var x = pFrame.maxX + gap
+            if x + panel.frame.width > bounds.maxX {
+                x = max(bounds.minX, pFrame.minX - panel.frame.width - gap)
+            }
+            let y = min(max(bounds.minY, pFrame.maxY - panel.frame.height), bounds.maxY - panel.frame.height)
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+        window?.orderFrontRegardless()
+    }
+
+    func updateColor(_ color: NSColor, resetOriginal: Bool) {
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        if resetOriginal {
+            originalColor = srgb
+        }
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        srgb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        // Preserve existing hue for pure grays/black/white so the hue bar doesn't jump to red.
+        if s > 0.001 && b > 0.001 {
+            hue = h
+        }
+        saturation = s
+        brightness = b
+        syncViews(color: srgb)
+    }
+
+    func closePicker() {
+        let cp = NSColorPanel.shared
+        cp.setTarget(nil)
+        cp.setAction(nil)
+        cp.orderOut(nil)
+        window?.orderOut(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        let cp = NSColorPanel.shared
+        cp.setTarget(nil)
+        cp.setAction(nil)
+        cp.orderOut(nil)
+        onClose()
+    }
+
+    private func syncViews(color: NSColor) {
+        sbCanvas.hue = hue
+        sbCanvas.saturation = saturation
+        sbCanvas.brightness = brightness
+        sbCanvas.needsDisplay = true
+        hueBar.hue = hue
+        hueBar.needsDisplay = true
+        compareChip.originalColor = originalColor
+        compareChip.currentColor = color
+        compareChip.needsDisplay = true
+        hexLabel.stringValue = color.srgbHex
+    }
+
+    private func emitCurrentColor() {
+        let color = currentColor
+        syncViews(color: color)
+        if NSColorPanel.shared.isVisible {
+            NSColorPanel.shared.color = color
+        }
+        onColorChange(slot, color)
+    }
+
+    @objc private func quickChipClicked(_ sender: QuickColorChip) {
+        updateColor(sender.chipColor, resetOriginal: false)
+        if NSColorPanel.shared.isVisible {
+            NSColorPanel.shared.color = sender.chipColor
+        }
+        onColorChange(slot, sender.chipColor)
+    }
+
+    @objc private func revertToOriginal(_ sender: Any?) {
+        updateColor(originalColor, resetOriginal: false)
+        if NSColorPanel.shared.isVisible {
+            NSColorPanel.shared.color = originalColor
+        }
+        onColorChange(slot, originalColor)
+    }
+
+    @objc func openSystemColorPanel(_ sender: Any?) {
+        let cp = NSColorPanel.shared
+        cp.styleMask.insert(.nonactivatingPanel)
+        cp.level = .popUpMenu
+        cp.hidesOnDeactivate = false
+        cp.isContinuous = true
+        cp.showsAlpha = false
+        cp.color = currentColor
+        cp.setTarget(self)
+        cp.setAction(#selector(systemColorPanelChanged(_:)))
+        cp.orderFrontRegardless()
+    }
+
+    @objc private func systemColorPanelChanged(_ sender: NSColorPanel) {
+        let picked = sender.color.usingColorSpace(.sRGB) ?? sender.color
+        updateColor(picked, resetOriginal: false)
+        onColorChange(slot, picked)
+    }
+}
+
+private final class HSBCanvasView: NSView {
+    var hue: CGFloat = 0.58
+    var saturation: CGFloat = 0.7
+    var brightness: CGFloat = 0.8
+    var onChange: ((CGFloat, CGFloat) -> Void)?
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7)
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+
+        let pureHue = NSColor(calibratedHue: hue, saturation: 1, brightness: 1, alpha: 1)
+        NSGradient(starting: .white, ending: pureHue)?.draw(in: bounds, angle: 0)
+        NSGradient(starting: .clear, ending: .black)?.draw(in: bounds, angle: 90)
+
+        let cx = saturation * bounds.width
+        let cy = (1 - brightness) * bounds.height
+        let handle = NSRect(x: cx - 6, y: cy - 6, width: 12, height: 12)
+        NSColor.black.withAlphaComponent(0.55).setStroke()
+        let outerRing = NSBezierPath(ovalIn: handle.insetBy(dx: -0.75, dy: -0.75))
+        outerRing.lineWidth = 1.5
+        outerRing.stroke()
+        NSColor.white.setStroke()
+        let innerRing = NSBezierPath(ovalIn: handle)
+        innerRing.lineWidth = 2.0
+        innerRing.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
+        let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6.5, yRadius: 6.5)
+        border.lineWidth = 0.75
+        border.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) { handlePoint(convert(event.locationInWindow, from: nil)) }
+    override func mouseDragged(with event: NSEvent) { handlePoint(convert(event.locationInWindow, from: nil)) }
+
+    private func handlePoint(_ pt: NSPoint) {
+        let s = min(max(pt.x / max(1, bounds.width), 0), 1)
+        let b = min(max(1 - pt.y / max(1, bounds.height), 0), 1)
+        saturation = s
+        brightness = b
+        needsDisplay = true
+        onChange?(s, b)
+    }
+}
+
+private final class HueSliderView: NSView {
+    var hue: CGFloat = 0.58
+    var onChange: ((CGFloat) -> Void)?
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = bounds.insetBy(dx: 0, dy: 2)
+        let radius = track.height / 2
+        let path = NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+        let stops: [NSColor] = stride(from: 0.0, through: 1.0, by: 1.0 / 6.0).map {
+            NSColor(calibratedHue: CGFloat($0), saturation: 1, brightness: 1, alpha: 1)
+        }
+        NSGradient(colors: stops)?.draw(in: track, angle: 0)
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.separatorColor.withAlphaComponent(0.4).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+
+        let thumbD: CGFloat = 14
+        let usableW = max(1, bounds.width - thumbD)
+        let tx = hue * usableW
+        let thumbRect = NSRect(x: tx, y: floor((bounds.height - thumbD) / 2), width: thumbD, height: thumbD)
+        let thumbColor = NSColor(calibratedHue: hue, saturation: 1, brightness: 1, alpha: 1)
+        thumbColor.setFill()
+        NSBezierPath(ovalIn: thumbRect).fill()
+        NSColor.white.setStroke()
+        let ring = NSBezierPath(ovalIn: thumbRect.insetBy(dx: 1, dy: 1))
+        ring.lineWidth = 2.0
+        ring.stroke()
+        NSColor.black.withAlphaComponent(0.35).setStroke()
+        let outer = NSBezierPath(ovalIn: thumbRect.insetBy(dx: 0.25, dy: 0.25))
+        outer.lineWidth = 0.7
+        outer.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) { handlePoint(convert(event.locationInWindow, from: nil)) }
+    override func mouseDragged(with event: NSEvent) { handlePoint(convert(event.locationInWindow, from: nil)) }
+
+    private func handlePoint(_ pt: NSPoint) {
+        let thumbD: CGFloat = 14
+        let usableW = max(1, bounds.width - thumbD)
+        let h = min(max((pt.x - thumbD / 2) / usableW, 0), 0.9999)
+        hue = h
+        needsDisplay = true
+        onChange?(h)
+    }
+}
+
+private final class QuickColorChip: NSButton {
+    let hex: String
+    let chipColor: NSColor
+
+    init(hex: String, color: NSColor) {
+        self.hex = hex
+        self.chipColor = color
+        super.init(frame: .zero)
+        isBordered = false
+        title = ""
+        toolTip = hex
+    }
+
+    required init?(coder: NSCoder) { fatalError("QuickColorChip is created in code") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        chipColor.withAlphaComponent(isHighlighted ? 0.78 : 1.0).setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(0.24).setStroke()
+        path.lineWidth = 0.7
+        path.stroke()
+    }
+}
+
+private final class ColorCompareChip: NSButton {
+    var originalColor: NSColor = .systemBlue
+    var currentColor: NSColor = .systemBlue
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        title = ""
+    }
+
+    required init?(coder: NSCoder) { fatalError("ColorCompareChip is created in code") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+        originalColor.setFill()
+        NSRect(x: rect.minX, y: rect.minY, width: rect.width / 2, height: rect.height).fill()
+        currentColor.setFill()
+        NSRect(x: rect.midX, y: rect.minY, width: rect.width / 2, height: rect.height).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.labelColor.withAlphaComponent(0.28).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
     }
 }
 

@@ -225,6 +225,29 @@ precondition(editor.importJSON(partialJSON))
 precondition(!editor.importJSON("bad json"))
 precondition(editor.selectedTheme == .custom)
 precondition(editor.config.backgroundColor == "#1A1B26")
+
+// 4. Non-activating floating color picker for LSBackgroundOnly compatibility.
+editor.selectTheme(.system)
+editor.openColorPicker(for: .background)
+precondition(!editor.isColorPickerVisible, "Background color picker should stay blocked while useSystemGlass is enabled")
+
+editor.selectTheme(.zhiyinTeal)
+editor.openColorPicker(for: .selection)
+precondition(editor.isColorPickerVisible, "Floating color picker should open via orderFrontRegardless")
+precondition(editor.activeColorSlot == .selection)
+editor.applyPickedColor(NSColor(srgbRed: 0xE1 / 255.0, green: 0x1D / 255.0, blue: 0x48 / 255.0, alpha: 1), for: .selection)
+precondition(editor.selectedTheme == .custom, "Picking a color should switch active theme to .custom")
+precondition(editor.config.selectionColor == "#E11D48", "Picked color did not update config")
+CustomThemeStore.resetCache()
+precondition(CustomThemeStore.load().selectionColor == "#E11D48", "Picked color did not persist to theme.json")
+
+editor.openColorPicker(for: .background)
+precondition(editor.activeColorSlot == .background)
+editor.applyPickedColor(NSColor(srgbRed: 0x11 / 255.0, green: 0x22 / 255.0, blue: 0x33 / 255.0, alpha: 1), for: .background)
+precondition(editor.config.backgroundColor == "#112233")
+editor.closeColorPicker()
+precondition(!editor.isColorPickerVisible)
+
 panel.hide()
 
 print("OK")
