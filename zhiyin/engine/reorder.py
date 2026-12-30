@@ -151,14 +151,14 @@ def canonicalize_syllables(symbols, lexicon, limit=4):
     # Beam DP over positions 0..n: keep top states ordered by
     # (chunks, reordered_chunks, total_inversions).
     beam_width = 6
-    # State: (chunks, reorders, inversions, groups_tuple)
+    # State: (chunks, reorders, inversions, groups_tuple, reordered_mask_tuple)
     dp = [[] for _ in range(n + 1)]
-    dp[0] = [(0, 0, 0, ())]
+    dp[0] = [(0, 0, 0, (), ())]
     for i in range(n):
         states = dp[i]
         if not states or not edges[i]:
             continue
-        for ch_cnt, reord, invs, groups in states:
+        for ch_cnt, reord, invs, groups, rmask in states:
             for end, canon, is_r, e_inv in edges[i]:
                 n_reord = reord + is_r
                 if n_reord > max_reorders:
@@ -166,7 +166,7 @@ def canonicalize_syllables(symbols, lexicon, limit=4):
                 n_chunks = ch_cnt + 1
                 if n_chunks >= base_chunks:
                     continue
-                dp[end].append((n_chunks, n_reord, invs + e_inv, groups + (canon,)))
+                dp[end].append((n_chunks, n_reord, invs + e_inv, groups + (canon,), rmask + (bool(is_r),)))
         # Prune states at positions ahead? We prune when reaching each j below.
         if i + 1 <= n and len(dp[i + 1]) > beam_width:
             dp[i + 1].sort(key=lambda s: (s[0], s[1], s[2]))
@@ -183,10 +183,10 @@ def canonicalize_syllables(symbols, lexicon, limit=4):
 
     results = []
     seen = set()
-    for ch_cnt, reord, invs, groups in sorted(dp[n], key=lambda s: (s[0], s[1], s[2])):
+    for ch_cnt, reord, invs, groups, rmask in sorted(dp[n], key=lambda s: (s[0], s[1], s[2])):
         if reord >= 1 and ch_cnt < base_chunks and groups not in seen:
             seen.add(groups)
-            results.append((groups, reord, invs))
+            results.append((groups, reord, invs, rmask))
             if len(results) >= limit:
                 break
     return results
@@ -223,7 +223,7 @@ def _cross_boundary_tone_swaps(symbols, lexicon, limit=3):
                     for g in groups
                 ):
                     seen.add(groups)
-                    out.append((groups, 1, 1))
+                    out.append((groups, 1, 1, (False,) * len(groups)))
                     break
             if len(out) >= limit:
                 break
@@ -233,7 +233,7 @@ def _cross_boundary_tone_swaps(symbols, lexicon, limit=3):
 def reorder_variants(symbols, lexicon, limit=4):
     """Top canonical Zhuyin syllable reorderings for `symbols`."""
     variants = canonicalize_syllables(symbols, lexicon, limit=limit)
-    seen = {g for g, _, _ in variants}
+    seen = {g for g, *_ in variants}
     for item in _cross_boundary_tone_swaps(symbols, lexicon, limit=limit):
         if item[0] not in seen:
             seen.add(item[0])
@@ -243,16 +243,39 @@ def reorder_variants(symbols, lexicon, limit=4):
     return variants
 
 
-def _candidates_for_groups(engine, groups):
+def _reordered_positions_spelled(lexicon, word, groups, rmask):
+    """Verify every syllable that required reordering matches a COMPLETE
+    syllable of `word` (never an abbreviated prefix like ㄐㄧ -> 就 ㄐㄧㄡˋ)."""
+    if not any(rmask) or len(word) != len(groups):
+        return True
+    for ch, g, was_reordered in zip(word, groups, rmask):
+        if not was_reordered:
+            continue
+        rs = lexicon.readings.get(ch)
+        if not rs:
+            return False
+        if has_tone(g):
+            if not any(r[0] == g for r in rs):
+                return False
+        else:
+            if not any(toneless(r[0]) == g for r in rs):
+                return False
+    return True
+
+
+def _candidates_for_groups(engine, groups, rmask=None):
     """Collect candidate words or joined phrases matching canonical `groups`."""
     lexicon = engine.lexicon
     found = []
     seen = set()
 
     def add(word):
-        if word not in seen:
-            seen.add(word)
-            found.append(word)
+        if word in seen:
+            return
+        if rmask and not _reordered_positions_spelled(lexicon, word, groups, rmask):
+            return
+        seen.add(word)
+        found.append(word)
 
     # 1. Exact lexicon & learned phrase matches (quality 0 first).
     # For single syllables, take up to SWAP_RESCUE_MAX_CANDS; for multi-char
@@ -343,9 +366,9 @@ def rescue(engine, symbols, ranked, costs):
 
     # Gather candidate -> (best variant_typed, best groups) across variants.
     cand_info = {}
-    for groups, reord, _ in variants:
+    for groups, reord, _, rmask in variants:
         variant_typed = "".join(groups)
-        for word in _candidates_for_groups(engine, groups):
+        for word in _candidates_for_groups(engine, groups, rmask=rmask):
             if word not in cand_info:
                 cand_info[word] = (variant_typed, groups, reord)
             if len(cand_info) >= tuning.SWAP_RESCUE_MAX_CANDS:
@@ -400,10 +423,20 @@ def rescue(engine, symbols, ranked, costs):
         margin = 1.0
 
     # Score every canonical candidate, adding a tiny extra penalty per extra
-    # reordered syllable beyond the first.
+    # reordered syllable beyond the first. Also protect fluent long cost-0
+    # sentences (len >= 4, avg LM logp > -4.8 nats/char) from being hijacked
+    # purely because a shorter candidate saves sequence-length log-prob.
+    first_fluent_long = (
+        first_cost == 0
+        and first_is_cjk
+        and len(first) >= 4
+        and (first_lm / len(first)) > -4.8
+    )
     scored = []
     for word, (v_typed, groups, reord) in cand_info.items():
         if word == first:
+            continue
+        if first_fluent_long and len(word) < len(first):
             continue
         sc = _score_candidate(engine, word, v_typed, logps[word], fusion)
         extra_pen = 0.5 * max(0, reord - 1)

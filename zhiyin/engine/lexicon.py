@@ -50,6 +50,18 @@ def load_lexicon(modern_weight=None, domain_weight=None):
                 occ[word] = c * d_weight
     # Key both by the same strings: each file read made its own.
     names = {word: word for word in readings}
+    # Prune archaic 3rd-tone readings (ㄋㄚˇ/ㄋㄟˇ) on multi-character `那`
+    # compounds that already carry the modern Taiwan 4th-tone reading (ㄋㄚˋ/ㄋㄟˋ),
+    # e.g. 那個/那邊/那樣/那時候; otherwise typing explicit 3rd tone (ㄋㄚˇㄍㄜ˙,
+    # ㄋㄚˇㄅㄧㄢˉ, ㄋㄚˇ) falsely matches `那` ahead of `哪`.
+    for word, rs in list(readings.items()):
+        if len(word) > 1 and "那" in word and len(rs) > 1:
+            modern_rs = [
+                r for r in rs
+                if not any(ch == "那" and syl in ("ㄋㄚˇ", "ㄋㄟˇ") for ch, syl in zip(word, r))
+            ]
+            if modern_rs and len(modern_rs) < len(rs):
+                readings[word] = modern_rs
     return {names.get(word, word): c for word, c in occ.items()}, readings
 
 
@@ -160,6 +172,14 @@ class Lexicon:
                 frequent = self.occ.get(char, 0) >= tuning.LM_CHAR_SHARE * commonest[syl] > 0
                 if frequent and self.reading_in_use(char, syl):
                     self.joinable.add((char, syl))
+        # Every non-empty ordered subsequence of a legal toneless Mandarin
+        # syllable (~484 strings), so segmentations() never wastes splits on
+        # impossible combinations like ㄗㄧ, ㄍㄧ, ㄓㄧ, ㄐㄨ.
+        self.syllable_subseqs = set()
+        for syl in self.syllables:
+            n = len(syl)
+            for mask in range(1, 1 << n):
+                self.syllable_subseqs.add("".join(syl[i] for i in range(n) if mask & (1 << i)))
 
     # ------------------------------------------------------------ readings
 
@@ -331,6 +351,29 @@ class Lexicon:
                 toneless(g)[0] == syl[0] and cs.is_subsequence(toneless(g), toneless(syl))
                 for g, syl in zip(groups, reading)
             ):
+                return True
+        return False
+
+    def reads_as_toned(self, groups, word):
+        """Like reads_as(), but when a group carries an explicit tone mark it
+        must match the word's own reading's tone — except for neutral-tone
+        syllables (˙, often typed in base tone like 這個 ㄓㄜˋㄍㄜˋ) and
+        一/不 tone sandhi."""
+        for reading in self.readings.get(word, ()):
+            if len(reading) != len(groups):
+                continue
+            ok = True
+            for ch, g, syl in zip(word, groups, reading):
+                tg = toneless(g)
+                ts = toneless(syl)
+                if not (tg[0] == ts[0] and cs.is_subsequence(tg, ts)):
+                    ok = False
+                    break
+                if len(g) > len(tg) and not syl.endswith("˙") and ch not in ("一", "不"):
+                    if g[-1] != syl[-1]:
+                        ok = False
+                        break
+            if ok:
                 return True
         return False
 

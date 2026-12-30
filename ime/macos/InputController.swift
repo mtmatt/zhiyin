@@ -72,6 +72,7 @@ private enum Key {
 @objc(ZhiyinInputController)
 final class ZhiyinInputController: IMKInputController {
     private static let panel = CandidatePanel(theme: Settings.panelTheme)
+    private static var customThemeEditor: CustomThemeWindowController?
     static var activePanel: CandidatePanel { panel }
 
     private var symbols: [String] = []
@@ -220,58 +221,31 @@ final class ZhiyinInputController: IMKInputController {
         if !enabled { finishMark() }
     }
 
+    /// Top-level menu item for candidate panel themes: macOS InputMethodKit
+    /// (`TextInputMenuAgent`) does not reliably dispatch actions from submenu
+    /// items, so theme selection and custom editing live in a top-level item
+    /// opening the live-preview Theme Picker window.
     private func addThemeMenu(to menu: NSMenu) {
         let current = Settings.panelTheme
-        let submenu = NSMenu(title: "候選視窗風格")
-        for theme in PanelTheme.allCases {
-            let item = NSMenuItem(
-                title: theme.displayName,
-                action: #selector(selectPanelTheme(_:)),
-                keyEquivalent: ""
-            )
-            item.representedObject = theme.rawValue
-            item.state = theme == current ? .on : .off
-            submenu.addItem(item)
-        }
-        let parent = NSMenuItem(title: "候選視窗風格", action: nil, keyEquivalent: "")
-        parent.submenu = submenu
-        menu.addItem(parent)
-    }
-
-    @objc func selectPanelTheme(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem,
-              let raw = item.representedObject as? String,
-              let theme = PanelTheme(rawValue: raw) else { return }
-        UserDefaults.standard.set(theme.rawValue, forKey: Settings.panelThemeKey)
-        Self.panel.applyTheme(theme)
-        if composing, let c = lastClient as? IMKTextInput {
-            showPanel(c)
-        } else if pendingMark != nil {
-            showMarks()
-        } else {
-            previewTheme(theme)
-        }
-    }
-
-    /// Briefly previews a newly chosen candidate panel theme near the caret
-    /// (or mouse pointer) so the user can see the look right away; typing
-    /// cancels it immediately via `endFlash()`.
-    private func previewTheme(_ theme: PanelTheme) {
-        var caret = NSRect.zero
-        if let c = lastClient as? IMKTextInput {
-            _ = c.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
-        }
-        if caret == .zero { caret = NSRect(origin: NSEvent.mouseLocation, size: .zero) }
-        Self.panel.show(
-            page: ["知音", "直覺", "注音", "自然"],
-            selected: 0,
-            footer: "\(theme.displayName)  1/3",
-            caret: caret
+        let item = NSMenuItem(
+            title: "候選視窗風格（\(current.displayName)）…",
+            action: #selector(openCustomThemeEditor(_:)),
+            keyEquivalent: ""
         )
-        Self.flashSerial += 1
-        let mine = Self.flashSerial
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-            if Self.flashSerial == mine { Self.panel.hide() }
+        menu.addItem(item)
+    }
+
+    @objc func openCustomThemeEditor(_ sender: Any?) {
+        DispatchQueue.main.async {
+            let editor = Self.customThemeEditor ?? CustomThemeWindowController(
+                initialTheme: Settings.panelTheme,
+                initialConfig: CustomThemeStore.load()
+            ) { theme in
+                UserDefaults.standard.set(theme.rawValue, forKey: Settings.panelThemeKey)
+                Self.panel.applyTheme(theme, force: true)
+            }
+            Self.customThemeEditor = editor
+            editor.showEditor(currentTheme: Settings.panelTheme)
         }
     }
 

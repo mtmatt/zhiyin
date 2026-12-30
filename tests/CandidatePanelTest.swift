@@ -127,41 +127,104 @@ precondition(panel.lastSelected == 0)
 press("\u{1b}", code: 53)  // Esc
 precondition(!panel.isVisible)
 
-// 2. Theme menu exposes every PanelTheme, persists selection, and renders cleanly.
+// 2. Top-level theme menu entry (no submenu: IMK does not dispatch submenu items)
+//    + Theme Picker window switching every PanelTheme and checking layout frames.
 precondition(Settings.panelTheme == .system)
-guard let themeMenuItem = controller.menu().item(withTitle: "候選視窗風格"),
-      let submenu = themeMenuItem.submenu else {
-    fatalError("Missing 候選視窗風格 submenu")
+guard let themeMenuItem = controller.menu().item(withTitle: "候選視窗風格（系統預設）…"),
+      themeMenuItem.submenu == nil,
+      let themeAction = themeMenuItem.action else {
+    fatalError("Missing top-level 候選視窗風格 menu item")
 }
-precondition(submenu.items.count == PanelTheme.allCases.count)
-precondition(submenu.item(withTitle: PanelTheme.system.displayName)?.state == .on)
+// Dispatch via real IMK NSDictionary sender.
+let imkSender: NSDictionary = [
+    kIMKCommandMenuItemName as String: themeMenuItem,
+    kIMKCommandClientName as String: doc,
+]
+precondition(NSApp.sendAction(themeAction, to: controller, from: imkSender))
+
+let editor = CustomThemeWindowController(
+    initialTheme: Settings.panelTheme,
+    initialConfig: CustomThemeStore.load()
+) { theme in
+    UserDefaults.standard.set(theme.rawValue, forKey: Settings.panelThemeKey)
+    panel.applyTheme(theme, force: true)
+}
 
 for theme in PanelTheme.allCases {
-    guard let item = controller.menu().item(withTitle: "候選視窗風格")?.submenu?
-            .item(withTitle: theme.displayName),
-          let action = item.action else {
-        fatalError("Missing menu item for theme \(theme)")
-    }
-    precondition(NSApp.sendAction(action, to: controller, from: item))
+    editor.selectTheme(theme)
     precondition(Settings.panelTheme == theme, "Settings did not persist \(theme)")
     precondition(panel.theme == theme, "Panel did not apply \(theme)")
     precondition(
-        controller.menu().item(withTitle: "候選視窗風格")?.submenu?
-            .item(withTitle: theme.displayName)?.state == .on
+        controller.menu().item(withTitle: "候選視窗風格（\(theme.displayName)）…") != nil,
+        "Menu title did not reflect active theme \(theme)"
     )
-    // Exercise both candidate list and punctuation list rendering under every theme.
+    // Exercise both candidate list and punctuation list rendering under every theme,
+    // including wide -> narrow -> wide transitions to verify zero autoresizing drift.
+    let caret = NSRect(x: 280, y: 500, width: 1, height: 20)
     panel.show(
-        page: ["知音", "直覺", "注音", "自然"],
+        page: ["視覺效果", "是決心高", "視覺小鬼", "視覺性高"],
+        selected: 0,
+        footer: "1/21",
+        caret: caret
+    )
+    precondition(panel.layoutFramesMatch, "Wide panel frame mismatch under \(theme)")
+    panel.show(
+        page: ["嗎", "嘛", "沒", "麼"],
+        selected: 0,
+        footer: "1/100",
+        caret: caret
+    )
+    precondition(panel.layoutFramesMatch, "Narrow panel frame mismatch under \(theme)")
+    panel.show(
+        page: ["視覺效果測試長詞", "直覺", "注音", "自然"],
         selected: 0,
         footer: "1/3",
-        caret: NSRect(x: 280, y: 500, width: 1, height: 20)
+        caret: caret
     )
+    precondition(panel.layoutFramesMatch, "Re-expanded panel frame mismatch under \(theme)")
     panel.showMarks(
         Punctuation.candidates(for: "，"),
         selected: 0,
-        caret: NSRect(x: 280, y: 500, width: 1, height: 20)
+        caret: caret
     ) { _ in }
+    precondition(panel.layoutFramesMatch, "Punctuation panel frame mismatch under \(theme)")
 }
+
+// 3. Custom theme JSON persistence, partial JSON defaults, external hot-reload, and JSON import.
+CustomThemeStore.resetCache()
+let partialJSON = ##"{"backgroundColor": "#1A1B26", "selectionColor": "#7AA2F7", "selectionStyle": "accentBar"}"##
+guard let partial = CustomThemeStore.decodeJSONString(partialJSON) else {
+    fatalError("Failed to decode partial custom theme JSON")
+}
+precondition(partial.backgroundColor == "#1A1B26")
+precondition(partial.selectionColor == "#7AA2F7")
+precondition(partial.selectionStyle == .accentBar)
+precondition(partial.cornerRadius == CustomThemeConfig.default.cornerRadius)
+precondition(CustomThemeStore.decodeJSONString("{not valid json}") == nil)
+
+precondition(CustomThemeStore.save(partial))
+CustomThemeStore.resetCache()
+let loaded = CustomThemeStore.load()
+precondition(loaded == partial, "Saved and reloaded CustomThemeConfig mismatch")
+precondition(FileManager.default.fileExists(atPath: CustomThemeStore.filePath))
+
+// Simulate external edit to theme.json and verify hot-reload.
+var externallyEdited = partial
+externallyEdited.selectionColor = "#FF6B6B"
+externallyEdited.selectionStyle = .pill
+let editedData = try! CustomThemeStore.encodeJSONData(externallyEdited)
+try! editedData.write(to: URL(fileURLWithPath: CustomThemeStore.filePath), options: .atomic)
+try! FileManager.default.setAttributes(
+    [.modificationDate: Date().addingTimeInterval(2)],
+    ofItemAtPath: CustomThemeStore.filePath
+)
+panel.applyTheme(.custom)
+precondition(CustomThemeStore.load().selectionColor == "#FF6B6B")
+
+precondition(editor.importJSON(partialJSON))
+precondition(!editor.importJSON("bad json"))
+precondition(editor.selectedTheme == .custom)
+precondition(editor.config.backgroundColor == "#1A1B26")
 panel.hide()
 
 print("OK")

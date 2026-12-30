@@ -51,6 +51,8 @@ class TestMixedHelpers(unittest.TestCase):
 class TestMixedEngineNoLM(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not os.path.isfile(os.path.join(eg.LEXICON, "phrase.occ")):
+            raise unittest.SkipTest("McBopomofo lexicon not present")
         cls.personal = eg.PersonalModel(os.devnull + ".none")
         cls.eng = eg.Engine(cls.personal, use_lm=False)
 

@@ -27,6 +27,8 @@ from engine.reorder import canonicalize_syllables, reorder_variants  # noqa: E40
 class TestCanonicalizeSyllables(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not os.path.isfile(os.path.join(eg.LEXICON, "phrase.occ")):
+            raise unittest.SkipTest("McBopomofo lexicon not present")
         cls.tmpdir = tempfile.TemporaryDirectory()
         pers = eg.PersonalModel(os.path.join(cls.tmpdir.name, "model.json"))
         cls.lexicon = eg.lexicon.Lexicon(pers)
@@ -52,7 +54,7 @@ class TestCanonicalizeSyllables(unittest.TestCase):
         ]
         for syms, expected in cases:
             with self.subTest(syms=syms):
-                found = [groups for groups, _, _ in canonicalize_syllables(list(syms), self.lexicon)]
+                found = [groups for groups, *_ in canonicalize_syllables(list(syms), self.lexicon)]
                 self.assertIn(expected, found, f"{syms} -> {found}")
 
     def test_cross_boundary_tone_swaps(self):
@@ -63,7 +65,7 @@ class TestCanonicalizeSyllables(unittest.TestCase):
         ]
         for syms, expected in cases:
             with self.subTest(syms=syms):
-                found = [groups for groups, _, _ in reorder_variants(list(syms), self.lexicon)]
+                found = [groups for groups, *_ in reorder_variants(list(syms), self.lexicon)]
                 self.assertIn(expected, found, f"{syms} -> {found}")
 
     def test_clean_inputs_produce_no_reorders(self):
@@ -155,6 +157,8 @@ class TestZhuyinReorderRescue(unittest.TestCase):
             ("ㄉㄧ", {"第", "地", "第一"}),
             ("ㄓㄠㄉ", {"找到"}),
             ("ㄌㄧㄠˇㄐ", {"了解"}),
+            ("ㄒㄧㄢㄗㄧㄥㄍㄧㄐㄅㄨㄏㄨㄟㄕㄢ", {"現在應該已經不會閃"}),
+            ("ㄒㄧㄢㄗㄧㄥㄍㄧㄐㄅㄨㄏㄨㄟㄕㄢˇ", {"現在應該已經不會閃"}),
         ]
         for syms, allowed in cases:
             with self.subTest(syms=syms):

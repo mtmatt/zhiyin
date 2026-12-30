@@ -35,7 +35,11 @@ class CandidateSearch:
         self.symbols = symbols
         self.raw_keys = raw_keys if raw_keys is not None else symbols_to_raw_keys(symbols)
         self.typed = "".join(symbols)
-        self.splits = segmentations(symbols) if all(s in KEY_OF for s in symbols) else []
+        self.splits = (
+            segmentations(symbols, valid_groups=self.lexicon.syllable_subseqs)
+            if all(s in KEY_OF for s in symbols)
+            else []
+        )
         # Keys that no split reads as whole syllables throughout: an
         # abbreviation, or a syllable typed in full but not finished yet.
         # With the n-gram, they get the wider searches (LM_BEAM_ABBREVIATED,
@@ -53,8 +57,11 @@ class CandidateSearch:
         self._add_joins()
         if engine.swaps and not self._english_phrase and all(s in KEY_OF for s in self.symbols):
             self._add_swapped()
-        if engine.fusion is not None and not has_tone(symbols) and not (self._english_phrase and len(symbols) >= 8):
-            self._add_lattice_texts(engine.fusion)
+        if engine.fusion is not None and not (self._english_phrase and len(symbols) >= 8):
+            if not has_tone(symbols):
+                self._add_lattice_texts(engine.fusion)
+            elif (not self.costs or self.abbreviated) and engine.fusion.prefix_lattice is not None:
+                self._add_toned_prefix_lattice_texts(engine.fusion)
         self._add_english(spelled_word)
         self._add_copied()
         self._add_v03_copy_spans()
@@ -123,7 +130,7 @@ class CandidateSearch:
                 # 會 read ㄎㄨㄞˋ, for ㄅㄨㄎ) is not that word as typed: one
                 # tier down. Unless only the tones differ (這個 is ㄓㄜˋ ㄍㄜ˙
                 # in the lexicon; ㄓㄍㄜˋ means it all the same).
-                if text in self.lexicon.readings and not self.lexicon.reads_as(groups, text):
+                if text in self.lexicon.readings and not self.lexicon.reads_as_toned(groups, text):
                     quality += 1
                 self._offer(text, split_cost + quality, pieces)
 
@@ -165,7 +172,7 @@ class CandidateSearch:
             for groups, split_cost in segmentations(swapped):
                 for word, quality, _ in self.lexicon.match(groups):
                     self._offer(word, split_cost + quality + tuning.SWAP_COST)
-        for groups, _, _ in reorder_variants(symbols, self.lexicon):
+        for groups, _, _, _ in reorder_variants(symbols, self.lexicon):
             for word, quality, _ in self.lexicon.match(groups):
                 self._offer(word, quality + tuning.SWAP_COST)
 
@@ -198,6 +205,23 @@ class CandidateSearch:
         for _, text in fusion.prefix_lattice.nbest(self.typed, k):
             if len(text) >= 2:
                 self._offer_lattice_text(fusion, text)
+
+    def _add_toned_prefix_lattice_texts(self, fusion):
+        """When the user types an abbreviated/mixed sentence and adds one or
+        more tone marks (e.g. ㄒㄧㄢㄗㄧㄥㄍㄧㄐㄅㄨㄏㄨㄟㄕㄢˇ), query the
+        toneless prefix lattice and keep only candidates whose readings honor
+        every typed tone mark."""
+        plain = toneless(self.typed)
+        k = tuning.PREFIX_NBEST if self.abbreviated else tuning.PREFIX_NBEST_SPELLED
+        if not plain or k <= 0:
+            return
+        for _, text in fusion.prefix_lattice.nbest(plain, k):
+            if len(text) < 2 or text in self.costs:
+                continue
+            al = fusion.typing.alignment(text, self.typed)
+            if al is not None and al.part == 0:
+                pieces = None if self.lexicon.readings_of(text) else self.lexicon.cut(text)
+                self._offer(text, 0, pieces)
 
     def _offer_lattice_text(self, fusion, text):
         """A text of abbreviated keys. Its characters may be read in any

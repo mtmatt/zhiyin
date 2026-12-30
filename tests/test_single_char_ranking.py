@@ -78,9 +78,29 @@ class TestPlanCTonedSingleCharRanking(unittest.TestCase):
                 ("ㄅㄚˋ", "爸"),
                 ("ㄏㄠˇ", "好"),
                 ("ㄉㄨㄟˋ", "對"),
+                ("ㄋㄚˇ", "哪"),
+                ("ㄋㄚˋ", "那"),
+                ("ㄋㄟˇ", "哪"),
+                ("ㄋㄟˋ", "內"),
             ]:
                 ranked, _ = eng.rank(list(syl))
                 self.assertEqual(ranked[0], expected_top1, f"{name} {syl}: {ranked[:6]}")
+
+            # Explicit 3rd-tone 哪 compounds must never lose to archaic 3rd-tone 那
+            # readings in McBopomofo, while habitual neutral-tone base tones stay intact.
+            for syms, expected_top1 in [
+                ("ㄋㄚˇㄅㄧㄢˉ", "哪邊"),
+                ("ㄋㄚˇㄧㄤˋ", "哪樣"),
+                ("ㄋㄚˇㄍㄜ˙", "哪個"),
+                ("ㄋㄚˇㄒㄧㄝˉ", "哪些"),
+                ("ㄋㄚˇㄕˊㄏㄡˋ", "哪時候"),
+                ("ㄋㄚˋㄅㄧㄢˉ", "那邊"),
+                ("ㄋㄚˋㄧㄤˋ", "那樣"),
+                ("ㄋㄚˋㄍㄜ˙", "那個"),
+                ("ㄓㄜˋㄍㄜˋ", "這個"),
+            ]:
+                ranked, _ = eng.rank(list(syms))
+                self.assertEqual(ranked[0], expected_top1, f"{name} {syms}: {ranked[:6]}")
 
             # Polyphone protection: 的 stays behind 第 & 地 on ㄉㄧˋ; 沒 stays behind 末 & 莫 on ㄇㄛˋ.
             r_di, _ = eng.rank(list("ㄉㄧˋ"))

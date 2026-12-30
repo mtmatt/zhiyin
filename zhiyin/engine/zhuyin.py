@@ -33,12 +33,15 @@ def has_tone(symbols):
     return any(sym in TONE_SYMBOLS for sym in symbols)
 
 
-def segmentations(symbols, limit=256):
+def segmentations(symbols, limit=256, valid_groups=None):
     """Ways to split typed symbols into per-character groups, with their cost.
 
     A symbol joins the current group only if it comes later in a syllable than
     the group's last symbol (initial < medial < final < tone); a tone mark
-    never starts a group. ㄨㄛˇㄇ → (ㄨㄛˇ, ㄇ) or (ㄨ, ㄛˇ, ㄇ).
+    never starts a group. ㄨㄛˇㄇ → (ㄨㄛˇ, ㄇ) or (ㄨ, ㄛˇ, ㄇ). When
+    `valid_groups` (set of legal toneless syllable subsequences) is provided,
+    impossible Mandarin combinations (such as ㄗㄧ, ㄍㄧ, ㄓㄧ, ㄐㄨ) never
+    join into a single group.
 
     When a tone was typed (the user is spelling syllables out), the cost
     counts the symbols that could have joined the previous group but start a
@@ -64,6 +67,9 @@ def segmentations(symbols, limit=256):
             return
         sym = symbols[i]
         can_join = bool(groups) and category(sym) > category(groups[-1][-1])
+        if can_join and valid_groups is not None and category(sym) != 3:
+            if (groups[-1] + sym) not in valid_groups:
+                can_join = False
         if can_join:
             walk(i + 1, groups[:-1] + [groups[-1] + sym], cost)
         if category(sym) != 3:
