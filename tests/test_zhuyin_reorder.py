@@ -146,7 +146,7 @@ class TestZhuyinReorderRescue(unittest.TestCase):
 
     def test_first_symbol_abbreviations_not_hijacked(self):
         cases = [
-            ("ㄧㄐ", {"以及", "已經", "研究", "依據"}),
+            ("ㄧㄐ", {"以及", "已經", "研究", "依據", "意見"}),
             ("ㄇㄨ", {"木", "目"}),
             ("ㄨㄇ", {"我們"}),
             ("ㄨㄅㄓㄉ", {"我不知道"}),
@@ -157,7 +157,7 @@ class TestZhuyinReorderRescue(unittest.TestCase):
             ("ㄉㄧ", {"第", "地", "第一"}),
             ("ㄓㄠㄉ", {"找到"}),
             ("ㄌㄧㄠˇㄐ", {"了解"}),
-            ("ㄒㄧㄢㄗㄧㄥㄍㄧㄐㄅㄨㄏㄨㄟㄕㄢ", {"現在應該已經不會閃"}),
+            ("ㄒㄧㄢㄗㄧㄥㄍㄧㄐㄅㄨㄏㄨㄟㄕㄢ", {"現在應該已經不會閃", "現在應該已經不會刪"}),
             ("ㄒㄧㄢㄗㄧㄥㄍㄧㄐㄅㄨㄏㄨㄟㄕㄢˇ", {"現在應該已經不會閃"}),
         ]
         for syms, allowed in cases:

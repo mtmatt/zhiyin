@@ -297,18 +297,20 @@ class Ranking:
         if len(singles) < 2:
             return ranked
 
+        # Capture exact original non-personal `_word_logp` slots BEFORE applying
+        # temporary `_commit_bonus`, so slots remain on the exact same scale as
+        # `outside_ceil` and `ranked[top_n:]` (guaranteeing min(slots) >= outside_ceil
+        # and zero `#8 < #9` cross-page slot inversions).
+        slots = sorted(
+            (self._word_logp(w, bounds=False) for w in singles),
+            reverse=True,
+        )
+
         saved_cm = dict(self._commit_bonus)
         try:
             if use_commit:
                 for sw, sclp in self.scores._commit.items():
                     self._commit_bonus[sw] = cw * float(sclp)
-
-            # Capture exact original non-personal `_word_logp` slots (with commit
-            # active when `use_commit`), sorted descending.
-            slots = sorted(
-                (self._word_logp(w, bounds=False) for w in singles),
-                reverse=True,
-            )
 
             w_lm = getattr(tuning, "SINGLE_CHAR_LM_WEIGHT", 0.20)
             w_occ = getattr(tuning, "SINGLE_CHAR_OCC_WEIGHT", 0.80)

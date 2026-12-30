@@ -94,7 +94,7 @@ FULL_CHAR_BONUS = 0.50
 
 SWAP_COST = 1  # extra cost of a candidate found by swapping two adjacent keys
 SWAP_RESCUE_PENALTY = 4.0  # nats margin a reordered candidate must beat a cost-0 non-lexicon top-1 by
-SWAP_RESCUE_GATE_OCC = 50  # skip swap rescue when cost-0 top-1 is already a lexicon word >= this count
+SWAP_RESCUE_GATE_OCC = 200  # skip swap rescue when cost-0 top-1 is already a lexicon word >= this count
 SWAP_RESCUE_MAX_CANDS = 16  # cap on reordered candidates scored by the LM
 SWAP_MAX_REORDERS = 3  # max reordered syllables within one composition
 FUZZY_PENALTY = 4.0     # nats penalty: fuzzy candidate must be >e^4 (~55x) likelier in LM
@@ -376,10 +376,10 @@ V03_RANKING = True
 V03_RERANK_TOP = 8
 V03_LGBM_WEIGHT = 0.08
 # Cold-start quadratic personal unigram term (`V03_UNI_COLD_BONUS * uni_rate^2` in nats).
-# Strictly monotone in uni_rate: contributes < 0.0005 nats in steady-state personal models
-# (uni_rate <= 0.03, zero drift on personal_1000) while adding +0.50 nats at uni_rate = 1.0
-# so 5x empty-context commits lift 2-key #4 candidates to #1 on sharper Zhiyin-2 logits.
-V03_UNI_COLD_BONUS = 0.50
+# Strictly monotone in uni_rate: contributes < 0.002 nats in steady-state personal models
+# (uni_rate <= 0.03, zero drift on personal_1000) while adding +1.70 nats at uni_rate = 1.0
+# so 5x empty-context commits lift 2-key #4 candidates to #1 on sharper Zhiyin-2.1 logits.
+V03_UNI_COLD_BONUS = 1.70
 
 # Context-aware default gender-neutral pronoun preference: prefer 他 over 她 and
 # 你 over 妳 when neither context nor PersonalModel indicates 她/妳.
