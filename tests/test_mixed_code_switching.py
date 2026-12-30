@@ -202,6 +202,25 @@ class TestMixedWithRealLM(unittest.TestCase):
         ranked6, _ = self.eng.rank(_keys_to_symbols(raw6), raw_keys=raw6)
         self.assertEqual(ranked6[0], "你還可以修一下這個 bug", ranked6[:5])
 
+        # 6. Regression guard: trailing Space (`ˉ`) typed right after a tone mark
+        #    before starting an English word (e.g. `ㄋㄧㄅㄨㄏㄨㄟㄓˇㄨㄤˋˉ` or `ㄐㄧㄣˉㄊㄧㄢˉˉ`)
+        #    must stay populated instead of returning [] and dumping raw Zhuyin!
+        self.eng.set_context("「畢竟，")
+        raw7_pre = "su1jcjo53j;4 "
+        ranked7_pre, _ = self.eng.rank(_keys_to_symbols(raw7_pre), raw_keys=raw7_pre)
+        self.assertTrue(ranked7_pre, "trailing space after tone must not yield empty candidates")
+        self.assertEqual(ranked7_pre[0], "你不會指望", ranked7_pre[:5])
+
+        raw7_full = "su1jcjo53j;4 Anthropic"
+        ranked7_full, _ = self.eng.rank(_keys_to_symbols(raw7_full), raw_keys=raw7_full)
+        self.assertEqual(ranked7_full[0], "你不會指望 Anthropic", ranked7_full[:5])
+
+        self.eng.set_context("")
+        raw8 = "rup wu0  "
+        ranked8, _ = self.eng.rank(_keys_to_symbols(raw8), raw_keys=raw8)
+        self.assertTrue(ranked8)
+        self.assertEqual(ranked8[0], "今天", ranked8[:5])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,7 @@
 """The Engine: owns one of each part and passes changes between them."""
 
+from collision_stats import TONE1
+
 from . import ngram, ranking, tuning
 from .backend import load_lm
 from .candidates import CandidateSearch
@@ -13,6 +15,24 @@ from .paths import LM_ID, MESSAGES
 from .precompute import Precomputer
 from .session import Session
 from .v03_ranker import V03Ranker
+from .zhuyin import category
+
+
+def _strip_trailing_space_delimiter(symbols, raw_keys=None):
+    """Strip a trailing Space (`ˉ`) immediately after a tone mark (e.g.
+    `ㄋㄧㄅㄨㄏㄨㄟㄓˇㄨㄤˋˉ`, `ㄐㄧㄣˉㄊㄧㄢˉˉ`). A tone cannot follow a tone
+    in Mandarin, so the trailing `ˉ` is unambiguously a space delimiter typed
+    before an English word or before committing/switching; stripping it keeps
+    the Chinese candidates populated instead of flashing empty or dumping raw
+    Zhuyin on commit."""
+    if len(symbols) >= 2 and symbols[-1] == TONE1 and category(symbols[-2]) == 3:
+        n = len(symbols)
+        while n >= 2 and symbols[n - 1] == TONE1 and category(symbols[n - 2]) == 3:
+            n -= 1
+        symbols = symbols[:n]
+        if raw_keys is not None and len(raw_keys) >= n:
+            raw_keys = raw_keys[:n]
+    return symbols, raw_keys
 
 
 class Engine:
@@ -96,10 +116,12 @@ class Engine:
     def rank(self, symbols, raw_keys=None):
         """Ranked candidates for the typed symbols (a list), and timings in ms:
         {'total', 'lm', 'scored'}."""
+        symbols, raw_keys = _strip_trailing_space_delimiter(symbols, raw_keys)
         return ranking.rank(self, symbols, raw_keys=raw_keys)
 
     def candidates(self, symbols, raw_keys=None):
         """{candidate: cost} (CandidateSearch), unranked."""
+        symbols, raw_keys = _strip_trailing_space_delimiter(symbols, raw_keys)
         search = CandidateSearch(self, symbols, raw_keys=raw_keys)
         self.pieces = search.pieces
         self._last_abbreviated = search.abbreviated
