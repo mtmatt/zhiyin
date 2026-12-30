@@ -45,7 +45,7 @@ def rank(engine, symbols, raw_keys=None):
     if scores and engine.swaps and len(symbols) >= 2:
         ranked, rescued_swap = reorder.rescue(engine, symbols, ranked, costs)
     if not rescued_swap and scores and engine.fuzzy and len(symbols) >= 3 and not any(is_mixed_cjk_latin(w) for w in ranked[:4]):
-        ranked = fuzzy.rescue(engine, symbols, ranked)
+        ranked = fuzzy.rescue(engine, symbols, ranked, costs=costs)
     return ranked, {
         "total": 1000 * (time.perf_counter() - start),
         "lm": 1000 * scores.seconds if scores else 0.0,
@@ -510,14 +510,22 @@ class Ranking:
                 left = (fusion._left + top1[:i])[-2:]
                 char_ng[i] = ng.char_logp(left, top1[i])
 
-        # Blame position i for both its own surprise and the surprise it causes at i+1
+        # Blame position i for both its own surprise and the surprise it causes at i+1.
+        # Only perturb positions with genuine LM or n-gram surprise (so already-fluent
+        # sentences like 今天天氣不錯 skip the GPU tree pass in ~0.1 ms instead of 20-44 ms).
         pos_scores = []
         for i in range(n_ch):
             lm_blame = char_lm[i] + (1.25 * char_lm[i + 1] if i + 1 < n_ch else 0.0)
             ng_blame = char_ng[i] + (1.5 * char_ng[i + 1] if i + 1 < n_ch else 0.0)
-            pos_scores.append((lm_blame + 0.5 * ng_blame, i))
+            suspicious = (
+                char_lm[i] < -3.8
+                or (i + 1 < n_ch and char_lm[i + 1] < -4.2)
+                or (ng is not None and char_ng[i] < -6.2)
+            )
+            if suspicious:
+                pos_scores.append((lm_blame + 0.5 * ng_blame, i))
         pos_scores.sort(key=lambda x: x[0])
-        n_pos = min(n_ch, max(tuning.HOMOPHONE_POLISH_POS, n_ch // 3))
+        n_pos = min(len(pos_scores), 3)
         pick_pos = [i for _, i in pos_scores[:n_pos]]
 
         # Generate 1-char homophone perturbations not yet exact-scored:
@@ -581,23 +589,24 @@ class Ranking:
                         s += 1.5 * ng.char_logp((a + right2[0]), right2[1])
                 return s
 
-            per_pos = (base_per + 1) if rank_idx < 3 else base_per
+            per_pos = 3 if rank_idx == 0 else 2
             alters = sorted(alters[:64], key=_alt_score, reverse=True)
             for alt in alters[:per_pos]:
                 cand = top1[:i] + alt + top1[i + 1 :]
                 if cand not in seen:
                     seen.add(cand)
                     new_cands.append(cand)
+                if len(new_cands) >= 8:
+                    break
+            if len(new_cands) >= 8:
+                break
 
         if not new_cands:
             return ranked
 
-        # Score all perturbations in ONE batched tree pass
+        # Score all perturbations in ONE batched tree pass (only compute commit
+        # logps for the few contenders that can realistically overtake top1!).
         new_lps = self.scores.of(new_cands)
-        if self.scores._commit and tuning.COMMIT_WEIGHT > 0.0:
-            cm_lps = self.scores.commit_logps(new_cands)
-        else:
-            cm_lps = [0.0] * len(new_cands)
 
         # Register into Ranking state with consistent adjustments & exact scores
         for cand, lp in new_lps.items():
@@ -638,6 +647,15 @@ class Ranking:
                         delta -= pen * w.count("妳")
                     if delta:
                         self._adjust[w] = self._adjust.get(w, 0.0) + delta
+
+        if self.scores._commit and tuning.COMMIT_WEIGHT > 0.0:
+            top1_raw = self.key(top1, bounds=False)[2]
+            contenders = [
+                w for w in new_cands
+                if self.key(w, bounds=False)[2] >= top1_raw - 1.5
+            ]
+            if contenders:
+                self.scores.commit_logps(contenders)
 
         if self.scores._commit and tuning.COMMIT_WEIGHT > 0.0:
             cw = tuning.COMMIT_WEIGHT

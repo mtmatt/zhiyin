@@ -31,23 +31,33 @@ def _neighbors():
 NEIGHBORS = _neighbors()
 
 
-def rescue(engine, symbols, ranked):
+def rescue(engine, symbols, ranked, costs=None):
     """`ranked`, with the words one key away in front that beat its first by
     FUZZY_PENALTY nats of LM score. Nothing to rescue when the first is a
-    common lexicon word, one the user committed before, or a copied one."""
+    common lexicon word, a fluent cost-0 multi-char sentence, one the user
+    committed before, or a copied one."""
     first = ranked[0]
     lexicon = engine.lexicon
     if (
-        (first in lexicon.readings and lexicon.occ.get(first, 0) >= tuning.FUZZY_GATE_OCC)
+        len(symbols) > 24
+        or (first in lexicon.readings and lexicon.occ.get(first, 0) >= tuning.FUZZY_GATE_OCC)
         or engine.personal.uni.get(first, 0) > 0
         or first in engine.copied.active()
         or (first.isascii() and any(ch.isalpha() for ch in first))
     ):
         return ranked
+    known = engine.scores.exact.get(first)
+    first_cost = costs.get(first, 0) if costs is not None else 0
+    if (
+        first_cost == 0
+        and len(first) >= 4
+        and known is not None
+        and (known / len(first)) > -4.2
+    ):
+        return ranked
     words = _words_near(engine, symbols, exclude=ranked[:4])
     if not words:
         return ranked
-    known = engine.scores.exact.get(first)
     logps = engine.scores.of(words if known is not None else words + [first])
     to_beat = logps[first] if known is None else known
     rescued = sorted((w for w in words if logps[w] - tuning.FUZZY_PENALTY > to_beat), key=lambda w: -logps[w])
@@ -58,9 +68,10 @@ def _words_near(engine, symbols, exclude):
     """Up to FUZZY_MAX_CANDS lexicon words of 2+ characters that some variant
     of the symbols types in order, the most used first."""
     lexicon, uni = engine.lexicon, engine.personal.uni
+    valid = lexicon.syllable_subseqs
     counts = {}
     for variant in _variants(symbols):
-        for groups, split_cost in segmentations(variant):
+        for groups, split_cost in segmentations(variant, limit=16, valid_groups=valid):
             if split_cost > 0 or len(groups) < 2:
                 continue
             for word, quality, _ in lexicon.match(groups):

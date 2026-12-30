@@ -165,11 +165,17 @@ class CandidateSearch:
         symbols = self.symbols
         if len(symbols) > self.lexicon.max_word_symbols():
             return
+        # Multi-word sentences (> 12 keys) that already have valid cost-0
+        # candidates don't need O(N) single-lexicon-word adjacent swaps on
+        # every keystroke (multi-word out-of-order recovery runs in reorder.py).
+        if len(symbols) > 12 and any(c == 0 for c in self.costs.values()):
+            return
+        valid = self.lexicon.syllable_subseqs
         for i in range(len(symbols) - 1):
             if symbols[i] == symbols[i + 1]:
                 continue
             swapped = symbols[:i] + [symbols[i + 1], symbols[i]] + symbols[i + 2:]
-            for groups, split_cost in segmentations(swapped):
+            for groups, split_cost in segmentations(swapped, limit=16, valid_groups=valid):
                 for word, quality, _ in self.lexicon.match(groups):
                     self._offer(word, split_cost + quality + tuning.SWAP_COST)
         for groups, _, _, _ in reorder_variants(symbols, self.lexicon):

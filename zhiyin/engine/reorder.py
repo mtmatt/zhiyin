@@ -360,6 +360,21 @@ def rescue(engine, symbols, ranked, costs):
     ):
         return ranked, False
 
+    # Fast early-exit BEFORE reorder_variants() + extra LM pass: if `first` is
+    # already a fluent cost-0 multi-character Chinese sentence (avg LM logp >
+    # -4.2 nats/char), every key is cleanly explained and no reordered phrase
+    # should hijack it or waste a 20-40 ms GPU pass on every keystroke.
+    known_first = engine.scores.exact.get(first)
+    first_is_cjk = bool(first) and all(cs.is_cjk(ch) for ch in first)
+    if (
+        first_cost == 0
+        and first_is_cjk
+        and len(first) >= 4
+        and known_first is not None
+        and (known_first / len(first)) > -4.2
+    ):
+        return ranked, False
+
     variants = reorder_variants(symbols, lexicon)
     if not variants:
         return ranked, False
