@@ -4,11 +4,11 @@
 #
 #   "/Library/Input Methods/Zhiyin.app/Contents/Resources/uninstall.sh" [--purge]
 #
-# It disables the input source (the app's own --unregister), unloads the
-# login agent, stops the input method and its ranking daemon (which saves
-# first), takes back the Accessibility permission of 參考畫面上的字, deletes
-# the login agent /Library/LaunchAgents/org.zhiyin.engine.app.plist and
-# /Library/Input Methods/Zhiyin.app, and forgets the package.
+# It disables the input source (the app's own --unregister), stops the native
+# input method (which saves learned counts on SIGTERM), removes any legacy
+# 0.7.x login agent / daemon if present, takes back the Accessibility
+# permission of 參考畫面上的字, deletes /Library/Input Methods/Zhiyin.app,
+# and forgets the package.
 # Your learned words, settings and typing log (if you turned it on) stay in
 # ~/Library/Application Support/Zhiyin, for a later install; --purge deletes
 # that folder too, the input menu's settings, and a typing log kept elsewhere
@@ -38,14 +38,21 @@ if [ -x "$APP/Contents/MacOS/Zhiyin" ]; then
 fi
 launchctl bootout "gui/$(id -u)/org.zhiyin.engine.app" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/org.zhiyin.register" 2>/dev/null || true
-pkill -x Zhiyin && echo "stopped the input method"
+if pkill -TERM -x Zhiyin; then
+  echo "stopped the input method (it saves your counts first)"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x Zhiyin >/dev/null || break
+    sleep 0.5
+  done
+fi
 if pkill -TERM -f 'Zhiyin\.app/Contents/Resources/engine/ime/server\.py'; then
-  echo "stopped the ranking daemon (it saves your counts first)"
+  echo "stopped legacy 0.7.x ranking daemon"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     pgrep -f 'Zhiyin\.app/Contents/Resources/engine/ime/server\.py' >/dev/null || break
     sleep 0.5
   done
 fi
+pkill -TERM -x zhiyind 2>/dev/null || true
 
 # The permission of 參考畫面上的字, while macOS still knows the app.
 tccutil reset Accessibility org.zhiyin.inputmethod.Zhiyin >/dev/null 2>&1 || true

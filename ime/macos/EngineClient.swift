@@ -1,33 +1,454 @@
 import Foundation
 
-/// Talks to ime/server.py over its Unix socket: one JSON object per line.
+/// Resolved filesystem layout and backend configuration for the in-process
+/// native `zhiyin-core` engine (zero Python, zero Unix socket, zero daemon).
+struct NativeEnginePaths {
+    let dataDir: String
+    let lexiconMmap: String?
+    let ngramMmap: String?
+    let personalPath: String
+    let configPath: String
+    let builtinPacksDir: String?
+    let userPacksDir: String
+    let messagesPath: String?
+    let logPath: String?
+    let v03Dir: String?
+    let ggufPath: String?
+    let plePath: String?
+    let tokenizerPath: String?
+    let backendMode: ZyBackendMode
+    let lowMemoryMode: Bool
+    let disableLM: Bool
+
+    static func resolve(
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = NSHomeDirectory(),
+        defaults: UserDefaults = .standard
+    ) -> NativeEnginePaths {
+        let fm = FileManager.default
+        let support = (homeDirectory as NSString)
+            .appendingPathComponent("Library/Application Support/Zhiyin")
+
+        let dataDir = resolveDataDir(bundle: bundle, environment: environment, fm: fm)
+        let builtinPacksDir = resolveBuiltinPacksDir(
+            bundle: bundle, dataDir: dataDir, environment: environment, fm: fm)
+
+        let personalDir: String
+        if let envPersonal = nonEmpty(environment["ZHIYIN_PERSONAL_DIR"]) {
+            personalDir = expandTilde(envPersonal, home: homeDirectory)
+        } else if let plistPersonal = nonEmpty(bundle.infoDictionary?["ZhiyinPersonalDir"] as? String) {
+            personalDir = expandTilde(plistPersonal, home: homeDirectory)
+        } else {
+            personalDir = support
+        }
+
+        let personalPath = (personalDir as NSString).appendingPathComponent("model.json")
+        let configPath = (support as NSString).appendingPathComponent("config.json")
+        let userPacksDir = (support as NSString).appendingPathComponent("packs")
+        let messagesCandidate = (personalDir as NSString).appendingPathComponent("messages.jsonl")
+        let messagesPath = fm.fileExists(atPath: messagesCandidate) ? messagesCandidate : nil
+
+        let config = readConfigJSON(at: configPath)
+        let logPath = resolveLogPath(
+            config: config, environment: environment, personalDir: personalDir, home: homeDirectory)
+
+        let lowMemoryMode = isTruthy(environment["ZHIYIN_LOW_MEMORY"])
+            || (config["low_memory"] as? Bool == true)
+            || defaults.bool(forKey: "LowMemoryMode")
+        let disableLM = isTruthy(environment["ZHIYIN_NO_LM"])
+
+        let lexiconMmap = firstExistingFile(
+            [
+                nonEmpty(environment["ZHIYIN_LEXICON_MMAP"]).map { expandTilde($0, home: homeDirectory) },
+                (dataDir as NSString).appendingPathComponent("lexicon.zylx"),
+                (dataDir as NSString).appendingPathComponent("lexicon.bin"),
+                (dataDir as NSString).appendingPathComponent("mcbopomofo/lexicon.zylx"),
+            ],
+            fm: fm
+        )
+
+        let ngramMmap = firstExistingFile(
+            [
+                nonEmpty(environment["ZHIYIN_NGRAM_MMAP"]).map { expandTilde($0, home: homeDirectory) },
+                (dataDir as NSString).appendingPathComponent("corpora/ptt/char3.zyng"),
+                (dataDir as NSString).appendingPathComponent("ngram.zyng"),
+                (dataDir as NSString).appendingPathComponent("corpora/ptt/ngram.zyng"),
+            ],
+            fm: fm
+        )
+
+        let v03Candidate = (dataDir as NSString).appendingPathComponent("models/v03")
+        let v03Dir = fm.fileExists(atPath: v03Candidate) ? v03Candidate : nil
+
+        let modelsDir = (dataDir as NSString).appendingPathComponent("models")
+        let ggufPath = disableLM ? nil : resolveGGUF(
+            modelsDir: modelsDir,
+            lowMemory: lowMemoryMode,
+            environment: environment,
+            home: homeDirectory,
+            fm: fm
+        )
+        let plePath = ggufPath.flatMap {
+            resolvePLE(
+                ggufPath: $0,
+                modelsDir: modelsDir,
+                environment: environment,
+                home: homeDirectory,
+                fm: fm
+            )
+        }
+        let tokenizerPath = ggufPath.flatMap {
+            resolveTokenizer(
+                ggufPath: $0,
+                modelsDir: modelsDir,
+                environment: environment,
+                home: homeDirectory,
+                fm: fm
+            )
+        }
+        let backendMode = resolveBackendMode(
+            ggufPath: ggufPath,
+            lowMemory: lowMemoryMode,
+            config: config,
+            environment: environment
+        )
+
+        return NativeEnginePaths(
+            dataDir: dataDir,
+            lexiconMmap: lexiconMmap,
+            ngramMmap: ngramMmap,
+            personalPath: personalPath,
+            configPath: configPath,
+            builtinPacksDir: builtinPacksDir,
+            userPacksDir: userPacksDir,
+            messagesPath: messagesPath,
+            logPath: logPath,
+            v03Dir: v03Dir,
+            ggufPath: ggufPath,
+            plePath: plePath,
+            tokenizerPath: tokenizerPath,
+            backendMode: backendMode,
+            lowMemoryMode: lowMemoryMode,
+            disableLM: disableLM
+        )
+    }
+
+    var backendDescription: String {
+        switch backendMode {
+        case ZY_BACKEND_METAL: return "Metal (llama.cpp)"
+        case ZY_BACKEND_CPU: return "CPU (llama.cpp)"
+        case ZY_BACKEND_AUTO: return "Auto (llama.cpp)"
+        default: return "Unknown (\(backendMode.rawValue))"
+        }
+    }
+
+    private static func resolveDataDir(
+        bundle: Bundle, environment: [String: String], fm: FileManager
+    ) -> String {
+        if let envData = nonEmpty(environment["ZHIYIN_DATA"]) {
+            return envData
+        }
+        if let plistData = nonEmpty(bundle.infoDictionary?["ZhiyinDataDir"] as? String),
+           fm.fileExists(atPath: plistData) {
+            return plistData
+        }
+        if let resources = bundle.resourceURL {
+            let bundled = resources.appendingPathComponent("data").path
+            if fm.fileExists(atPath: bundled) {
+                return bundled
+            }
+        }
+        if let plistData = nonEmpty(bundle.infoDictionary?["ZhiyinDataDir"] as? String) {
+            return plistData
+        }
+        return (bundle.resourceURL?.appendingPathComponent("data").path) ?? "data"
+    }
+
+    private static func resolveBuiltinPacksDir(
+        bundle: Bundle, dataDir: String, environment: [String: String], fm: FileManager
+    ) -> String? {
+        let candidates: [String?] = [
+            nonEmpty(environment["ZHIYIN_PACKS_DIR"]),
+            nonEmpty(bundle.infoDictionary?["ZhiyinPacksDir"] as? String),
+            bundle.resourceURL?.appendingPathComponent("packs").path,
+            ((dataDir as NSString).deletingLastPathComponent as NSString).appendingPathComponent("packs"),
+        ]
+        for case let path? in candidates {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                return path
+            }
+        }
+        return nil
+    }
+
+    private static func resolveGGUF(
+        modelsDir: String,
+        lowMemory: Bool,
+        environment: [String: String],
+        home: String,
+        fm: FileManager
+    ) -> String? {
+        if let envPath = nonEmpty(environment["ZHIYIN_GGUF"]) {
+            let expanded = expandTilde(envPath, home: home)
+            if fm.fileExists(atPath: expanded) { return expanded }
+        }
+        let motifNames = [
+            "zhiyin-2.1-motif-0.1b-q8_0.gguf",
+            "zhiyin-2.1-motif-0.1b-q4_0.gguf",
+            "zhiyin-2-motif-0.1b-q8_0.gguf",
+            "zhiyin-1-motif-0.1b-q8_0.gguf",
+        ]
+        let toneNames = [
+            "zhiyin-2.1-tone-30m-q8_0.gguf",
+            "zhiyin-2.1-tone-30m-q4_0.gguf",
+            "zhiyin-2-tone-30m-q8_0.gguf",
+        ]
+        let preferred = lowMemory ? (toneNames + motifNames) : (motifNames + toneNames)
+        for name in preferred {
+            let candidate = (modelsDir as NSString).appendingPathComponent(name)
+            if fm.fileExists(atPath: candidate) { return candidate }
+        }
+        if let entries = try? fm.contentsOfDirectory(atPath: modelsDir) {
+            if let fallback = entries.sorted().first(where: { $0.hasSuffix(".gguf") }) {
+                return (modelsDir as NSString).appendingPathComponent(fallback)
+            }
+        }
+        return nil
+    }
+
+    private static func resolvePLE(
+        ggufPath: String,
+        modelsDir: String,
+        environment: [String: String],
+        home: String,
+        fm: FileManager
+    ) -> String? {
+        let stem = (ggufPath as NSString).deletingPathExtension
+        let baseStem = stripQuantSuffix(stem)
+        return firstExistingFile(
+            [
+                nonEmpty(environment["ZHIYIN_PLE"]).map { expandTilde($0, home: home) },
+                "\(stem).ple_layer0.zyple",
+                "\(stem).zyple",
+                "\(baseStem).ple_layer0.zyple",
+                "\(baseStem).zyple",
+                (modelsDir as NSString).appendingPathComponent("ple_layer0.zyple"),
+            ],
+            fm: fm
+        )
+    }
+
+    private static func resolveTokenizer(
+        ggufPath: String,
+        modelsDir: String,
+        environment: [String: String],
+        home: String,
+        fm: FileManager
+    ) -> String? {
+        let stem = (ggufPath as NSString).deletingPathExtension
+        let baseStem = stripQuantSuffix(stem)
+        var candidates: [String?] = [
+            nonEmpty(environment["ZHIYIN_TOKENIZER"]).map { expandTilde($0, home: home) },
+            "\(stem).tokenizer.json",
+            "\(baseStem).tokenizer.json",
+            (modelsDir as NSString).appendingPathComponent("tokenizer.json"),
+        ]
+        let isTone = (ggufPath as NSString).lastPathComponent.lowercased().contains("tone")
+        let dirs = isTone
+            ? ["zhiyin-2.1-tone-30m-mlx-8bit", "zhiyin-2.1-motif-0.1b-mlx-8bit"]
+            : ["zhiyin-2.1-motif-0.1b-mlx-8bit", "zhiyin-2.1-tone-30m-mlx-8bit"]
+        for dir in dirs {
+            candidates.append(
+                ((modelsDir as NSString).appendingPathComponent(dir) as NSString)
+                    .appendingPathComponent("tokenizer.json")
+            )
+        }
+        return firstExistingFile(candidates, fm: fm)
+    }
+
+    /// Per M1 macOS backend benchmark (docs/m1_macos_backend_bench.md Section 5):
+    /// - Motif-0.1B defaults to Metal (`ZY_BACKEND_METAL`).
+    /// - Tone-30M and low-memory mode default to CPU (`ZY_BACKEND_CPU`).
+    static func resolveBackendMode(
+        ggufPath: String?,
+        lowMemory: Bool,
+        config: [String: Any] = [:],
+        environment: [String: String] = [:]
+    ) -> ZyBackendMode {
+        let override = nonEmpty(environment["ZHIYIN_LM_BACKEND"])
+            ?? nonEmpty(config["lm_backend"] as? String)
+        if let raw = override?.lowercased() {
+            switch raw {
+            case "cpu": return ZY_BACKEND_CPU
+            case "metal", "gpu": return ZY_BACKEND_METAL
+            case "auto": return ZY_BACKEND_AUTO
+            default: break
+            }
+        }
+        if lowMemory {
+            return ZY_BACKEND_CPU
+        }
+        if let path = ggufPath, (path as NSString).lastPathComponent.lowercased().contains("tone") {
+            return ZY_BACKEND_CPU
+        }
+        return ZY_BACKEND_METAL
+    }
+
+    private static func resolveLogPath(
+        config: [String: Any],
+        environment: [String: String],
+        personalDir: String,
+        home: String
+    ) -> String? {
+        if let envLog = nonEmpty(environment["ZHIYIN_LOG"]) {
+            if envLog == "0" || envLog.lowercased() == "false" || envLog.lowercased() == "off" {
+                return nil
+            }
+            if envLog == "1" || envLog.lowercased() == "true" || envLog.lowercased() == "on" {
+                return (personalDir as NSString).appendingPathComponent("ime_log.jsonl")
+            }
+            return expandTilde(envLog, home: home)
+        }
+        if let raw = config["log"] as? Bool {
+            return raw ? (personalDir as NSString).appendingPathComponent("ime_log.jsonl") : nil
+        }
+        if let raw = nonEmpty(config["log"] as? String) {
+            return expandTilde(raw, home: home)
+        }
+        return nil
+    }
+
+    private static func readConfigJSON(at path: String) -> [String: Any] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return obj
+    }
+
+    private static func stripQuantSuffix(_ stem: String) -> String {
+        for suffix in ["-q8_0", "-q4_0", "-q4_k_m", "-f16", "-bf16"] {
+            if stem.lowercased().hasSuffix(suffix) {
+                return String(stem.dropLast(suffix.count))
+            }
+        }
+        return stem
+    }
+
+    private static func firstExistingFile(_ candidates: [String?], fm: FileManager) -> String? {
+        for case let path? in candidates {
+            if fm.fileExists(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+
+    private static func expandTilde(_ path: String, home: String) -> String {
+        if path == "~" { return home }
+        if path.hasPrefix("~/") {
+            return (home as NSString).appendingPathComponent(String(path.dropFirst(2)))
+        }
+        return path
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func isTruthy(_ value: String?) -> Bool {
+        guard let v = nonEmpty(value)?.lowercased() else { return false }
+        return v == "1" || v == "true" || v == "yes" || v == "on"
+    }
+}
+
+/// Runs the Zhiyin v1.0 native Rust engine (`zhiyin-core`) directly in-process
+/// via the C-ABI (`zhiyin_core.h`) on a single serial `DispatchQueue`.
 ///
-/// Every request runs on one serial queue, so replies match requests in order.
-/// When the daemon is not reachable the client starts it (at most once a
-/// minute) with `DaemonCommand.current`, and answers nil meanwhile: the
-/// input method keeps working, only without candidates.
+/// Zero Python, zero Unix socket, zero LaunchAgent daemon:
+/// - Phase 1 startup (`zy_engine_create` with mmap lexicon) completes in <100 ms
+///   so the first keystroke gets lexicon-frequency candidates immediately.
+/// - Phase 2 (`zy_engine_attach_ngram` + `zy_engine_attach_lm`) runs
+///   asynchronously on the same serial queue right after startup, defaulting to
+///   `ZY_BACKEND_METAL` for Motif-0.1B and `ZY_BACKEND_CPU` for Tone-30M /
+///   low-memory mode.
+/// - Generation-based cancellation, `waitOrRequestSync` handoff, bounded
+///   `requestSync` timeouts, idle cache trim (`ZY_TRIM_LIGHT`), memory-pressure
+///   trim, and graceful `zy_engine_save` on termination are all preserved.
 final class EngineClient {
+    typealias RequestHandler = ([String: Any]) -> [String: Any]?
+
     static let shared = EngineClient()
 
-    private let queue = DispatchQueue(label: "org.zhiyin.engine")
+    private static let maxCandidates = 400
+    private static let defaultIdleTrimInterval: TimeInterval = 180.0
+    private static let terminationNotification = Notification.Name("NSApplicationWillTerminateNotification")
+
+    private let queue = DispatchQueue(label: "org.zhiyin.engine", qos: .userInitiated)
     private let generationLock = NSLock()
     private var nextClientId = 1
-    private var generations: [Int: Int] = [:]  // bumped per keystroke per controller; older rank requests are skipped
+    private var generations: [Int: Int] = [:]
     private var currentInFlight: [Int: InFlight] = [:]
     private var lastCompleted: [Int: (generation: Int, reply: [String: Any])] = [:]
-    private var fd: Int32 = -1
-    private var buffer = Data()
-    private var lastLaunch: Date?
-    private let socketPath: String
-    private let serverCommand: DaemonCommand?
-    private let serverLog: String
+    private var activitySeq: UInt64 = 0
 
-    init(socketPath: String? = nil, serverCommand: DaemonCommand? = DaemonCommand.current) {
-        let support = (NSHomeDirectory() as NSString)
-            .appendingPathComponent("Library/Application Support/Zhiyin")
-        self.socketPath = socketPath ?? (support as NSString).appendingPathComponent("engine.sock")
-        self.serverLog = (support as NSString).appendingPathComponent("server.log")
-        self.serverCommand = serverCommand
+    // In-process native engine state (touched ONLY on `queue`).
+    private let paths: NativeEnginePaths?
+    private let requestHandler: RequestHandler?
+    private let idleTrimInterval: TimeInterval
+    private let onIdleTrim: (() -> Void)?
+    private var engine: OpaquePointer?
+    private var createAttempted = false
+    private var deferredAttachScheduled = false
+    private var ngramAttached = false
+    private var lmAttached = false
+    private var lastContext: String?
+    private var lastAfter: String?
+    private var idleTrimWorkItem: DispatchWorkItem?
+    private var precomputeWorkItem: DispatchWorkItem?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var terminationObserver: NSObjectProtocol?
+    private var isShutDown = false
+
+    init(
+        paths: NativeEnginePaths? = nil,
+        idleTrimInterval: TimeInterval = EngineClient.defaultIdleTrimInterval,
+        requestHandler: RequestHandler? = nil,
+        onIdleTrim: (() -> Void)? = nil
+    ) {
+        self.requestHandler = requestHandler
+        self.paths = requestHandler == nil ? (paths ?? NativeEnginePaths.resolve()) : nil
+        self.idleTrimInterval = idleTrimInterval
+        self.onIdleTrim = onIdleTrim
+
+        if requestHandler == nil {
+            installMemoryPressureHandler()
+            terminationObserver = NotificationCenter.default.addObserver(
+                forName: Self.terminationNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.shutdown()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        memoryPressureSource?.cancel()
+        idleTrimWorkItem?.cancel()
+        precomputeWorkItem?.cancel()
+        if let eng = engine {
+            _ = zy_engine_save(eng)
+            zy_engine_destroy(eng)
+            engine = nil
+        }
     }
 
     /// Allocates an isolated client ID so one input controller's `clear()` /
@@ -55,6 +476,7 @@ final class EngineClient {
         let next = (generations[clientId] ?? 0) + 1
         generations[clientId] = next
         lastCompleted.removeValue(forKey: clientId)
+        activitySeq &+= 1
         return next
     }
 
@@ -64,17 +486,35 @@ final class EngineClient {
         return mine == (generations[clientId] ?? 0)
     }
 
+    private func bumpActivity() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        activitySeq &+= 1
+        return activitySeq
+    }
+
+    private func currentActivitySeq() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return activitySeq
+    }
+
     /// Runs the request off the main thread unless a newer generation for the
     /// same `clientId` has begun by the time it reaches the queue; `completion`
     /// runs on the main thread, with nil when the request was skipped or failed.
-    func request(_ object: [String: Any], generation mine: Int, clientId: Int = 0,
-                 completion: @escaping ([String: Any]?) -> Void) {
+    func request(
+        _ object: [String: Any],
+        generation mine: Int,
+        clientId: Int = 0,
+        completion: @escaping ([String: Any]?) -> Void
+    ) {
         let flight = InFlight(generation: mine)
         generationLock.lock()
         currentInFlight[clientId] = flight
+        activitySeq &+= 1
         generationLock.unlock()
         queue.async {
-            let reply = self.isCurrent(mine, for: clientId) ? self.roundTrip(object) : nil
+            let reply = self.isCurrent(mine, for: clientId) ? self.execute(object) : nil
             self.generationLock.lock()
             if let reply = reply, mine == (self.generations[clientId] ?? 0) {
                 self.lastCompleted[clientId] = (generation: mine, reply: reply)
@@ -89,11 +529,15 @@ final class EngineClient {
     }
 
     /// Reuses an in-flight (or just-completed) async `request` for `generation`
-    /// on `clientId` if available, otherwise sends a synchronous request.
-    /// Avoids duplicate IPC + ranking when Enter is pressed while the last
-    /// keystroke is in flight or before its main-thread callback has run.
-    func waitOrRequestSync(_ object: [String: Any], generation mine: Int, clientId: Int = 0,
-                           timeout: TimeInterval = 2.5) -> [String: Any]? {
+    /// on `clientId` if available, otherwise executes a synchronous request.
+    /// Avoids duplicate ranking when Enter is pressed while the last keystroke
+    /// is in flight or before its main-thread callback has run.
+    func waitOrRequestSync(
+        _ object: [String: Any],
+        generation mine: Int,
+        clientId: Int = 0,
+        timeout: TimeInterval = 2.5
+    ) -> [String: Any]? {
         generationLock.lock()
         if let done = lastCompleted[clientId], done.generation == mine {
             generationLock.unlock()
@@ -114,138 +558,420 @@ final class EngineClient {
         return requestSync(object, timeout: timeout)
     }
 
-    /// Waits at most `timeout` seconds for the reply, so a stalled daemon can
+    /// Waits at most `timeout` seconds for the reply, so a slow operation can
     /// never freeze the app the user is typing in; nil on timeout or failure.
-    /// A late reply is still read off the socket and discarded.
     func requestSync(_ object: [String: Any], timeout: TimeInterval = 2.5) -> [String: Any]? {
+        _ = bumpActivity()
         let done = DispatchSemaphore(value: 0)
         let box = ReplyBox()
         queue.async {
-            box.reply = self.roundTrip(object)
+            box.reply = self.execute(object)
             done.signal()
         }
         guard done.wait(timeout: .now() + timeout) == .success else { return nil }
         return box.reply
     }
 
-    /// Fire and forget.
+    /// Fire and forget on the serial engine queue.
     func send(_ object: [String: Any]) {
-        queue.async { _ = self.roundTrip(object) }
+        _ = bumpActivity()
+        queue.async { _ = self.execute(object) }
     }
 
+    /// Initializes the in-process native engine asynchronously (Phase 1 mmap
+    /// lexicon immediately, followed by Phase 2 n-gram and LM attachment).
+    func startEngineIfNeeded() {
+        guard requestHandler == nil else { return }
+        queue.async {
+            _ = self.ensureEngineCreated()
+        }
+    }
+
+    /// Compatibility alias preserved for InputController and existing tests.
     func startServerIfNeeded() {
-        queue.async { _ = self.connect() }
+        startEngineIfNeeded()
     }
 
-    // MARK: - On `queue` only
-
-    private func connect() -> Bool {
-        if fd >= 0 { return true }
-        let s = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard s >= 0 else { return false }
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let path = Array(socketPath.utf8)
-        guard path.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-            close(s)
-            return false
+    /// Trims engine caches asynchronously on the serial queue.
+    func trim(level: ZyTrimLevel = ZY_TRIM_LIGHT) {
+        queue.async {
+            guard !self.isShutDown, let eng = self.engine else { return }
+            _ = zy_engine_trim(eng, Int32(level.rawValue))
         }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: path)  // the rest stays zero: NUL-terminated
-        }
-        let connected = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connected == 0 else {
-            close(s)
-            launchServer()
-            return false
-        }
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        var on: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        fd = s
-        buffer.removeAll()
-        return true
     }
 
-    private func disconnect() {
-        if fd >= 0 { close(fd) }
-        fd = -1
-        buffer.removeAll()
+    /// Persists learned personal counts synchronously with a bounded timeout.
+    @discardableResult
+    func saveSync(timeout: TimeInterval = 2.0) -> Bool {
+        if requestHandler != nil { return true }
+        let done = DispatchSemaphore(value: 0)
+        let box = BoolBox()
+        queue.async {
+            if let eng = self.engine {
+                box.value = (zy_engine_save(eng) == ZY_OK)
+            }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + timeout) == .success else { return false }
+        return box.value
     }
 
-    private func roundTrip(_ object: [String: Any]) -> [String: Any]? {
-        guard var data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
-        data.append(0x0A)
-        // If we reused an existing socket and the daemon closed/restarted it
-        // (EPIPE / EOF), reconnect once so a transient broken pipe never dumps
-        // raw Zhuyin on commit.
-        for attempt in 0..<2 {
-            let reused = fd >= 0
-            guard connect() else { return nil }
-            let written = data.withUnsafeBytes { raw -> Bool in
-                var offset = 0
-                while offset < raw.count {
-                    let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
-                    if n <= 0 { return false }
-                    offset += n
+    /// Gracefully saves learned counts and destroys the native engine handle.
+    /// Safe to call from `NSApplication.willTerminateNotification` or `SIGTERM`.
+    func shutdown(timeout: TimeInterval = 2.0) {
+        let done = DispatchSemaphore(value: 0)
+        queue.async {
+            if !self.isShutDown {
+                self.isShutDown = true
+                self.idleTrimWorkItem?.cancel()
+                self.idleTrimWorkItem = nil
+                self.precomputeWorkItem?.cancel()
+                self.precomputeWorkItem = nil
+                self.memoryPressureSource?.cancel()
+                self.memoryPressureSource = nil
+                if let eng = self.engine {
+                    let status = zy_engine_save(eng)
+                    if status != ZY_OK {
+                        NSLog("知音: zy_engine_save on shutdown failed (%d): %@",
+                              status.rawValue, self.lastErrorString(eng))
+                    }
+                    zy_engine_destroy(eng)
+                    self.engine = nil
                 }
-                return true
             }
-            if !written {
-                disconnect()
-                if reused && attempt == 0 { continue }
-                return nil
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + timeout)
+    }
+
+    // MARK: - Native engine lifecycle & execution (on `queue` only)
+
+    private func installMemoryPressureHandler() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self = self, !self.isShutDown, let eng = self.engine else { return }
+            let event = source.data
+            if event.contains(.critical) {
+                _ = zy_engine_trim(eng, Int32(ZY_TRIM_AGGRESSIVE.rawValue))
+            } else if event.contains(.warning) {
+                _ = zy_engine_trim(eng, Int32(ZY_TRIM_LIGHT.rawValue))
             }
-            var chunk = [UInt8](repeating: 0, count: 65536)
-            var broken = false
-            while true {
-                if let newline = buffer.firstIndex(of: 0x0A) {
-                    let line = buffer.subdata(in: buffer.startIndex..<newline)
-                    buffer.removeSubrange(buffer.startIndex...newline)
-                    return (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
-                }
-                let n = read(fd, &chunk, chunk.count)
-                if n <= 0 {
-                    let err = errno
-                    disconnect()  // timeout or the daemon went away
-                    let timedOut = (n < 0 && (err == EAGAIN || err == EWOULDBLOCK))
-                    broken = !timedOut
-                    break
-                }
-                buffer.append(contentsOf: chunk[0..<n])
-            }
-            if broken && reused && attempt == 0 { continue }
+        }
+        memoryPressureSource = source
+        source.resume()
+    }
+
+    /// Phase 1 (RFC Section 7.4): verify C-ABI version and create the engine
+    /// with the mmap lexicon (<100 ms) so frequency-ranked candidates work
+    /// immediately; then enqueue Phase 2 (n-gram + LM attachment).
+    private func ensureEngineCreated() -> OpaquePointer? {
+        if isShutDown { return nil }
+        if let eng = engine { return eng }
+        if createAttempted { return nil }
+        createAttempted = true
+
+        guard let paths = paths else { return nil }
+
+        let runtimeVersion = zy_api_version()
+        let expectedVersion = UInt32(ZY_API_VERSION)
+        guard runtimeVersion == expectedVersion else {
+            NSLog("知音: C-ABI version mismatch (runtime=%u, expected=%u)",
+                  runtimeVersion, expectedVersion)
             return nil
         }
-        return nil
+
+        ensureSupportDirectory(for: paths.personalPath)
+        ensureSupportDirectory(for: paths.configPath)
+
+        let arena = CStringArena()
+        var cfg = zy_engine_default_config()
+        cfg.api_version = expectedVersion
+        cfg.data_dir = arena.cString(paths.dataDir)
+        cfg.lexicon_mmap = arena.cString(paths.lexiconMmap)
+        // Attach n-gram asynchronously in Phase 2 so Phase 1 stays strictly
+        // lexicon-only (<100 ms fast first-key startup).
+        cfg.ngram_mmap = nil
+        cfg.personal_path = arena.cString(paths.personalPath)
+        cfg.config_path = arena.cString(paths.configPath)
+        cfg.builtin_packs_dir = arena.cString(paths.builtinPacksDir)
+        cfg.user_packs_dir = arena.cString(paths.userPacksDir)
+        cfg.messages_path = arena.cString(paths.messagesPath)
+        cfg.log_path = arena.cString(paths.logPath)
+        cfg.v03_dir = arena.cString(paths.v03Dir)
+        cfg.max_prefix_cache = paths.lowMemoryMode ? 128 : 512
+
+        var created: OpaquePointer?
+        let status = withExtendedLifetime(arena) {
+            zy_engine_create(&cfg, &created)
+        }
+        guard (status == ZY_OK || status == ZY_ERR_DEGRADED), let eng = created else {
+            NSLog("知音: zy_engine_create failed (status=%d, data_dir=%@)",
+                  status.rawValue, paths.dataDir)
+            return nil
+        }
+        engine = eng
+        scheduleDeferredAttachment()
+        return eng
     }
 
-    private func launchServer() {
-        if let last = lastLaunch, Date().timeIntervalSince(last) < 60 { return }
-        guard let command = serverCommand else { return }
-        lastLaunch = Date()
-        let folder = (socketPath as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(
-            atPath: folder, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        if !FileManager.default.fileExists(atPath: serverLog) {
-            FileManager.default.createFile(atPath: serverLog, contents: nil)
+    /// Phase 2 (RFC Section 7.4): enqueue n-gram and LM attachment as separate
+    /// async items on the serial queue so any early keystroke can interleave
+    /// and receive lexicon-frequency candidates immediately.
+    private func scheduleDeferredAttachment() {
+        guard !deferredAttachScheduled else { return }
+        deferredAttachScheduled = true
+
+        queue.async { [weak self] in
+            self?.attachNgramIfNeeded()
         }
-        let log = FileHandle(forWritingAtPath: serverLog)
-        log?.seekToEndOfFile()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command.executable)
-        process.arguments = command.arguments
-        process.environment = command.environment
-        process.standardOutput = log
-        process.standardError = log
-        try? process.run()
+        queue.async { [weak self] in
+            self?.attachLMIfNeeded()
+        }
+    }
+
+    private func attachNgramIfNeeded() {
+        guard !isShutDown, !ngramAttached, let eng = engine, let paths = paths else { return }
+        ngramAttached = true
+        guard let zyngPath = paths.ngramMmap else { return }
+        let status = zy_engine_attach_ngram(eng, zyngPath)
+        if status != ZY_OK {
+            NSLog("知音: zy_engine_attach_ngram(%@) failed (%d): %@",
+                  zyngPath, status.rawValue, lastErrorString(eng))
+        }
+    }
+
+    private func attachLMIfNeeded() {
+        guard !isShutDown, !lmAttached, let eng = engine, let paths = paths else { return }
+        lmAttached = true
+        guard !paths.disableLM, let ggufPath = paths.ggufPath else { return }
+
+        let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+        let maxPrefixCache: Int32 = paths.lowMemoryMode ? 128 : 512
+        let backend = Int32(paths.backendMode.rawValue)
+
+        let status = zy_engine_attach_lm(
+            eng,
+            ggufPath,
+            paths.plePath,
+            paths.tokenizerPath,
+            backend,
+            threads,
+            maxPrefixCache
+        )
+        if status != ZY_OK {
+            NSLog("知音: zy_engine_attach_lm(%@, backend=%@) failed (%d): %@",
+                  ggufPath, paths.backendDescription, status.rawValue, lastErrorString(eng))
+            return
+        }
+        scheduleIdleTrim()
+    }
+
+    private func execute(_ object: [String: Any]) -> [String: Any]? {
+        if isShutDown { return nil }
+        if let handler = requestHandler {
+            let reply = handler(object)
+            if onIdleTrim != nil {
+                scheduleIdleTrim()
+            }
+            return reply
+        }
+
+        guard let eng = ensureEngineCreated() else { return nil }
+        guard let op = object["op"] as? String else {
+            return ["ok": false, "error": "missing op"]
+        }
+
+        switch op {
+        case "rank":
+            return handleRank(eng, object)
+        case "ping":
+            return [
+                "ok": true,
+                "has_lm": zy_engine_has_lm(eng),
+                "degraded": zy_engine_is_degraded(eng),
+            ]
+        case "save":
+            let status = zy_engine_save(eng)
+            return ["ok": status == ZY_OK]
+        case "boost":
+            if let text = object["text"] as? String, !text.isEmpty {
+                let ttl = (object["ttl"] as? Double) ?? 0.0
+                _ = zy_engine_boost_text(eng, text, ttl)
+            }
+            return ["ok": true]
+        case "screen":
+            if let text = object["text"] as? String {
+                _ = zy_engine_set_screen_text(eng, text)
+            }
+            return ["ok": true]
+        default:
+            let reply = dispatchJSON(eng, object)
+            if op == "commit" || op == "commit_text" || op == "commit_english" {
+                lastContext = nil
+                lastAfter = nil
+                if zy_engine_has_lm(eng) {
+                    scheduleIdleTrim()
+                    if paths?.backendMode == ZY_BACKEND_METAL {
+                        schedulePrecompute(kind: ZY_PRECOMPUTE_AFTER_CONTEXT, payload: nil)
+                    }
+                }
+            }
+            return reply
+        }
+    }
+
+    /// Direct C-ABI fast path for keystroke ranking (`zy_engine_rank`),
+    /// avoiding JSON serialization/deserialization on every keystroke.
+    private func handleRank(_ eng: OpaquePointer, _ object: [String: Any]) -> [String: Any]? {
+        if let ctx = object["context"] as? String {
+            let after = object["after"] as? String
+            let cut: Int32 = (object["cut"] as? Bool).map { $0 ? 1 : 0 } ?? -1
+            let deleted: Int32 = (object["deleted"] as? Int).map { Int32($0) } ?? -1
+            if ctx != lastContext {
+                _ = zy_engine_observe_context(eng, ctx, cut)
+                _ = zy_engine_set_context(eng, ctx, after, deleted, cut)
+                lastContext = ctx
+                lastAfter = after
+            } else if after != lastAfter {
+                _ = zy_engine_set_context(eng, ctx, after, -1, cut)
+                lastAfter = after
+            }
+        }
+
+        let symbols = (object["symbols"] as? String) ?? ""
+        let rawKeys = object["raw_keys"] as? String
+        if symbols.isEmpty && (rawKeys == nil || rawKeys!.isEmpty) {
+            return ["ok": true, "candidates": [String](), "total": 0, "ms": 0.0]
+        }
+
+        var resultPtr: UnsafePointer<ZyRankResult>?
+        let status = zy_engine_rank(eng, symbols, rawKeys, &resultPtr)
+        guard (status == ZY_OK || status == ZY_ERR_DEGRADED), let ptr = resultPtr else {
+            NSLog("知音: zy_engine_rank failed (%d): %@", status.rawValue, lastErrorString(eng))
+            return nil
+        }
+
+        let res = ptr.pointee
+        let total = Int(res.count)
+        let limit = min(total, Self.maxCandidates)
+        var candidates: [String] = []
+        candidates.reserveCapacity(limit)
+        if let base = res.candidates {
+            for i in 0..<limit {
+                if let cstr = base[i] {
+                    candidates.append(String(cString: cstr))
+                }
+            }
+        }
+
+        let ms = (res.total_ms * 10.0).rounded() / 10.0
+        let lmMs = (res.lm_ms * 10.0).rounded() / 10.0
+
+        if zy_engine_has_lm(eng) {
+            scheduleIdleTrim()
+            if symbols.count == 1 {
+                schedulePrecompute(kind: ZY_PRECOMPUTE_FOR_SYMBOL, payload: symbols)
+            } else if paths?.backendMode == ZY_BACKEND_METAL,
+                      (2...6).contains(symbols.count),
+                      !candidates.isEmpty {
+                let top = candidates.prefix(8).joined(separator: "\n")
+                schedulePrecompute(kind: ZY_PRECOMPUTE_FOR_CANDIDATES, payload: top)
+            }
+        }
+
+        return [
+            "ok": true,
+            "candidates": candidates,
+            "total": total,
+            "ms": ms,
+            "lm_ms": lmMs,
+            "degraded": res.degraded,
+        ]
+    }
+
+    /// Dispatches non-hot-path protocol ops (`commit`, `abandon`, `*_packs`,
+    /// `*_user_words`, `undo`, etc.) through `zy_engine_request_json`.
+    private func dispatchJSON(_ eng: OpaquePointer, _ object: [String: Any]) -> [String: Any]? {
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let reqString = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        var outPtr: UnsafePointer<CChar>?
+        let status = zy_engine_request_json(eng, reqString, &outPtr)
+        guard (status == ZY_OK || status == ZY_ERR_DEGRADED), let cstr = outPtr else {
+            NSLog("知音: zy_engine_request_json failed (%d): %@",
+                  status.rawValue, lastErrorString(eng))
+            return nil
+        }
+        let replyData = Data(bytes: cstr, count: strlen(cstr))
+        return (try? JSONSerialization.jsonObject(with: replyData)) as? [String: Any]
+    }
+
+    private func scheduleIdleTrim() {
+        guard idleTrimInterval > 0 else { return }
+        idleTrimWorkItem?.cancel()
+        let expectedSeq = currentActivitySeq()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            guard self.currentActivitySeq() == expectedSeq else { return }
+            if let hook = self.onIdleTrim {
+                hook()
+                return
+            }
+            guard let eng = self.engine else { return }
+            _ = zy_engine_trim(eng, Int32(ZY_TRIM_LIGHT.rawValue))
+        }
+        idleTrimWorkItem = work
+        queue.asyncAfter(deadline: .now() + idleTrimInterval, execute: work)
+    }
+
+    private func schedulePrecompute(kind: ZyPrecomputeKind, payload: String?) {
+        precomputeWorkItem?.cancel()
+        let expectedSeq = currentActivitySeq()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            guard self.currentActivitySeq() == expectedSeq else { return }
+            guard let eng = self.engine, zy_engine_has_lm(eng) else { return }
+            _ = zy_engine_precompute(eng, Int32(kind.rawValue), payload)
+        }
+        precomputeWorkItem = work
+        queue.asyncAfter(deadline: .now() + 0.015, execute: work)
+    }
+
+    private func ensureSupportDirectory(for filePath: String) {
+        let dir = (filePath as NSString).deletingLastPathComponent
+        guard !dir.isEmpty else { return }
+        try? FileManager.default.createDirectory(
+            atPath: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+    }
+
+    private func lastErrorString(_ eng: OpaquePointer) -> String {
+        guard let cstr = zy_engine_last_error(eng) else { return "unknown error" }
+        return String(cString: cstr)
+    }
+}
+
+/// Allocates temporary NUL-terminated C strings for a struct-based C-ABI call
+/// and frees all of them when the arena is deallocated.
+private final class CStringArena {
+    private var pointers: [UnsafeMutablePointer<CChar>] = []
+
+    func cString(_ string: String?) -> UnsafePointer<CChar>? {
+        guard let string = string, let dup = strdup(string) else { return nil }
+        pointers.append(dup)
+        return UnsafePointer(dup)
+    }
+
+    deinit {
+        for ptr in pointers {
+            free(ptr)
+        }
     }
 }
 
@@ -255,8 +981,12 @@ private final class ReplyBox {
     var reply: [String: Any]?
 }
 
+private final class BoolBox {
+    var value = false
+}
+
 /// Tracks an in-flight async rank request so `waitOrRequestSync` can wait for
-/// its reply instead of queuing a duplicate round-trip.
+/// its reply instead of running a duplicate ranking pass.
 private final class InFlight {
     let generation: Int
     let group = DispatchGroup()
@@ -270,56 +1000,5 @@ private final class InFlight {
     func finish(_ reply: [String: Any]?) {
         self.reply = reply
         group.leave()
-    }
-}
-
-/// How to start the ranking daemon (ime/server.py).
-///
-/// A development build (ime/macos/build.sh) writes the command into
-/// Info.plist as ZhiyinServerCommand: the checkout's .venv Python and its
-/// ime/server.py, with the user's environment as it is. A release build
-/// (release/build_app.sh) has none and runs what it carries in
-/// Contents/Resources: python/bin/zhiyind (a copy of the bundled python3,
-/// named so Activity Monitor tells the daemon apart) with
-/// engine/ime/server.py, reading data/. The bundled Python runs isolated
-/// (-I: no PYTHON* variables, no user site-packages, not even the script's
-/// folder on sys.path, which server.py adds itself) and writes no bytecode
-/// (-B; -I would ignore PYTHONDONTWRITEBYTECODE): the bundle is read-only
-/// and signed.
-/// ZHIYIN_BUNDLED tells zhiyin/engine/paths.py to keep the user's files in
-/// ~/Library/Application Support/Zhiyin; the HF_* variables keep the model
-/// libraries off the network.
-struct DaemonCommand {
-    let executable: String
-    let arguments: [String]
-    /// The whole environment to run it with: this process's, plus the
-    /// bundled Python's variables.
-    let environment: [String: String]
-    /// Whether it is the release build's bundled Python.
-    let bundled: Bool
-
-    static let current: DaemonCommand? = resolve(Bundle.main)
-
-    static func resolve(_ bundle: Bundle) -> DaemonCommand? {
-        let inherited = ProcessInfo.processInfo.environment
-        if let command = bundle.infoDictionary?["ZhiyinServerCommand"] as? [String],
-           let executable = command.first {
-            return DaemonCommand(executable: executable, arguments: Array(command.dropFirst()),
-                                 environment: inherited, bundled: false)
-        }
-        guard let resources = bundle.resourceURL else { return nil }
-        let python = resources.appendingPathComponent("python/bin/zhiyind").path
-        let server = resources.appendingPathComponent("engine/ime/server.py").path
-        guard FileManager.default.isExecutableFile(atPath: python) else { return nil }
-        let extra = [
-            "ZHIYIN_BUNDLED": "1",
-            "ZHIYIN_DATA": resources.appendingPathComponent("data").path,
-            "HF_HUB_OFFLINE": "1",
-            "TRANSFORMERS_OFFLINE": "1",
-            "HF_HUB_DISABLE_TELEMETRY": "1",
-        ]
-        return DaemonCommand(executable: python, arguments: ["-I", "-B", server],
-                             environment: inherited.merging(extra) { _, new in new },
-                             bundled: true)
     }
 }

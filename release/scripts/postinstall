@@ -1,24 +1,23 @@
 #!/bin/bash
-# Runs as root after the package installed /Library/Input Methods/Zhiyin.app.
+# Runs as root after the package installs /Library/Input Methods/Zhiyin.app.
 # Its output goes to /var/log/install.log. Never fails the install.
 #
 # 1. Touches /Library/Input Methods and registers Zhiyin.app with Launch
-#    Services so HIToolbox and Launch Services see the updated bundle right away.
-# 2. Installs the login agent /Library/LaunchAgents/org.zhiyin.engine.app.plist
-#    (from the app's Resources), which starts the ranking daemon at every
-#    user's login, and starts it now for the user at the console.
-# 3. Clears per-user IntlDataCache files (at the root of DARWIN_USER_CACHE_DIR
-#    as well as per-app subdirectories) so 知音 appears in System Settings ->
-#    Keyboard -> Input Sources without a logout/login.
-# 4. Starts a one-shot job in that user's login session (org.zhiyin.register),
-#    which waits for installd to finish, clears the pasteboard modification-date
-#    cache, registers/enables 知音 via TIS, refreshes TextInputMenuAgent and
-#    TextInputSwitcher, and starts the input method cleanly after exit.
+#    Services so HIToolbox and Launch Services see the updated native bundle.
+# 2. Ensures the obsolete 0.7.x LaunchAgent (/Library/LaunchAgents/org.zhiyin.engine.app.plist),
+#    any stray legacy Python ranking daemon, and obsolete engine.sock files are
+#    removed, while preserving ~/Library/Application Support/Zhiyin/{model.json,config.json,packs}.
+#    Zhiyin v1.0 runs entirely in-process and installs NO engine LaunchAgent!
+# 3. Schedules a one-shot job in the console user's login session
+#    (org.zhiyin.register -> `Zhiyin --register-later`), which waits for
+#    installd to finish, clears HIToolbox caches, registers/enables 知音 via
+#    TIS, refreshes TextInputMenuAgent and TextInputSwitcher, and starts the
+#    native input method cleanly after exit.
 set -u
 APP="/Library/Input Methods/Zhiyin.app"
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-LABEL=org.zhiyin.engine.app
-AGENT="/Library/LaunchAgents/$LABEL.plist"
+LEGACY_LABEL="org.zhiyin.engine.app"
+LEGACY_AGENT="/Library/LaunchAgents/$LEGACY_LABEL.plist"
 log() { echo "Zhiyin postinstall: $*"; }
 
 touch "/Library/Input Methods" "$APP" 2>/dev/null || true
@@ -27,56 +26,50 @@ if [ -x "$LSREG" ]; then
 fi
 rm -f -- /Library/Caches/com.apple.IntlDataCache* 2>/dev/null || true
 
-if install -m 644 -o root -g wheel "$APP/Contents/Resources/$LABEL.plist" "$AGENT"; then
-  log "installed $AGENT"
-else
-  log "could not install $AGENT: the daemon starts at the first keystroke instead"
+# Remove obsolete 0.7.x engine LaunchAgent if still present.
+if [ -f "$LEGACY_AGENT" ]; then
+  rm -f "$LEGACY_AGENT" && log "removed obsolete 0.7.x LaunchAgent $LEGACY_AGENT"
 fi
 
 USER_NAME="$(stat -f %Su /dev/console 2>/dev/null || true)"
 case "$USER_NAME" in
   "" | root | loginwindow | _mbsetupuser)
-    log "no user at the console: 知音 is set up at the next login"
+    log "no user at the console: 知音 will be ready at the next login"
     exit 0
     ;;
 esac
 USER_ID="$(id -u "$USER_NAME")"
+USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
 
 if [ -x "$LSREG" ]; then
   launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" \
     "$LSREG" -f -R -trusted "$APP" 2>/dev/null || true
 fi
 
-# Stop any input method or stray daemon that macOS HIToolbox may have
-# launched mid-install while files inside Zhiyin.app were half-replaced
-# (otherwise that stale daemon keeps the socket lock and blocks the new one).
-pkill -x Zhiyin 2>/dev/null || true
-launchctl bootout "gui/$USER_ID/$LABEL" 2>/dev/null || true
+# Stop any mid-install Zhiyin process or stray legacy 0.7.x daemon and clean
+# obsolete socket files while keeping user data (model.json, config.json, packs)
+# untouched.
+pkill -TERM -x Zhiyin 2>/dev/null || true
+launchctl bootout "gui/$USER_ID/$LEGACY_LABEL" 2>/dev/null || true
 BUNDLED_DAEMON='Zhiyin\.app/Contents/Resources/engine/ime/server\.py'
 if pkill -TERM -f "$BUNDLED_DAEMON" 2>/dev/null; then
-  log "stopped stray mid-install ranking daemon(s)"
+  log "stopped stray legacy ranking daemon(s)"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     pgrep -f "$BUNDLED_DAEMON" >/dev/null || break
     sleep 0.5
   done
 fi
+pkill -TERM -x zhiyind 2>/dev/null || true
 
-# Bootstrap the freshly installed login agent. RunAtLoad starts the new daemon.
-if [ -f "$AGENT" ] && { launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null \
-     || { sleep 1; launchctl bootstrap "gui/$USER_ID" "$AGENT" 2>/dev/null; }; }; then
-  log "started the ranking daemon for $USER_NAME"
-else
-  log "the ranking daemon of $USER_NAME starts at the first keystroke"
+if [ -n "$USER_HOME" ]; then
+  SUPPORT="$USER_HOME/Library/Application Support/Zhiyin"
+  rm -f "$SUPPORT/engine.sock" "$SUPPORT/engine.sock.lock" 2>/dev/null || true
 fi
 
-# Leave per-user IntlDataCache refresh and imklaunchagent / TextInputMenuAgent
-# restarts to the post-install one-shot job (org.zhiyin.register ->
-# `Zhiyin --register-later`) after `installd` finishes, so we do not race
-# HIToolbox rebuilding IntlDataCache.le.kbdx twice during upgrade.
-
-# The job waits for installd to finish, refreshes the pasteboard/TIS caches
-# post-install, registers/enables 知音 if needed, restarts imklaunchagent &
-# input menu agents once cleanly, and starts Zhiyin.app.
+# Schedule the one-shot post-install registration job (org.zhiyin.register ->
+# `Zhiyin --register-later`), which waits for installd to finish, refreshes the
+# pasteboard/TIS caches cleanly, registers/enables 知音 if needed, restarts
+# imklaunchagent & input menu agents once, and launches Zhiyin.app.
 REGISTER="$APP/Contents/Resources/org.zhiyin.register.plist"
 launchctl bootout "gui/$USER_ID/org.zhiyin.register" 2>/dev/null || true
 if launchctl bootstrap "gui/$USER_ID" "$REGISTER" 2>/dev/null \

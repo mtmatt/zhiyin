@@ -979,7 +979,7 @@ final class ZhiyinInputController: IMKInputController {
         hasRanking = usable != nil
         selected = 0
         if text == peak { peakShown = Array(candidates.prefix(pageSize)) }
-        status = usable == nil ? "排序服務啟動中…（Enter 送出注音）" : (candidates.isEmpty ? "沒有符合的詞" : "")
+        status = usable == nil ? "引擎載入中…（Enter 送出注音）" : (candidates.isEmpty ? "沒有符合的詞" : "")
     }
 
     private func move(by step: Int, client: IMKTextInput) {

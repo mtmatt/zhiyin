@@ -2,10 +2,13 @@
 
 A release is a signed, notarized installer package,
 `build/dist/Zhiyin-<version>.pkg`, for Apple silicon Macs on macOS 14 or later. It
-installs `Zhiyin.app` to `/Library/Input Methods/` with everything it runs:
-its own Python, the packages in `requirements-runtime.txt`, the lexicons, the
-PTT n-gram table and the LM already quantized. Input and ranking run entirely
-offline; only the manual or opt-in daily update check contacts GitHub.
+installs `Zhiyin.app` to `/Library/Input Methods/` as a single-process native
+input method with **zero Python, zero Unix socket, and zero background
+LaunchAgent daemon**: the Swift frontend links `libzhiyin_core.a` + static
+`llama.cpp` directly and ships the `ZYLX0001` mmap lexicon, `ZYNG0001` mmap
+n-gram table, Q8_0 GGUF + `ZYPLE001` PLE sidecar + `tokenizer.json`, `v03`
+models, and built-in domain packs. Input and ranking run entirely offline; only
+the manual or opt-in daily update check contacts GitHub.
 Releases are built on the maintainer's Mac, not in CI.
 
 ## One-time setup
@@ -26,25 +29,19 @@ Releases are built on the maintainer's Mac, not in CI.
    Security → App-Specific Passwords). Never put credentials in the
    repository.
 
-3. **Python.** In `build_app.sh`, set `PYTHON_URL` to a
-   [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases)
-   build of CPython 3.12, `cpython-3.12.*-aarch64-apple-darwin-install_only_stripped.tar.gz`,
-   and `PYTHON_SHA256` to its hash from that release's `SHA256SUMS`. The build
-   stops until both are set, and checks the download against the hash.
-4. **uv** (`brew install uv`), which installs the pinned wheels.
-5. **Data**: `tools/fetch_data.sh` (lexicons, McBopomofo's license, the
-   PTT tables), then the quantized LM:
+3. **Rust & static `llama.cpp`.** Install Rust (`rustup`) and build the pinned
+   static `llama.cpp` archives once:
 
    ```bash
-   .venv/bin/python tools/quantize_mlx.py --device gpu
+   tools/build_llama_static.sh macos-metal
    ```
 
-   It writes `data/models/zhiyin-1-motif-0.1b-mlx-8bit/` from the bf16
-   weights of `mtmattqq/Zhiyin-1-Motif-0.1B` and checks the saved weights are
-   exactly those the daemon makes when it quantizes at load time. On the GPU
-   it gives the 8-bit weights the evaluation ran, which the Hugging Face
-   repository also keeps in `mlx-8bit/`; on the CPU (the default, for when
-   the GPU is busy) a few weights round differently.
+4. **Native runtime data**: `tools/fetch_data.sh` (lexicons, McBopomofo's
+   license, the PTT tables), plus the exported native binary assets under
+   `data/`: `lexicon.zylx` (`ZYLX0001`), `corpora/ptt/char3.zyng` (`ZYNG0001`),
+   `models/zhiyin-2.1-motif-0.1b-q8_0.gguf`,
+   `models/zhiyin-2.1-motif-0.1b-q8_0.ple_layer0.zyple` (`ZYPLE001`),
+   `models/tokenizer.json`, and `models/v03/`.
 
 ## Publishing a new model
 
@@ -81,8 +78,8 @@ runs the four steps below, each of which can also run alone, and prints the
 
 | Script         | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `build_app.sh` | Builds the Swift binary (arm64, `-O`) and assembles `build/dist/Zhiyin.app`: Info.plist without `ZhiyinServerCommand` and with the version, Python with the pinned wheels (pruned, bytecode precompiled; the download and the wheels cached in `build/cache/`), the engine, the data, the licenses, `uninstall.sh`. Fails if a wheel or binary needs a newer macOS than `MIN_MACOS` (default 14.0; mlx has no macOS 13 wheels), if anything installed is not pinned, or if any file of `data/personal/` ended up inside. Ends with a smoke test of the bundled engine and of `ime/server.py`, `sync.py` and `settings.py` starting (CPU only). |
-| `sign.sh`      | Signs every Mach-O file inside the app, deepest first, then the app: Developer ID Application, hardened runtime, secure timestamp; the Python executables (`python3.12`, and its copy `zhiyind` as `org.zhiyin.inputmethod.zhiyind`) with `python.entitlements` (see the comments there). Verifies with `codesign --verify --deep --strict`.                                                                                                                                                                                                                                                                                                   |
+| `build_app.sh` | Builds `libzhiyin_core.a` (`--features zhiyin-lm/static-llama`), links the Swift binary (`arm64`, `-O`, Metal + Foundation + MetalKit + `-lc++`) against `libzhiyin_core.a` + static `llama.cpp`, and assembles `build/dist/Zhiyin.app` with zero Python and zero LaunchAgent daemon: `Info.plist`, `org.zhiyin.register.plist`, `packs/`, `data/` (`ZYLX0001`, `ZYNG0001`, GGUF, `ZYPLE001`, `tokenizer.json`, `v03`), licenses, and `uninstall.sh`. Fails if any Python/daemon file or `data/personal/` file leaks inside, if any binary header or `MIN_MACOS` check fails, or if `Zhiyin --status` fails. |
+| `sign.sh`      | Signs any nested Mach-O files deepest first, then `Zhiyin.app`: Developer ID Application, hardened runtime, secure timestamp. Verifies with `codesign --verify --deep --strict`. |
 | `pkg.sh`       | `pkgbuild` (not relocatable, to `/Library/Input Methods`, with `scripts/preinstall` and `scripts/postinstall`), then `productbuild` with arm64 and the minimum macOS required, signed with Developer ID Installer.                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `notarize.sh`  | `notarytool submit --wait` with the `zhiyin-notary` profile (printing Apple's log if rejected), `stapler staple`, `spctl -a -t install`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
@@ -93,25 +90,20 @@ n-gram loaded.
 
 ## What the package does on install
 
-- `preinstall` stops the input method and the app's ranking daemon. For the
-  user at the console it also retires a development setup from this
-  repository: the launchd agents `org.zhiyin.engine` and
-  `org.bestjuein.engine` (stopped, plists removed), development daemons, and
-  the copies `~/Library/Input Methods/Zhiyin.app` and `Shouma.app`.
+- `preinstall` stops the input method (waiting briefly so native `Zhiyin`
+  saves personal counts on `SIGTERM`), unloads and removes the obsolete 0.7.x
+  LaunchAgent `/Library/LaunchAgents/org.zhiyin.engine.app.plist`, and stops
+  any legacy 0.7.x Python daemons (`server.py` / `zhiyind`) and dev launchd
+  agents while preserving `~/Library/Application Support/Zhiyin/{model.json,config.json,packs}`.
   Everything it does is logged to `/var/log/install.log`.
 - The installer writes the new app into the old one (`BundleOverwriteAction`
   is empty in `pkg.sh`) and deletes the files the new version lacks. With
   `upgrade`, which 0.1.11 and earlier used, it moved the old app away first;
   macOS scanned the input methods in that gap (under a second) and removed
   知音 from the user's input sources at every update.
-- `postinstall` installs the login agent
-  `/Library/LaunchAgents/org.zhiyin.engine.app.plist` (from the app's
-  Resources), which starts the ranking daemon at every user's login, and
-  loads it for the console user. macOS shows a notification that 知音 added
-  a background item. (The app registering its own agent with SMAppService
-  answered "not found" for an app in `/Library/Input Methods`.) It clears
-  the user's `com.apple.IntlDataCache*` files, refreshes `TextInputMenuAgent`
-  and `TextInputSwitcher`, and loads a one-shot job in the user's session,
+- `postinstall` ensures the obsolete 0.7.x LaunchAgent and stale `engine.sock`
+  files are gone (no engine LaunchAgent is installed in v1.0), refreshes
+  Launch Services, and loads a one-shot job in the user's session,
   `org.zhiyin.register` (`Contents/Resources/org.zhiyin.register.plist`). Its
   `Zhiyin --register-later` waits for `installd` to finish, clears HIToolbox's
   `AppleIntlFileCacheModificationDatePasteboard` cache and per-user
@@ -154,24 +146,20 @@ setup again.
 
 ## Runtime layout
 
-| Path in `Zhiyin.app/Contents/`          | What                                                                                                                                                                                                                                                                                  |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MacOS/Zhiyin`                          | The input method. `--register-later`, `--unregister`, `--run-daemon` run the installer's, the uninstaller's and the login agent's jobs instead, and `--register` the installer's at once, by hand (`ime/macos/Setup.swift`).                                                          |
-| `Resources/python/`                     | CPython 3.12 and the runtime packages. The daemon runs as `bin/zhiyind -I -B engine/ime/server.py` (`zhiyind` is a copy of `python3.12`, so Activity Monitor shows the daemon by name), with `ZHIYIN_BUNDLED=1`, `ZHIYIN_DATA=Resources/data` and `HF_HUB_OFFLINE=1`.                 |
-| `Resources/engine/`                     | The checkout's layout: `zhiyin/engine/`, `zhiyin/lm.py`, `zhiyin/char_ngram.py`, `zhiyin/collision_stats.py`, `zhiyin/platforms.py`, `ime/server.py`, `ime/sync.py`, `ime/settings.py`, the domain packs in `packs/`, and the `BUNDLED` mark beside `zhiyin/` (see `engine.BUNDLED`). |
-| `Resources/data/`                       | McBopomofo, the PTT lexicon, counts and n-gram table, `models/zhiyin-1-motif-0.1b-mlx-8bit/`.                                                                                                                                                                                         |
-| `Resources/org.zhiyin.engine.app.plist` | The login agent, which postinstall copies to `/Library/LaunchAgents/`.                                                                                                                                                                                                                |
-| `Resources/org.zhiyin.register.plist`   | The one-shot job postinstall loads to add 知音 to the input sources.                                                                                                                                                                                                                  |
+| Path in `Zhiyin.app/Contents/`        | What                                                                                                                                                                                                                  |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MacOS/Zhiyin`                        | Single-process native input method (Swift + `libzhiyin_core.a` + static `llama.cpp`). CLI modes: `--register`, `--register-later`, `--unregister`, `--status` (`ime/macos/Setup.swift`).                             |
+| `Resources/packs/`                    | Optional built-in domain packs (`acg/`, `medical/`, `taiwan_local/`).                                                                                                                                                 |
+| `Resources/data/`                     | `lexicon.zylx` (`ZYLX0001`), `corpora/ptt/char3.zyng` (`ZYNG0001`), `models/<model>.gguf`, `models/<model>.ple_layer0.zyple` (`ZYPLE001`), `models/tokenizer.json`, and `models/v03/`.                                |
+| `Resources/org.zhiyin.register.plist` | The one-shot job postinstall loads to add 知音 to the input sources.                                                                                                                                                   |
 
 The user's own files stay in `~/Library/Application Support/Zhiyin/`:
-`model.json` (learned counts), `config.json` (settings), `server.log`, the
-socket, and `ime_log.jsonl` only if the typing log is turned on. The bundled
-tools run like this:
+`model.json` (learned counts), `config.json` (settings), `packs/` (user domain
+packs), and `ime_log.jsonl` only if the typing log is turned on. To inspect the
+native bundle configuration, run:
 
 ```bash
-Z="/Library/Input Methods/Zhiyin.app/Contents/Resources"
-"$Z/python/bin/python3" -I -B "$Z/engine/ime/settings.py" status
-"$Z/python/bin/python3" -I -B "$Z/engine/ime/sync.py" enable ~/Library/Mobile\ Documents/com~apple~CloudDocs/Zhiyin
+"/Library/Input Methods/Zhiyin.app/Contents/MacOS/Zhiyin" --status
 ```
 
 ## Uninstalling

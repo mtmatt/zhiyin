@@ -44,10 +44,9 @@
 	<string>icon.tiff</string>
 	<key>TISIconIsTemplate</key>
 	<true/>
-	<key>ZhiyinServerCommand</key>
-	<array>
-		<string>__PYTHON__</string>
-		<string>__SERVER__</string>
-	</array>
+	<key>ZhiyinDataDir</key>
+	<string>__DATA_DIR__</string>
+	<key>ZhiyinPacksDir</key>
+	<string>__PACKS_DIR__</string>
 </dict>
 </plist>

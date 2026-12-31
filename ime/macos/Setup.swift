@@ -4,14 +4,14 @@ import Carbon
 import Darwin
 import Foundation
 
-/// What the release build does besides typing: the command-line modes the
-/// installer, the uninstaller and the login agent run (see main.swift). The
-/// login agent itself, /Library/LaunchAgents/org.zhiyin.engine.app.plist,
-/// is installed and removed by the package's scripts.
+/// What the native v1.0 app does besides typing: the command-line modes used
+/// by the installer, the uninstaller, and native diagnostics (see main.swift).
+/// There is no Python runtime, Unix socket, or background LaunchAgent daemon.
 enum Setup {
     private static let lsregisterPath =
         "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     private static let systemBundlePath = "/Library/Input Methods/Zhiyin.app"
+    private static let legacyLaunchAgentPath = "/Library/LaunchAgents/org.zhiyin.engine.app.plist"
     private static let intlModDatePasteboard = "AppleIntlFileCacheModificationDatePasteboard"
 
     private static func log(_ message: String) {
@@ -290,21 +290,47 @@ enum Setup {
         return 0
     }
 
-    /// `Zhiyin --run-daemon`, the login agent's program: becomes the ranking
-    /// daemon (execve, so launchd watches the daemon itself), started the
-    /// way the input method starts it, with its output in server.log.
-    /// Returns only if that fails.
-    static func runDaemon() -> Int32 {
-        guard let command = DaemonCommand.current else {
-            log("no daemon command")
-            return 1
+    /// `Zhiyin --status`: prints native runtime configuration, C-ABI version,
+    /// resolved asset paths, TIS registration state, and checks for any
+    /// obsolete 0.7.x LaunchAgent plist. Returns 0 when the C-ABI matches.
+    static func status() -> Int32 {
+        let bundle = Bundle.main
+        let version = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let runtimeAPI = zy_api_version()
+        let expectedAPI = UInt32(ZY_API_VERSION)
+        let paths = NativeEnginePaths.resolve(bundle: bundle)
+        let fm = FileManager.default
+
+        func mark(_ path: String?) -> String {
+            guard let path = path else { return "none" }
+            return fm.fileExists(atPath: path) ? path : "\(path) (missing)"
         }
-        let argv = [command.executable] + command.arguments + ["--redirect-output"]
-        let env = command.environment.map { "\($0.key)=\($0.value)" }
-        var cArgv: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
-        var cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup($0) } + [nil]
-        execve(command.executable, &cArgv, &cEnv)
-        perror("execve \(command.executable)")
-        return 1
+
+        print("Zhiyin \(version) (native single-process, zero Python)")
+        print("  bundle:       \(bundle.bundlePath)")
+        print("  c-abi:        v\(runtimeAPI) (expected v\(expectedAPI))")
+        print("  backend:      \(paths.disableLM ? "disabled (ZHIYIN_NO_LM)" : paths.backendDescription)")
+        print("  low_memory:   \(paths.lowMemoryMode ? "yes" : "no")")
+        print("  data_dir:     \(mark(paths.dataDir))")
+        print("  lexicon_mmap: \(mark(paths.lexiconMmap))")
+        print("  ngram_mmap:   \(mark(paths.ngramMmap))")
+        print("  gguf:         \(mark(paths.ggufPath))")
+        print("  ple:          \(mark(paths.plePath))")
+        print("  tokenizer:    \(mark(paths.tokenizerPath))")
+        print("  v03_dir:      \(mark(paths.v03Dir))")
+        print("  builtin_packs:\(paths.builtinPacksDir.map { " \(mark($0))" } ?? " none")")
+        print("  personal:     \(mark(paths.personalPath))")
+        print("  config:       \(mark(paths.configPath))")
+
+        if let bundleID = bundle.bundleIdentifier {
+            let registered = !inputSources(bundleID, all: true).isEmpty
+            let enabled = !inputSources(bundleID, all: false).isEmpty
+            print("  input_source: registered=\(registered), enabled=\(enabled)")
+        }
+
+        if fm.fileExists(atPath: legacyLaunchAgentPath) {
+            print("  warning:      obsolete 0.7.x LaunchAgent found at \(legacyLaunchAgentPath)")
+        }
+        return runtimeAPI == expectedAPI ? 0 : 1
     }
 }

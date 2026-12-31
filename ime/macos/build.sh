@@ -1,25 +1,106 @@
 #!/bin/bash
-# Builds build/macos/Zhiyin.app (知音), ad-hoc signed. Installing is
-# separate: copy the app into ~/Library/Input Methods/ (see ime/README.md).
+# Builds build/macos/Zhiyin.app (知音), ad-hoc signed, with the in-process
+# native Rust `zhiyin-core` engine + static `llama.cpp` (zero Python, zero
+# Unix socket, zero LaunchAgent daemon).
+#
+# Environment overrides:
+#   MIN_MACOS              Deployment target (default: 14.0)
+#   ZHIYIN_LINK_MODE       "static" (default) or "dynamic" (libzhiyin_core.dylib)
+#   ZHIYIN_CORE_LIB        Explicit path to libzhiyin_core.a or libzhiyin_core.dylib
+#   ZHIYIN_LLAMA_STATIC_DIR Path to static llama.cpp archives (default:
+#                          build/llama-static/macos-metal, fallback macos-cpu)
+#   SKIP_CARGO_BUILD=1     Skip running `cargo build` when ZHIYIN_CORE_LIB is built
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 APP="$ROOT/build/macos/Zhiyin.app"
+MIN_MACOS="${MIN_MACOS:-14.0}"
+LINK_MODE="${ZHIYIN_LINK_MODE:-static}"
+RUST_MANIFEST="$ROOT/rust/Cargo.toml"
+INCLUDE_DIR="$ROOT/rust/zhiyin-core/include"
+
+die() { echo "build.sh: $*" >&2; exit 1; }
+
+# Locate static llama.cpp archives (built via tools/build_llama_static.sh).
+if [ -n "${ZHIYIN_LLAMA_STATIC_DIR:-}" ]; then
+  LLAMA_DIR="$ZHIYIN_LLAMA_STATIC_DIR"
+elif [ -d "$ROOT/build/llama-static/macos-metal" ]; then
+  LLAMA_DIR="$ROOT/build/llama-static/macos-metal"
+elif [ -d "$ROOT/build/llama-static/macos-cpu" ]; then
+  LLAMA_DIR="$ROOT/build/llama-static/macos-cpu"
+else
+  die "static llama.cpp archives not found; run: tools/build_llama_static.sh macos-metal"
+fi
+
+for archive in libllama.a libggml.a libggml-cpu.a libggml-base.a; do
+  [ -f "$LLAMA_DIR/$archive" ] || die "missing $LLAMA_DIR/$archive (run tools/build_llama_static.sh macos-metal)"
+done
+
+# Build libzhiyin_core unless caller supplied a prebuilt archive/dylib.
+if [ -z "${ZHIYIN_CORE_LIB:-}" ]; then
+  if [ "${SKIP_CARGO_BUILD:-0}" != "1" ]; then
+    echo "building rust/zhiyin-core (release, static-llama)..."
+    MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" \
+    ZHIYIN_LLAMA_STATIC_DIR="$LLAMA_DIR" \
+      cargo build --release --manifest-path "$RUST_MANIFEST" \
+        -p zhiyin-core --features zhiyin-lm/static-llama
+  fi
+  if [ "$LINK_MODE" = "dynamic" ]; then
+    CORE_LIB="$ROOT/rust/target/release/libzhiyin_core.dylib"
+  else
+    CORE_LIB="$ROOT/rust/target/release/libzhiyin_core.a"
+  fi
+else
+  CORE_LIB="$ZHIYIN_CORE_LIB"
+  case "$CORE_LIB" in
+    *.dylib) LINK_MODE="dynamic" ;;
+    *) LINK_MODE="static" ;;
+  esac
+fi
+
+[ -f "$CORE_LIB" ] || die "native engine library not found at $CORE_LIB"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# The same sources and flags as release/build_app.sh.
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 \
+LINK_ARGS=()
+if [ "$LINK_MODE" = "dynamic" ]; then
+  mkdir -p "$APP/Contents/Frameworks"
+  cp "$CORE_LIB" "$APP/Contents/Frameworks/libzhiyin_core.dylib"
+  install_name_tool -id "@rpath/libzhiyin_core.dylib" "$APP/Contents/Frameworks/libzhiyin_core.dylib"
+  LINK_ARGS+=(
+    -L "$APP/Contents/Frameworks" -lzhiyin_core
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks
+  )
+else
+  LINK_ARGS+=("$CORE_LIB")
+fi
+
+# Static llama.cpp + Metal / C++ runtime link flags.
+LINK_ARGS+=(-L "$LLAMA_DIR" -lllama -lggml -lggml-cpu)
+if [ -f "$LLAMA_DIR/libggml-metal.a" ]; then
+  LINK_ARGS+=(-lggml-metal)
+fi
+if [ -f "$LLAMA_DIR/libggml-blas.a" ]; then
+  LINK_ARGS+=(-lggml-blas -framework Accelerate)
+fi
+LINK_ARGS+=(-lggml-base -lc++)
+
+# The same sources and frameworks as release/build_app.sh.
+swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
+  -import-objc-header "$HERE/ZhiyinCoreBridge.h" \
+  -I "$INCLUDE_DIR" \
   -framework Cocoa -framework InputMethodKit -framework Carbon \
+  -framework Metal -framework Foundation -framework MetalKit \
   "$HERE/main.swift" "$HERE/InputController.swift" "$HERE/Punctuation.swift" \
   "$HERE/CandidatePanel.swift" "$HERE/EngineClient.swift" "$HERE/Setup.swift" \
   "$HERE/UpdateChecker.swift" "$HERE/ScreenReader.swift" "$HERE/ScreenText.swift" \
+  "${LINK_ARGS[@]}" \
   -o "$APP/Contents/MacOS/Zhiyin"
 
-sed -e "s|__PYTHON__|$ROOT/.venv/bin/python|" \
-    -e "s|__SERVER__|$ROOT/ime/server.py|" \
+sed -e "s|__DATA_DIR__|$ROOT/data|" \
+    -e "s|__PACKS_DIR__|$ROOT/packs|" \
     "$HERE/Info.plist" > "$APP/Contents/Info.plist"
 # A new build number each build: macOS caches an input method's icon per
 # version, and would otherwise keep showing the old one.
@@ -37,9 +118,8 @@ CFBundleDisplayName = "知音";
 STRINGS
 done
 codesign --force --sign - "$APP"
-echo "built $APP"
+echo "built $APP (native in-process, link_mode=$LINK_MODE)"
 if [ -d "/Library/Input Methods/Zhiyin.app" ]; then
-  # Its login agent's daemon would serve this build too (ime/README.md).
-  echo "warning: the installed 知音 package is in /Library/Input Methods/; remove it" \
-       "(its Contents/Resources/uninstall.sh) before installing this build" >&2
+  echo "warning: an installed 知音 package is in /Library/Input Methods/; remove it" \
+       "(its Contents/Resources/uninstall.sh) to avoid Launch Services bundle collisions" >&2
 fi

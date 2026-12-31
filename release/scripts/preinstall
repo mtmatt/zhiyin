@@ -3,26 +3,25 @@
 # Its output goes to /var/log/install.log. Nothing here may fail the install:
 # every step is best effort and says what it did.
 #
-# 1. Stops the input method (the release app and any development build: both
-#    run as "Zhiyin", the old name as "Shouma") and the release app's ranking
-#    daemons, for every user; a daemon saves its counts when stopped.
-# 2. For the user at the console, retires a development setup from this
-#    repository, which would otherwise compete with the installed app (the
-#    first daemon to start keeps the lock, and a development daemon keeps its
-#    counts in its checkout): stops its daemons and its launchd agents
-#    (org.zhiyin.engine, and org.bestjuein.engine from before the rename)
-#    and removes their plists, and the copies of the app in
-#    ~/Library/Input Methods/. The checkout, its data and
-#    ~/Library/Application Support/Zhiyin are left alone.
-#    It also unloads the release app's own login agent for that user.
+# 1. Stops the input method (Zhiyin, or old Shouma) so native Zhiyin flushes
+#    personal counts on SIGTERM before the bundle is updated in place.
+# 2. Removes the obsolete 0.7.x LaunchAgent (/Library/LaunchAgents/org.zhiyin.engine.app.plist)
+#    and stops any legacy Python ranking daemons (server.py / zhiyind), waiting
+#    so a 0.7.x daemon saves its counts before exiting.
+# 3. For the user at the console, retires legacy development launchd agents
+#    (org.zhiyin.engine, org.bestjuein.engine), dev daemons, obsolete Unix
+#    socket/lock files, and copies of the app in ~/Library/Input Methods/.
+#    User data in ~/Library/Application Support/Zhiyin/{model.json,config.json,packs}
+#    is strictly preserved!
 # The previous release app is left in place: the package writes the new
 # version into it (BundleOverwriteAction in release/pkg.sh). If the app is
 # missing even for a moment, macOS removes 知音 from the input sources.
 set -u
-APP="/Library/Input Methods/Zhiyin.app"
+LEGACY_LABEL="org.zhiyin.engine.app"
+LEGACY_AGENT="/Library/LaunchAgents/$LEGACY_LABEL.plist"
 log() { echo "Zhiyin preinstall: $*"; }
 
-# Waits up to 5 s for processes matching `pkill` arguments to exit.
+# Waits up to 5 s for processes matching `pgrep` arguments to exit.
 wait_gone() {
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     pgrep "$@" >/dev/null || return 0
@@ -37,47 +36,54 @@ case "$USER_NAME" in
     ;;
   *)
     USER_ID="$(id -u "$USER_NAME")"
-    # Unload the release app's login agent BEFORE killing the daemon so launchd
-    # does not respawn a stale daemon mid-install.
-    if launchctl bootout "gui/$USER_ID/org.zhiyin.engine.app" 2>/dev/null; then
-      log "stopped the login agent org.zhiyin.engine.app of $USER_NAME"
+    # Unload the obsolete 0.7.x login agent BEFORE killing any legacy daemon
+    # so launchd does not respawn it mid-upgrade.
+    if launchctl bootout "gui/$USER_ID/$LEGACY_LABEL" 2>/dev/null; then
+      log "unloaded obsolete 0.7.x login agent $LEGACY_LABEL of $USER_NAME"
     fi
     ;;
 esac
 
+if [ -f "$LEGACY_AGENT" ]; then
+  rm -f "$LEGACY_AGENT" && log "removed obsolete 0.7.x LaunchAgent $LEGACY_AGENT"
+fi
+
 for name in Zhiyin Shouma; do
-  if pkill -x "$name"; then
+  if pkill -TERM -x "$name" 2>/dev/null; then
     log "stopped the running $name input method"
+    wait_gone -x "$name"
   fi
 done
+
 BUNDLED_DAEMON='Zhiyin\.app/Contents/Resources/engine/ime/server\.py'
-if pkill -TERM -f "$BUNDLED_DAEMON"; then
-  log "stopped the release app's ranking daemon(s)"
+if pkill -TERM -f "$BUNDLED_DAEMON" 2>/dev/null; then
+  log "stopped legacy 0.7.x bundled ranking daemon(s)"
   wait_gone -f "$BUNDLED_DAEMON"
+fi
+if pkill -TERM -x zhiyind 2>/dev/null; then
+  log "stopped legacy 0.7.x zhiyind process(es)"
+  wait_gone -x zhiyind
 fi
 
 case "$USER_NAME" in
   "" | root | loginwindow | _mbsetupuser)
-    log "no user at the console: development setups left as they are"
+    log "no user at the console: per-user cleanup skipped"
     ;;
   *)
     USER_ID="$(id -u "$USER_NAME")"
     USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
     for label in org.zhiyin.engine org.bestjuein.engine; do
       if launchctl bootout "gui/$USER_ID/$label" 2>/dev/null; then
-        log "stopped the development launchd agent $label of $USER_NAME"
+        log "stopped legacy development launchd agent $label of $USER_NAME"
       fi
       plist="$USER_HOME/Library/LaunchAgents/$label.plist"
       if [ -n "$USER_HOME" ] && [ -f "$plist" ]; then
-        rm -f "$plist" && log "removed $plist (ime/agent.sh install makes it again)"
+        rm -f "$plist" && log "removed legacy plist $plist"
       fi
     done
-    # A Python running some checkout's ime/server.py. Any case (-i): Homebrew's
-    # framework Python runs as .../Python.app/Contents/MacOS/Python.
+
     DEV_DAEMON='/(python[0-9.]*|zhiyind) (.* )?([^ ]*/)?ime/server\.py( |$)'
     stopped=
-    # The daemon writes its pid into its lock file: stop that one first, if
-    # it still runs ime/server.py (the pid may since belong to another process).
     for dir in Zhiyin BestJuein; do
       lockfile="$USER_HOME/Library/Application Support/$dir/engine.sock.lock"
       if [ -n "$USER_HOME" ] && [ -f "$lockfile" ]; then
@@ -88,13 +94,21 @@ case "$USER_NAME" in
         fi
       fi
     done
-    if pkill -TERM -i -u "$USER_ID" -f "$DEV_DAEMON"; then
+    if pkill -TERM -i -u "$USER_ID" -f "$DEV_DAEMON" 2>/dev/null; then
       stopped=1
     fi
     if [ -n "$stopped" ]; then
-      log "stopped development ranking daemon(s) of $USER_NAME"
+      log "stopped legacy development ranking daemon(s) of $USER_NAME"
       wait_gone -i -u "$USER_ID" -f "$DEV_DAEMON"
     fi
+
+    # Remove obsolete Unix socket/lock files only; preserve model.json,
+    # config.json, packs/, messages.jsonl, and ime_log*.jsonl.
+    if [ -n "$USER_HOME" ]; then
+      SUPPORT="$USER_HOME/Library/Application Support/Zhiyin"
+      rm -f "$SUPPORT/engine.sock" "$SUPPORT/engine.sock.lock" 2>/dev/null || true
+    fi
+
     for old in Zhiyin.app Shouma.app; do
       copy="$USER_HOME/Library/Input Methods/$old"
       if [ -n "$USER_HOME" ] && [ -d "$copy" ]; then
