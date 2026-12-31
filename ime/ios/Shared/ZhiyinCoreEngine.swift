@@ -76,6 +76,7 @@ final class ZhiyinCoreEngine {
 
     private let configuration: Configuration
     private let queue = DispatchQueue(label: "org.zhiyin.engine", qos: .userInitiated)
+    private let loaderQueue = DispatchQueue(label: "org.zhiyin.loader", qos: .utility)
     private let log = Logger(subsystem: "org.zhiyin.keyboard", category: "engine")
     private var pressure = MemoryPressurePolicy()
     private var criticalPressure: DispatchSourceMemoryPressure?
@@ -86,10 +87,12 @@ final class ZhiyinCoreEngine {
     /// The keyboard can be terminated at any time, without a word.
     private static let commitsPerSave = 10
 
-    /// What the main thread tells work already waiting in the queue.
+    /// What the main thread tells work already waiting in the queues.
     private struct Signals {
         var latestRank = 0
         var wantsModel = false
+        var modelLoadGeneration = 0
+        var isTornDown = false
     }
     private let signals = OSAllocatedUnfairLock(initialState: Signals())
 
@@ -98,14 +101,21 @@ final class ZhiyinCoreEngine {
     }
 
     deinit {
+        signals.withLock {
+            $0.wantsModel = false
+            $0.modelLoadGeneration += 1
+            $0.isTornDown = true
+        }
+        criticalPressure?.cancel()
         if let engine { queue.async { zy_engine_destroy(engine) } }
     }
 
     // MARK: - Starting
 
-    /// Starts the engine with the lexicon alone, then attaches the n-gram and
-    /// the language model behind it. Each step is queued after the one before,
-    /// so keys typed meanwhile are ranked between them. Later calls do nothing.
+    /// Starts the engine with the lexicon alone on `queue`, then opens the
+    /// n-gram and the language model off-queue on `loaderQueue` and hands off
+    /// ownership on `queue` in <0.1 ms, so keys typed meanwhile are never
+    /// stalled by model loading. Later calls do nothing.
     func start() {
         guard state == .idle else { return }
         state = .starting
@@ -119,7 +129,7 @@ final class ZhiyinCoreEngine {
                     return
                 }
                 state = .ready
-                queue.async { [self] in attachNgram() }
+                loadNgramOffQueue()
                 loadModelIfAllowed()
             }
         }
@@ -169,14 +179,42 @@ final class ZhiyinCoreEngine {
         return nil
     }
 
-    private func attachNgram() {
+    private func loadNgramOffQueue() {
         let file = configuration.data.ngram
-        guard let engine else { return }
         guard ZhiyinData.exists(file) else {
             log.error("no n-gram table in the bundle")
             return
         }
-        report(zy_engine_attach_ngram(engine, file.path), "attach the n-gram")
+        let path = file.path
+        let log = self.log
+        loaderQueue.async { [weak self] in
+            guard self?.isTornDown() == false else { return }
+            let began = DispatchTime.now()
+            var created: OpaquePointer?
+            let status = zy_ngram_open(path, &created)
+            guard status == ZY_OK, let ngram = created else {
+                let reason = Self.errorMessage(of: nil, status)
+                if let created { zy_ngram_destroy(created) }
+                log.error("could not open the n-gram: \(reason, privacy: .private)")
+                return
+            }
+            guard let self, !self.isTornDown() else {
+                zy_ngram_destroy(ngram)
+                return
+            }
+            self.queue.async { [weak self] in
+                guard let self, let engine = self.engine, !self.isTornDown() else {
+                    zy_ngram_destroy(ngram)
+                    return
+                }
+                let setStatus = zy_engine_set_ngram(engine, ngram)
+                if setStatus == ZY_OK {
+                    self.log.info("n-gram ready in \(Self.milliseconds(since: began)) ms")
+                } else {
+                    self.report(setStatus, "attach the n-gram")
+                }
+            }
+        }
     }
 
     // MARK: - Language model
@@ -191,34 +229,99 @@ final class ZhiyinCoreEngine {
             return
         }
         modelState = .loading
-        signals.withLock { $0.wantsModel = true }
-        queue.async { [self] in
-            // Memory may have run short while this waited.
-            guard signals.withLock({ $0.wantsModel }) else { return }
-            let error = attachModel()
-            DispatchQueue.main.async { [self] in
-                guard modelState == .loading else { return }  // unloaded again already
-                if let error { log.error("no language model: \(error, privacy: .public)") }
-                modelState = error.map(ModelState.failed) ?? .loaded
+        let generation = signals.withLock { signals -> Int in
+            signals.wantsModel = true
+            signals.modelLoadGeneration += 1
+            return signals.modelLoadGeneration
+        }
+
+        let data = configuration.data
+        let threads = configuration.threads
+        let maxPrefixCache = configuration.maxPrefixCache
+        let log = self.log
+
+        loaderQueue.async { [weak self] in
+            // Memory may have run short or the engine may have torn down while waiting.
+            guard self?.shouldKeepLoadingModel(generation: generation) == true else { return }
+
+            let missing = [data.model, data.layerZeroTable, data.tokenizer].filter { !ZhiyinData.exists($0) }
+            guard missing.isEmpty else {
+                let error = "missing from the bundle: " + missing.map(\.lastPathComponent).joined(separator: ", ")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.modelState == .loading,
+                          self.shouldKeepLoadingModel(generation: generation)
+                    else { return }
+                    log.error("no language model: \(error, privacy: .public)")
+                    self.modelState = .failed(error)
+                }
+                return
+            }
+
+            let began = DispatchTime.now()
+            var created: OpaquePointer?
+            let status = zy_lm_create(
+                data.model.path,
+                data.layerZeroTable.path,
+                data.tokenizer.path,
+                Int32(ZY_BACKEND_CPU.rawValue),
+                threads,
+                maxPrefixCache,
+                &created
+            )
+            guard status == ZY_OK, let lm = created else {
+                let error = Self.errorMessage(of: nil, status)
+                if let created { zy_lm_destroy(created) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.modelState == .loading,
+                          self.shouldKeepLoadingModel(generation: generation)
+                    else { return }
+                    log.error("no language model: \(error, privacy: .public)")
+                    self.modelState = .failed(error)
+                }
+                return
+            }
+
+            guard let self, self.shouldKeepLoadingModel(generation: generation) else {
+                zy_lm_destroy(lm)
+                return
+            }
+
+            self.queue.async { [weak self] in
+                guard let self, let engine = self.engine,
+                      self.shouldKeepLoadingModel(generation: generation)
+                else {
+                    zy_lm_destroy(lm)
+                    return
+                }
+                let setStatus = zy_engine_set_lm(engine, lm)
+                let error: String?
+                if setStatus == ZY_OK {
+                    self.log.info("language model ready in \(Self.milliseconds(since: began)) ms")
+                    error = nil
+                } else {
+                    error = self.message(of: engine, setStatus)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.modelState == .loading,
+                          self.shouldKeepLoadingModel(generation: generation)
+                    else { return }
+                    if let error {
+                        self.log.error("no language model: \(error, privacy: .public)")
+                        self.modelState = .failed(error)
+                    } else {
+                        self.modelState = .loaded
+                    }
+                }
             }
         }
     }
 
-    /// Returns what went wrong, if anything did.
-    private func attachModel() -> String? {
-        guard let engine else { return "the engine is not running" }
-        let data = configuration.data
-        let missing = [data.model, data.layerZeroTable, data.tokenizer].filter { !ZhiyinData.exists($0) }
-        guard missing.isEmpty else {
-            return "missing from the bundle: " + missing.map(\.lastPathComponent).joined(separator: ", ")
-        }
-        let began = DispatchTime.now()
-        let status = zy_engine_attach_lm(
-            engine, data.model.path, data.layerZeroTable.path, data.tokenizer.path,
-            Int32(ZY_BACKEND_CPU.rawValue), configuration.threads, configuration.maxPrefixCache)
-        guard status == ZY_OK else { return message(of: engine, status) }
-        log.info("language model ready in \(Self.milliseconds(since: began)) ms")
-        return nil
+    private func isTornDown() -> Bool {
+        signals.withLock { $0.isTornDown }
+    }
+
+    private func shouldKeepLoadingModel(generation: Int) -> Bool {
+        signals.withLock { !$0.isTornDown && $0.wantsModel && $0.modelLoadGeneration == generation }
     }
 
     // MARK: - Typing
@@ -346,7 +449,10 @@ final class ZhiyinCoreEngine {
         if relief == .unloadModel {
             log.error("memory is short: unloading the language model")
             modelState = .unloaded
-            signals.withLock { $0.wantsModel = false }
+            signals.withLock {
+                $0.wantsModel = false
+                $0.modelLoadGeneration += 1
+            }
         }
         perform { engine in
             self.trim(engine, relief == .unloadModel ? ZY_TRIM_UNLOAD_LM : ZY_TRIM_AGGRESSIVE)
@@ -390,6 +496,10 @@ final class ZhiyinCoreEngine {
     }
 
     private func message(of engine: OpaquePointer?, _ status: ZyStatus) -> String {
+        Self.errorMessage(of: engine, status)
+    }
+
+    private static func errorMessage(of engine: OpaquePointer?, _ status: ZyStatus) -> String {
         let text = zy_engine_last_error(engine).map { String(cString: $0) } ?? ""
         return text.isEmpty ? "status \(status.rawValue)" : text
     }

@@ -26,11 +26,22 @@ struct ZyEngine {
     ZyRankResult result;
 };
 
+struct ZyLm {
+    bool valid;
+};
+
+struct ZyNgram {
+    bool valid;
+    char name[128];
+};
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char calls[1 << 16];
 static atomic_int inside;
 static atomic_int overlaps;
 static atomic_int rank_delay_us = STUB_RANK_DELAY_US;
+static atomic_int lm_load_delay_us = 0;
+static atomic_int ngram_load_delay_us = 0;
 
 /* For the tests. The caller frees the string. */
 char *stub_take_calls(void) {
@@ -42,13 +53,25 @@ char *stub_take_calls(void) {
 }
 int stub_overlaps(void) { return overlaps; }
 void stub_set_rank_delay(int microseconds) { rank_delay_us = microseconds; }
+void stub_set_lm_load_delay(int microseconds) { lm_load_delay_us = microseconds; }
+void stub_set_ngram_load_delay(int microseconds) { ngram_load_delay_us = microseconds; }
 
-static void enter(const char *name, const char *detail) {
-    if (atomic_fetch_add(&inside, 1) > 0) atomic_fetch_add(&overlaps, 1);
+static const char *basename_of(const char *path) {
+    if (!path) return "NULL";
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void record(const char *name, const char *detail) {
     pthread_mutex_lock(&lock);
     size_t used = strlen(calls);
     snprintf(calls + used, sizeof calls - used, "%s(%s)\n", name, detail ? detail : "NULL");
     pthread_mutex_unlock(&lock);
+}
+
+static void enter(const char *name, const char *detail) {
+    if (atomic_fetch_add(&inside, 1) > 0) atomic_fetch_add(&overlaps, 1);
+    record(name, detail);
 }
 static ZyStatus leave(ZyStatus status) {
     atomic_fetch_sub(&inside, 1);
@@ -74,6 +97,65 @@ ZyStatus zy_engine_create(const ZyEngineConfig *cfg, ZyEngine **out_eng) {
 }
 void zy_engine_destroy(ZyEngine *eng) { free(eng); }
 
+ZyStatus zy_lm_create(const char *gguf_path, const char *ple_path, const char *tokenizer_path,
+                      int32_t backend_mode, int32_t n_threads, int32_t max_prefix_cache,
+                      ZyLm **out_lm) {
+    char detail[64];
+    snprintf(detail, sizeof detail, "backend=%d threads=%d cache=%d", backend_mode, n_threads, max_prefix_cache);
+    record("lm_create", detail);
+    if (!out_lm) return ZY_ERR_INVALID_ARG;
+    int delay = atomic_load(&lm_load_delay_us);
+    if (delay > 0) usleep((useconds_t)delay);
+    ZyLm *lm = calloc(1, sizeof(ZyLm));
+    if (!lm) return ZY_ERR_INTERNAL;
+    lm->valid = gguf_path && ple_path && tokenizer_path;
+    *out_lm = lm;
+    return ZY_OK;
+}
+void zy_lm_destroy(ZyLm *lm) {
+    if (!lm) return;
+    record("lm_destroy", "");
+    free(lm);
+}
+ZyStatus zy_engine_set_lm(ZyEngine *eng, ZyLm *lm) {
+    enter("set_lm", lm ? (lm->valid ? "1" : "0") : "NULL");
+    if (!eng) {
+        free(lm);
+        return leave(ZY_ERR_INVALID_ARG);
+    }
+    eng->has_lm = lm ? lm->valid : false;
+    free(lm);
+    return leave(ZY_OK);
+}
+
+ZyStatus zy_ngram_open(const char *zyng_path, ZyNgram **out_ngram) {
+    const char *base = basename_of(zyng_path);
+    record("ngram_open", base);
+    if (!out_ngram) return ZY_ERR_INVALID_ARG;
+    int delay = atomic_load(&ngram_load_delay_us);
+    if (delay > 0) usleep((useconds_t)delay);
+    ZyNgram *ng = calloc(1, sizeof(ZyNgram));
+    if (!ng) return ZY_ERR_INTERNAL;
+    ng->valid = zyng_path != NULL;
+    snprintf(ng->name, sizeof ng->name, "%s", base);
+    *out_ngram = ng;
+    return ZY_OK;
+}
+void zy_ngram_destroy(ZyNgram *ngram) {
+    if (!ngram) return;
+    record("ngram_destroy", "");
+    free(ngram);
+}
+ZyStatus zy_engine_set_ngram(ZyEngine *eng, ZyNgram *ngram) {
+    enter("set_ngram", ngram ? ngram->name : "NULL");
+    if (!eng) {
+        free(ngram);
+        return leave(ZY_ERR_INVALID_ARG);
+    }
+    free(ngram);
+    return leave(ZY_OK);
+}
+
 ZyStatus zy_engine_attach_lm(ZyEngine *eng, const char *gguf_path, const char *ple_path, const char *tokenizer_path,
                              int32_t backend_mode, int32_t n_threads, int32_t max_prefix_cache) {
     char detail[64];
@@ -83,7 +165,7 @@ ZyStatus zy_engine_attach_lm(ZyEngine *eng, const char *gguf_path, const char *p
     return leave(ZY_OK);
 }
 ZyStatus zy_engine_attach_ngram(ZyEngine *eng, const char *zyng_path) {
-    enter("attach_ngram", strrchr(zyng_path, '/') + 1);
+    enter("attach_ngram", basename_of(zyng_path));
     return leave(ZY_OK);
 }
 bool zy_engine_has_lm(const ZyEngine *eng) { return eng->has_lm; }

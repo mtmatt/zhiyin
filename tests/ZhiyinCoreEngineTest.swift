@@ -6,6 +6,8 @@ import Foundation
 @_silgen_name("stub_take_calls") func stubTakeCalls() -> UnsafeMutablePointer<CChar>
 @_silgen_name("stub_overlaps") func stubOverlaps() -> Int32
 @_silgen_name("stub_set_rank_delay") func stubSetRankDelay(_ microseconds: Int32)
+@_silgen_name("stub_set_lm_load_delay") func stubSetLmLoadDelay(_ microseconds: Int32)
+@_silgen_name("stub_set_ngram_load_delay") func stubSetNgramLoadDelay(_ microseconds: Int32)
 
 func check(_ condition: Bool, _ message: String, line: Int = #line) {
     guard !condition else { return }
@@ -53,9 +55,20 @@ func testStartsWithLexiconThenAddsTheRest() {
     engine.start()
     engine.start()
     wait("the model") { engine.modelState == .loaded }
-    check(calls(3) == [
-        "create(cache=64 personal=1)", "attach_ngram(char3.zyng)", "attach_lm(backend=0 threads=2 cache=64)",
-    ], "wrong start")
+    let seen = calls(5)
+    check(seen.first == "create(cache=64 personal=1)", "wrong create call: \(seen)")
+    guard let openNgram = seen.firstIndex(of: "ngram_open(char3.zyng)"),
+          let setNgram = seen.firstIndex(of: "set_ngram(char3.zyng)"),
+          let createLm = seen.firstIndex(of: "lm_create(backend=0 threads=2 cache=64)"),
+          let setLm = seen.firstIndex(of: "set_lm(1)")
+    else {
+        check(false, "missing off-queue startup calls: \(seen)")
+        return
+    }
+    check(openNgram < setNgram, "ngram attached before open: \(seen)")
+    check(openNgram < createLm, "lm_create ran before ngram_open: \(seen)")
+    check(createLm < setLm, "lm attached before create: \(seen)")
+    check(setNgram < setLm, "lm attached before ngram: \(seen)")
 }
 
 func testGoesWithoutAMissingModel() {
@@ -67,14 +80,14 @@ func testGoesWithoutAMissingModel() {
     engine.rank(symbols: "ㄋㄏ", rawKeys: "sc") { ranking = $0 }
     wait("a ranking") { ranking != nil }
     check(ranking?.symbols == "ㄋㄏ" && ranking?.candidates.first == "一ㄋㄏ", "wrong ranking")
-    _ = calls(3)
+    _ = calls(4)
 }
 
 func testRanksOnlyTheLatest() {
     let engine = makeEngine(withModel: false)
     engine.start()
     wait("the engine") { engine.state == .ready }
-    _ = calls(2)
+    _ = calls(3)  // create, ngram_open, set_ngram
     stubSetRankDelay(50_000)
     var answered: [String] = []
     engine.rank(symbols: "ㄋ", rawKeys: "s") { answered.append($0!.symbols) }
@@ -92,7 +105,7 @@ func testTellsContextThenCommits() {
     let engine = makeEngine(withModel: true)
     engine.start()
     wait("the model") { engine.modelState == .loaded }
-    _ = calls(3)
+    _ = calls(5)
     engine.setContext(.init(before: "前文", after: "後", deleted: 2, isCut: nil))
     engine.commit("你好", symbols: "ㄋㄏ")
     check(calls(4) == [
@@ -108,7 +121,7 @@ func testGivesUpTheModelLast() {
     let engine = makeEngine(withModel: true)
     engine.start()
     wait("the model") { engine.modelState == .loaded }
-    _ = calls(3)
+    _ = calls(5)
     engine.relieveMemory()
     engine.relieveMemory()  // another view controller, the same warning
     check(calls(1) == ["trim(1)"], "the first warning did not release the caches")
@@ -120,6 +133,53 @@ func testGivesUpTheModelLast() {
     engine.rank(symbols: "ㄋ", rawKeys: "s") { ranking = $0 }
     wait("a ranking without the model") { ranking?.candidates.isEmpty == false }
     check(calls(1) == ["rank(ㄋ)"], "loaded the model again at once")
+}
+
+func testRanksWhileModelLoadsOffQueue() {
+    stubSetLmLoadDelay(150_000)
+    defer { stubSetLmLoadDelay(0) }
+    let engine = makeEngine(withModel: true)
+    engine.start()
+    wait("lm_create in flight") { engine.state == .ready && engine.modelState == .loading }
+    var ranking: ZhiyinCoreEngine.Ranking?
+    engine.rank(symbols: "ㄋㄏ", rawKeys: "sc") { ranking = $0 }
+    wait("ranking during model load") { ranking != nil }
+    check(engine.modelState == .loading, "rank waited for LM load to finish")
+    check(ranking?.candidates.first == "一ㄋㄏ", "wrong ranking during LM load")
+    wait("model finishes loading") { engine.modelState == .loaded }
+    let seen = calls(6)
+    check(seen.contains("rank(ㄋㄏ)") && seen.contains("set_lm(1)"), "missing rank or set_lm: \(seen)")
+}
+
+func testUnloadsModelInFlightDestroysHandle() {
+    stubSetLmLoadDelay(120_000)
+    defer { stubSetLmLoadDelay(0) }
+    let engine = makeEngine(withModel: true)
+    engine.start()
+    wait("lm_create started") {
+        let seen = calls(4)  // create, ngram_open, set_ngram, lm_create (order of set_ngram/lm_create may vary)
+        return seen.contains("lm_create(backend=0 threads=2 cache=64)")
+    }
+    check(engine.modelState == .loading, "expected model to still be loading")
+    engine.relieveMemory(critical: true)
+    check(engine.modelState == .unloaded, "expected modelState == .unloaded")
+    let after = calls(2)  // trim(2) on queue, lm_destroy() when zy_lm_create finishes
+    check(after.contains("trim(2)") && after.contains("lm_destroy()"), "expected trim(2) and lm_destroy(), got \(after)")
+    check(!after.contains("set_lm(1)"), "attached LM after memory pressure unload: \(after)")
+    check(engine.modelState == .unloaded, "modelState flipped back after unload")
+}
+
+func testTeardownInFlightDestroysHandle() {
+    stubSetLmLoadDelay(120_000)
+    defer { stubSetLmLoadDelay(0) }
+    do {
+        let engine = makeEngine(withModel: true)
+        engine.start()
+        let seen = calls(4)
+        check(seen.contains("lm_create(backend=0 threads=2 cache=64)"), "lm_create did not start: \(seen)")
+    }
+    let after = calls(1)
+    check(after == ["lm_destroy()"], "expected lm_destroy() on teardown, got \(after)")
 }
 
 // MARK: Types
@@ -177,6 +237,9 @@ testGoesWithoutAMissingModel()
 testRanksOnlyTheLatest()
 testTellsContextThenCommits()
 testGivesUpTheModelLast()
+testRanksWhileModelLoadsOffQueue()
+testUnloadsModelInFlightDestroysHandle()
+testTeardownInFlightDestroysHandle()
 check(stubOverlaps() == 0, "the engine was called from two threads at once")
 testMemoryPressurePolicy()
 testComposingBuffer()

@@ -15,47 +15,56 @@ on:
         required: false
         default: ""
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v0.1.11) to upload assets to"
+        description: "Optional existing GitHub Release tag (e.g. v1.0.0) to upload assets to"
         required: false
         default: ""
       build_windows:
-        description: "Build Windows x64 bundle (frozen at v0.7.1 by default)"
+        description: "Build Windows x64 native TSF bundle (zero Python)"
         type: boolean
         required: false
-        default: false
+        default: true
 
 permissions:
   contents: write
 
 jobs:
   build-linux:
-    name: Build Linux x86_64 bundle
+    name: Build Linux x86_64 native bundle (IBus + Fcitx5, zero Python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install native build dependencies (CMake, IBus, Fcitx5)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake build-essential
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libibus-1.0-dev libfcitx5core-dev libfcitx5utils-dev fcitx5-modules-dev
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache llama-cpp-python wheel
-        id: wheel-cache
+      - name: Cache Cargo registry and git dependencies
         uses: actions/cache@v4
         with:
-          path: ~/.cache/zhiyin-wheels
-          key: wheel-linux-py312-${{ hashFiles('release/requirements-llama.txt') }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-linux-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-
 
-      - name: Build llama-cpp-python wheel if not cached
-        run: |
-          mkdir -p ~/.cache/zhiyin-wheels
-          if [ "${{ steps.wheel-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m pip wheel --wheel-dir ~/.cache/zhiyin-wheels -r release/requirements-llama.txt
-          fi
+      - name: Cache static llama.cpp (linux-x64)
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: build/llama-static/linux-x64
+          key: llama-static-linux-x64-${{ hashFiles('tools/build_llama_static.sh') }}
+
+      - name: Build static llama.cpp (linux-x64)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: bash tools/build_llama_static.sh linux-x64
 
       - name: Download and extract runtime data bundle
         env:
@@ -69,14 +78,15 @@ jobs:
           tar -xzf /tmp/zhiyin-data-bundle.tar.gz -C .
           rm -f /tmp/zhiyin-data-bundle.tar.gz
 
-      - name: Build Linux standalone archive
+      - name: Build Linux native standalone archive (zero Python)
         env:
           REQ_VERSION: ${{ inputs.version }}
         run: |
+          LLAMA_DIR="$PWD/build/llama-static/linux-x64"
           if [ -n "$REQ_VERSION" ]; then
-            bash release/build_linux.sh "$REQ_VERSION" --wheel-dir ~/.cache/zhiyin-wheels
+            bash release/build_linux.sh "$REQ_VERSION" --static-llama-dir "$LLAMA_DIR"
           else
-            bash release/build_linux.sh --wheel-dir ~/.cache/zhiyin-wheels
+            bash release/build_linux.sh --static-llama-dir "$LLAMA_DIR"
           fi
 
       - name: Upload workflow artifact
@@ -100,30 +110,88 @@ jobs:
 
   build-windows:
     if: ${{ inputs.build_windows }}
-    name: Build Windows x64 bundle
+    name: Build Windows x64 native TSF bundle (zero Python)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache llama-cpp-python wheel
-        id: wheel-cache
+      - name: Cache Cargo registry and git dependencies
         uses: actions/cache@v4
         with:
-          path: ${{ env.LOCALAPPDATA }}\zhiyin-wheels
-          key: wheel-windows-py312-${{ hashFiles('release/requirements-llama.txt') }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-windows-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-
 
-      - name: Build llama-cpp-python wheel if not cached
+      - name: Cache static llama.cpp (windows-x64)
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: build/llama-static/windows-x64
+          key: llama-static-windows-x64-${{ hashFiles('tools/build_llama_static.sh') }}
+
+      - name: Build static llama.cpp (MSVC x64, pinned to tools/build_llama_static.sh)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          $wheelDir = Join-Path $env:LOCALAPPDATA "zhiyin-wheels"
-          New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
-          if ("${{ steps.wheel-cache.outputs.cache-hit }}" -ne "true") {
-            python -m pip wheel --wheel-dir $wheelDir -r release/requirements-llama.txt
+          $ErrorActionPreference = "Stop"
+          $script = Get-Content -Raw "tools\build_llama_static.sh"
+          if ($script -notmatch 'LLAMA_COMMIT:-([0-9a-f]{40})\}') {
+            throw "Could not parse pinned LLAMA_COMMIT from tools/build_llama_static.sh"
           }
+          $commit = $Matches[1]
+          $repo = "https://github.com/ggml-org/llama.cpp.git"
+          $srcDir = "build\cache\llama.cpp"
+          $buildDir = "build\cache\llama-build\windows-x64"
+          $outDir = "build\llama-static\windows-x64"
+
+          New-Item -ItemType Directory -Force -Path $srcDir, $buildDir, $outDir | Out-Null
+          git -C $srcDir init -q
+          git -C $srcDir remote add origin $repo
+          git -C $srcDir fetch --depth 1 origin $commit
+          git -C $srcDir checkout --detach -q $commit
+
+          cmake -S $srcDir -B $buildDir -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DGGML_BLAS=OFF `
+            -DGGML_ACCELERATE=OFF `
+            -DGGML_OPENMP=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_METAL=OFF `
+            -DGGML_BUILD_TESTS=OFF `
+            -DGGML_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=OFF `
+            -DLLAMA_BUILD_TOOLS=OFF `
+            -DLLAMA_BUILD_COMMON=OFF `
+            -DLLAMA_BUILD_APP=OFF `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_OPENSSL=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure for llama.cpp failed" }
+
+          cmake --build $buildDir --config Release --target llama ggml ggml-base ggml-cpu --parallel
+          if ($LASTEXITCODE -ne 0) { throw "cmake build for llama.cpp failed" }
+
+          foreach ($lib in @("llama.lib", "ggml.lib", "ggml-base.lib", "ggml-cpu.lib")) {
+            $found = Get-ChildItem -Path $buildDir -Recurse -Filter $lib | Select-Object -First 1
+            if (-not $found) { throw "Expected static library $lib not found under $buildDir" }
+            Copy-Item -Force $found.FullName (Join-Path $outDir $lib)
+          }
+          @(
+            "target=windows-x64",
+            "commit=$commit",
+            "repo=$repo",
+            "libs=llama.lib ggml.lib ggml-base.lib ggml-cpu.lib"
+          ) | Set-Content -Path (Join-Path $outDir "BUILD_INFO.txt") -Encoding ASCII
+          Get-ChildItem $outDir
 
       - name: Download and extract runtime data bundle
         shell: pwsh
@@ -131,8 +199,10 @@ jobs:
           DATA_URL: ${{ inputs.data_bundle_url }}
           DATA_SHA: ${{ inputs.data_bundle_sha256 }}
         run: |
+          $ErrorActionPreference = "Stop"
           $tmp = Join-Path $env:RUNNER_TEMP "zhiyin-data-bundle.tar.gz"
           curl.exe -fL --retry 3 -o $tmp $env:DATA_URL
+          if ($LASTEXITCODE -ne 0) { throw "curl download failed" }
           if ($env:DATA_SHA) {
             $actual = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLowerInvariant()
             if ($actual -ne $env:DATA_SHA.ToLowerInvariant()) {
@@ -140,18 +210,20 @@ jobs:
             }
           }
           tar -xzf $tmp -C .
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
           Remove-Item -Force $tmp
 
-      - name: Build Windows standalone archive
+      - name: Build Windows native TSF standalone archive (zero Python)
         shell: pwsh
         env:
           REQ_VERSION: ${{ inputs.version }}
         run: |
-          $wheelDir = Join-Path $env:LOCALAPPDATA "zhiyin-wheels"
+          $ErrorActionPreference = "Stop"
+          $llamaDir = (Resolve-Path "build\llama-static\windows-x64").Path
           if ($env:REQ_VERSION) {
-            pwsh -File release/build_windows.ps1 -Version $env:REQ_VERSION -WheelDir $wheelDir
+            pwsh -File release/build_windows.ps1 -Version $env:REQ_VERSION -StaticLlamaDir $llamaDir
           } else {
-            pwsh -File release/build_windows.ps1 -WheelDir $wheelDir
+            pwsh -File release/build_windows.ps1 -StaticLlamaDir $llamaDir
           }
 
       - name: Upload workflow artifact
