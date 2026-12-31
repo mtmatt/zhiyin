@@ -1,0 +1,530 @@
+//! High-level `NativeContextLM` combining `BpeTokenizer`, `LlamaBackend`,
+//! prefix caching, trailing-space healing, and exact `BPE_TOKEN_HEALING`
+//! matching `zhiyin/lm.py` and `zhiyin/llama_lm.py`.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::backend::{EvalBase, LlamaBackend, LmBackend, TreeNode, TrimLevel};
+use crate::tokenizer::BpeTokenizer;
+
+const DEFAULT_MAX_PREFIX_CACHE: usize = 512;
+
+/// True when a trailing space after `ch` should be healed (ASCII/Latin/digits/punctuation),
+/// not after another space or a CJK character. Matches `zhiyin/lm.py::_healable_prev`.
+#[inline]
+pub fn healable_prev(ch: char) -> bool {
+    ch != ' '
+        && !('\u{3400}'..='\u{9FFF}').contains(&ch)
+        && !('\u{F900}'..='\u{FAFF}').contains(&ch)
+}
+
+fn logsumexp_subset(lp: &[f32], ids: &[u32]) -> Option<f64> {
+    let mut max_v = f64::NEG_INFINITY;
+    let mut any = false;
+    for &id in ids {
+        let idx = id as usize;
+        if idx < lp.len() {
+            let v = lp[idx] as f64;
+            if v > max_v {
+                max_v = v;
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    for &id in ids {
+        let idx = id as usize;
+        if idx < lp.len() {
+            sum += ((lp[idx] as f64) - max_v).exp();
+        }
+    }
+    Some(max_v + sum.ln())
+}
+
+pub struct NativeContextLM {
+    pub tokenizer: BpeTokenizer,
+    pub backend: LlamaBackend,
+    pub tail_healing: bool,
+    pub max_prefix_cache: usize,
+
+    // Prefix log-prob caches (token prefix -> log-prob vector over vocab).
+    prefix_lp: HashMap<Vec<u32>, Vec<f32>>,
+    prev_prefix_lp: HashMap<Vec<u32>, Vec<f32>>,
+
+    // Trailing-space healing state.
+    pending_space: bool,
+    can_pend_space: bool,
+    space_logz: f64,
+    space_tok_ids: Vec<u32>,
+
+    // Exact BPE cross-commit token healing state (matches zhiyin/lm.py).
+    cjk_id_to_text: Option<HashMap<u32, String>>,
+    cjk_prefix_map: Option<HashMap<String, Vec<u32>>>,
+    last_tok_text: String,
+    tail_logz: f64,
+    tail_unmerged_shift: f64,
+    tail_state_epoch: u64,
+    tail_ready_epoch: u64,
+    heal_cache: HashMap<String, (bool, Vec<u32>)>,
+}
+
+impl NativeContextLM {
+    pub fn new(tokenizer: BpeTokenizer, backend: LlamaBackend) -> Self {
+        let space_tok_ids = tokenizer.space_token_ids();
+        Self {
+            tokenizer,
+            backend,
+            tail_healing: true,
+            max_prefix_cache: DEFAULT_MAX_PREFIX_CACHE,
+            prefix_lp: HashMap::new(),
+            prev_prefix_lp: HashMap::new(),
+            pending_space: false,
+            can_pend_space: false,
+            space_logz: 0.0,
+            space_tok_ids,
+            cjk_id_to_text: None,
+            cjk_prefix_map: None,
+            last_tok_text: String::new(),
+            tail_logz: 0.0,
+            tail_unmerged_shift: 0.0,
+            tail_state_epoch: 1,
+            tail_ready_epoch: 0,
+            heal_cache: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn commit_token_id(&self) -> Option<u32> {
+        self.tokenizer.commit_token_id()
+    }
+
+    #[inline]
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.tokenizer.encode(text)
+    }
+
+    /// Tokenize candidate `phrase`, prepending the pending trailing space if active.
+    pub fn encode_cand(&self, phrase: &str) -> Vec<u32> {
+        if self.pending_space {
+            let mut s = String::with_capacity(1 + phrase.len());
+            s.push(' ');
+            s.push_str(phrase);
+            self.tokenizer.encode(&s)
+        } else {
+            self.tokenizer.encode(phrase)
+        }
+    }
+
+    pub fn clear_prefix_cache(&mut self) {
+        self.prefix_lp.clear();
+        self.prev_prefix_lp.clear();
+    }
+
+    pub fn trim(&mut self, level: TrimLevel) {
+        self.prefix_lp.clear();
+        self.prev_prefix_lp.clear();
+        self.heal_cache.clear();
+        self.backend.trim(level);
+    }
+
+    fn update_space_logz(&mut self) {
+        if !self.pending_space || self.space_tok_ids.is_empty() {
+            self.space_logz = 0.0;
+            return;
+        }
+        let Some(lp0) = self.backend.last_lp() else {
+            self.space_logz = 0.0;
+            return;
+        };
+        self.space_logz = logsumexp_subset(lp0, &self.space_tok_ids).unwrap_or(0.0);
+    }
+
+    fn ensure_cjk_prefix_map(&mut self) {
+        if self.cjk_prefix_map.is_none() {
+            let (id_to_text, prefix_map) = self.tokenizer.build_cjk_prefix_map();
+            self.cjk_id_to_text = Some(id_to_text);
+            self.cjk_prefix_map = Some(prefix_map);
+        }
+    }
+
+    /// Reset context from UTF-8 text (exact trailing-space healing & EOS sink prepending).
+    pub fn reset_text(&mut self, text: &str) -> Result<(), String> {
+        self.prefix_lp.clear();
+        self.prev_prefix_lp.clear();
+        self.heal_cache.clear();
+        self.last_tok_text.clear();
+        self.tail_logz = 0.0;
+        self.tail_unmerged_shift = 0.0;
+        self.tail_state_epoch = self.tail_state_epoch.wrapping_add(1);
+
+        let can_heal = !self.space_tok_ids.is_empty();
+        let chars: Vec<char> = text.chars().collect();
+        let body: &str = if can_heal
+            && chars.len() >= 2
+            && chars[chars.len() - 1] == ' '
+            && healable_prev(chars[chars.len() - 2])
+        {
+            self.pending_space = true;
+            self.can_pend_space = true;
+            &text[..text.len() - 1]
+        } else {
+            self.pending_space = false;
+            self.can_pend_space = chars.last().map(|&c| healable_prev(c)).unwrap_or(false);
+            if text.is_empty() { "\n" } else { text }
+        };
+
+        let mut ids = Vec::new();
+        if let Some(eos) = self
+            .tokenizer
+            .eos_token_id()
+            .or_else(|| self.backend.eos_token_id())
+        {
+            ids.push(eos);
+        }
+        ids.extend_from_slice(&self.tokenizer.encode(body));
+        self.backend.reset(&ids)?;
+        self.update_space_logz();
+        Ok(())
+    }
+
+    /// Incrementally append UTF-8 text to the context (exact match to `zhiyin/lm.py::feed`).
+    pub fn feed_text(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let can_heal = !self.space_tok_ids.is_empty();
+        let owned: String;
+        let effective: &str = if self.pending_space {
+            owned = format!(" {}", text);
+            self.pending_space = false;
+            &owned
+        } else if can_heal && text == " " && self.can_pend_space {
+            self.pending_space = true;
+            self.prefix_lp.clear();
+            self.tail_state_epoch = self.tail_state_epoch.wrapping_add(1);
+            self.update_space_logz();
+            return Ok(());
+        } else {
+            text
+        };
+
+        let chars: Vec<char> = effective.chars().collect();
+        let body: &str = if can_heal
+            && chars.len() >= 2
+            && chars[chars.len() - 1] == ' '
+            && healable_prev(chars[chars.len() - 2])
+        {
+            self.pending_space = true;
+            self.can_pend_space = true;
+            &effective[..effective.len() - 1]
+        } else {
+            self.pending_space = false;
+            self.can_pend_space = chars.last().map(|&c| healable_prev(c)).unwrap_or(false);
+            effective
+        };
+
+        let ids = self.tokenizer.encode(body);
+        self.prefix_lp.clear();
+        self.prev_prefix_lp.clear();
+        self.heal_cache.clear();
+        self.tail_state_epoch = self.tail_state_epoch.wrapping_add(1);
+        if !ids.is_empty() {
+            self.backend.append(&ids)?;
+        }
+        self.update_space_logz();
+        Ok(())
+    }
+
+    /// True when exact Bayes BPE cross-commit token healing is active for the current context tail.
+    /// Matches `zhiyin/lm.py::tail_heal_active` bit-for-bit.
+    pub fn tail_heal_active(&mut self) -> bool {
+        if !self.tail_healing
+            || self.pending_space
+            || self.backend.last_token_id().is_none()
+            || self.backend.prev_last_lp().is_none()
+            || self.backend.pos() < 2
+        {
+            return false;
+        }
+        if self.tail_ready_epoch != self.tail_state_epoch {
+            self.ensure_cjk_prefix_map();
+            self.tail_ready_epoch = self.tail_state_epoch;
+            self.heal_cache.clear();
+            self.prev_prefix_lp.clear();
+
+            let last_id = self.backend.last_token_id().unwrap();
+            let text_opt = self
+                .cjk_id_to_text
+                .as_ref()
+                .and_then(|m| m.get(&last_id))
+                .cloned();
+            let ids_opt = text_opt
+                .as_ref()
+                .and_then(|t| self.cjk_prefix_map.as_ref().and_then(|pm| pm.get(t)))
+                .cloned();
+
+            match (text_opt, ids_opt) {
+                (Some(text), Some(ids)) => {
+                    let lp_prev = self.backend.prev_last_lp().unwrap();
+                    let logz = logsumexp_subset(lp_prev, &ids).unwrap_or(0.0);
+                    self.last_tok_text = text;
+                    self.tail_logz = logz;
+                    self.tail_unmerged_shift = (lp_prev[last_id as usize] as f64) - logz;
+                }
+                _ => {
+                    self.last_tok_text.clear();
+                    self.tail_logz = 0.0;
+                    self.tail_unmerged_shift = 0.0;
+                }
+            }
+        }
+        !self.last_tok_text.is_empty()
+    }
+
+    /// `(is_merged, token_ids)` for `phrase` when `tail_heal_active()` is true.
+    /// Matches `zhiyin/lm.py::_healed_cand`.
+    pub fn healed_cand(&mut self, phrase: &str) -> (bool, Vec<u32>) {
+        if let Some(entry) = self.heal_cache.get(phrase) {
+            return entry.clone();
+        }
+        let last_id = self.backend.last_token_id().unwrap_or(u32::MAX);
+        let entry = if phrase.is_empty() {
+            (false, Vec::new())
+        } else {
+            let mut combined = String::with_capacity(self.last_tok_text.len() + phrase.len());
+            combined.push_str(&self.last_tok_text);
+            combined.push_str(phrase);
+            let merged = self.tokenizer.encode(&combined);
+            if !merged.is_empty() && merged[0] != last_id {
+                (true, merged)
+            } else {
+                (false, self.encode_cand(phrase))
+            }
+        };
+        self.heal_cache.insert(phrase.to_owned(), entry.clone());
+        entry
+    }
+
+    /// Evaluate missing prefix trie nodes in `EvalBase::Current` or `EvalBase::Prev`
+    /// and store their next-token log-prob distributions in the bounded prefix cache.
+    pub fn eval_prefixes(&mut self, prefixes: &[Vec<u32>], base: EvalBase) -> Result<usize, String> {
+        let missing: Vec<&Vec<u32>> = {
+            let cache = match base {
+                EvalBase::Current => &self.prefix_lp,
+                EvalBase::Prev => &self.prev_prefix_lp,
+            };
+            prefixes
+                .iter()
+                .filter(|p| (1..=p.len()).any(|d| !cache.contains_key(&p[..d])))
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        // Build topologically ordered trie of all prefixes and their ancestors.
+        let mut trie_prefixes: Vec<Vec<u32>> = Vec::new();
+        let mut node_id: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut tree_nodes: Vec<TreeNode> = Vec::new();
+        for p in &missing {
+            for d in 1..=p.len() {
+                let anc = p[..d].to_vec();
+                if !node_id.contains_key(&anc) {
+                    let parent = if d == 1 {
+                        None
+                    } else {
+                        node_id.get(&p[..d - 1]).copied()
+                    };
+                    let idx = tree_nodes.len();
+                    node_id.insert(anc.clone(), idx);
+                    trie_prefixes.push(anc);
+                    tree_nodes.push(TreeNode {
+                        token: p[d - 1],
+                        parent,
+                    });
+                }
+            }
+        }
+
+        let evaluated = tree_nodes.len();
+        let lps = self.backend.eval_tree(&tree_nodes, base)?;
+
+        // Bounded cache eviction protecting every requested prefix & ancestor.
+        let mut protect: HashSet<Vec<u32>> = HashSet::new();
+        for p in prefixes {
+            for d in 1..=p.len() {
+                protect.insert(p[..d].to_vec());
+            }
+        }
+        for p in &trie_prefixes {
+            protect.insert(p.clone());
+        }
+
+        let cache = match base {
+            EvalBase::Current => &mut self.prefix_lp,
+            EvalBase::Prev => &mut self.prev_prefix_lp,
+        };
+        let overflow = (cache.len() + evaluated).saturating_sub(self.max_prefix_cache);
+        if overflow > 0 {
+            let mut to_remove = Vec::with_capacity(overflow);
+            for k in cache.keys() {
+                if to_remove.len() >= overflow {
+                    break;
+                }
+                if !protect.contains(k) {
+                    to_remove.push(k.clone());
+                }
+            }
+            for k in to_remove {
+                cache.remove(&k);
+            }
+        }
+
+        for (p, lp) in trie_prefixes.into_iter().zip(lps.into_iter()) {
+            cache.insert(p, lp);
+        }
+        Ok(evaluated)
+    }
+
+    /// `(log P(first token | context), token count)` for each phrase (exact Bayes healing).
+    pub fn first_token(&mut self, phrases: &[&str]) -> Result<(Vec<f64>, Vec<usize>), String> {
+        let lp0 = self
+            .backend
+            .last_lp()
+            .ok_or_else(|| "context not initialized".to_string())?
+            .to_vec();
+        let heal = self.tail_heal_active();
+        let mut firsts = Vec::with_capacity(phrases.len());
+        let mut lens = Vec::with_capacity(phrases.len());
+        if heal {
+            let lp_prev = self.backend.prev_last_lp().unwrap().to_vec();
+            let space_logz = self.space_logz;
+            let t_logz = self.tail_logz;
+            let t_shift = self.tail_unmerged_shift;
+            for &p in phrases {
+                let (merged, s) = self.healed_cand(p);
+                let sc = if merged {
+                    (lp_prev[s[0] as usize] as f64) - t_logz
+                } else {
+                    (lp0[s[0] as usize] as f64) - space_logz + t_shift
+                };
+                firsts.push(sc);
+                lens.push(s.len());
+            }
+        } else {
+            let space_logz = self.space_logz;
+            for &p in phrases {
+                let s = self.encode_cand(p);
+                firsts.push((lp0[s[0] as usize] as f64) - space_logz);
+                lens.push(s.len());
+            }
+        }
+        Ok((firsts, lens))
+    }
+
+    /// Score all `phrases` using tree attention + exact `BPE_TOKEN_HEALING` + optional `<|commit|>`.
+    pub fn score_tree(&mut self, phrases: &[&str], commit_weight: f64) -> Result<Vec<f64>, String> {
+        if phrases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cid = if commit_weight != 0.0 {
+            self.commit_token_id()
+        } else {
+            None
+        };
+        let cw = if cid.is_some() { commit_weight } else { 0.0 };
+        let extra = if cid.is_some() { 1usize } else { 0usize };
+        let heal = self.tail_heal_active();
+
+        let mut encoded: Vec<(bool, Vec<u32>)> = Vec::with_capacity(phrases.len());
+        let mut needed_cur: Vec<Vec<u32>> = Vec::new();
+        let mut seen_cur: HashSet<Vec<u32>> = HashSet::new();
+        let mut needed_prev: Vec<Vec<u32>> = Vec::new();
+        let mut seen_prev: HashSet<Vec<u32>> = HashSet::new();
+
+        for &phrase in phrases {
+            let (merged, s) = if heal {
+                self.healed_cand(phrase)
+            } else {
+                (false, self.encode_cand(phrase))
+            };
+            let end_d = s.len() + extra;
+            for d in 1..end_d {
+                let p = s[..d].to_vec();
+                if merged {
+                    if seen_prev.insert(p.clone()) {
+                        needed_prev.push(p);
+                    }
+                } else if seen_cur.insert(p.clone()) {
+                    needed_cur.push(p);
+                }
+            }
+            encoded.push((merged, s));
+        }
+
+        if !needed_cur.is_empty() {
+            self.eval_prefixes(&needed_cur, EvalBase::Current)?;
+        }
+        if !needed_prev.is_empty() {
+            self.eval_prefixes(&needed_prev, EvalBase::Prev)?;
+        }
+
+        let lp0 = self
+            .backend
+            .last_lp()
+            .ok_or_else(|| "context not initialized".to_string())?;
+        let lp_prev = self.backend.prev_last_lp();
+
+        let mut scores = Vec::with_capacity(phrases.len());
+        for (merged, s) in &encoded {
+            if s.is_empty() {
+                scores.push(0.0);
+                continue;
+            }
+            let (mut sc, pfx) = if heal && *merged {
+                let lp_p = lp_prev.ok_or_else(|| "missing prev_last_lp".to_string())?;
+                (
+                    (lp_p[s[0] as usize] as f64) - self.tail_logz,
+                    &self.prev_prefix_lp,
+                )
+            } else if heal {
+                (
+                    (lp0[s[0] as usize] as f64) - self.space_logz + self.tail_unmerged_shift,
+                    &self.prefix_lp,
+                )
+            } else {
+                ((lp0[s[0] as usize] as f64) - self.space_logz, &self.prefix_lp)
+            };
+
+            for d in 1..s.len() {
+                let dist = pfx
+                    .get(&s[..d])
+                    .ok_or_else(|| format!("missing prefix {:?} in cache", &s[..d]))?;
+                sc += dist[s[d] as usize] as f64;
+            }
+            if let Some(commit_id) = cid {
+                let dist = pfx
+                    .get(s.as_slice())
+                    .ok_or_else(|| format!("missing full prefix {:?} for commit", s))?;
+                sc += cw * (dist[commit_id as usize] as f64);
+            }
+            scores.push(sc);
+        }
+
+        Ok(scores)
+    }
+
+    /// Expose tail healing debug metadata for parity testing.
+    pub fn tail_heal_info(&mut self) -> (bool, String, f64, f64) {
+        let active = self.tail_heal_active();
+        (
+            active,
+            self.last_tok_text.clone(),
+            self.tail_logz,
+            self.tail_unmerged_shift,
+        )
+    }
+}
