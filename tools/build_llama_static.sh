@@ -1,0 +1,223 @@
+#!/bin/bash
+# Build pinned static llama.cpp / ggml archives for Zhiyin v1.0 (`--features static-llama`).
+#
+# Pinned to the exact ggml-org/llama.cpp commit vendored by llama-cpp-python v0.3.38,
+# matching the C-ABI structs in rust/zhiyin-lm/src/llama_sys.rs:
+#   - llama_model_params   (80 bytes, LLAMA_LOAD_MODE_MMAP)
+#   - llama_context_params (176 bytes)
+#   - llama_batch          (56 bytes)
+#
+# Supported targets:
+#   macos-metal   macOS arm64 static libs with embedded Metal shaders, NO BLAS/Accelerate
+#   macos-cpu     macOS arm64 static libs CPU-only, NO Metal/BLAS/Accelerate
+#   ios-arm64     iOS device (iphoneos) arm64 static libs CPU-only, NO Metal/BLAS/Accelerate
+#   ios-sim-arm64 iOS simulator (iphonesimulator) arm64 static libs CPU-only
+#   all           Build all four targets
+#
+# Outputs:
+#   build/llama-static/<target>/
+#     libllama.a, libggml.a, libggml-base.a, libggml-cpu.a
+#     (+ libggml-metal.a for macos-metal)
+#
+# Source cache:
+#   build/cache/llama.cpp
+#
+# Usage:
+#   tools/build_llama_static.sh macos-metal
+#   tools/build_llama_static.sh macos-cpu
+#   tools/build_llama_static.sh ios-arm64
+#   tools/build_llama_static.sh all
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Exact commit vendored by llama-cpp-python v0.3.38 (ABI-matched to rust/zhiyin-lm/src/llama_sys.rs).
+LLAMA_REPO="${LLAMA_REPO:-https://github.com/ggml-org/llama.cpp.git}"
+LLAMA_COMMIT="${LLAMA_COMMIT:-f5e6915c28f10330885fcb9243a93ae98d3115ab}"
+
+SRC_DIR="$ROOT/build/cache/llama.cpp"
+BUILD_ROOT="$ROOT/build/cache/llama-build"
+OUT_ROOT="$ROOT/build/llama-static"
+
+# Default to macOS 11.0 (matching Rust's aarch64-apple-darwin default) so cargo
+# builds/tests link without deployment-target mismatch warnings; macOS 14+ apps
+# link 11.0 objects cleanly as well.
+MACOS_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET:-11.0}"
+IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-16.0}"
+
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: tools/build_llama_static.sh <target> [target ...]
+
+Targets:
+  macos-metal    macOS arm64 static libs (CPU + embedded Metal, no BLAS/Accelerate)
+  macos-cpu      macOS arm64 static libs (CPU-only, no Metal/BLAS/Accelerate)
+  ios-arm64      iOS arm64 device static libs (CPU-only, no Metal/BLAS/Accelerate)
+  ios-sim-arm64  iOS arm64 simulator static libs (CPU-only, no Metal/BLAS/Accelerate)
+  all            Build all of the above
+EOF
+  exit 2
+}
+
+if [ "$#" -lt 1 ]; then
+  usage
+fi
+
+for cmd in git cmake; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "error: required tool '$cmd' not found in PATH" >&2
+    exit 1
+  fi
+done
+
+CMAKE_GENERATOR_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+  CMAKE_GENERATOR_ARGS=(-G Ninja)
+fi
+
+ensure_source() {
+  mkdir -p "$(dirname "$SRC_DIR")"
+  if [ ! -d "$SRC_DIR/.git" ]; then
+    echo "[llama-static] Cloning llama.cpp @ ${LLAMA_COMMIT} into $SRC_DIR"
+    mkdir -p "$SRC_DIR"
+    git -C "$SRC_DIR" init -q
+    git -C "$SRC_DIR" remote add origin "$LLAMA_REPO"
+    git -C "$SRC_DIR" fetch --depth 1 origin "$LLAMA_COMMIT"
+    git -C "$SRC_DIR" checkout --detach -q "$LLAMA_COMMIT"
+  else
+    local current_head
+    current_head="$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$current_head" != "$LLAMA_COMMIT" ]; then
+      echo "[llama-static] Updating cached llama.cpp to ${LLAMA_COMMIT}"
+      git -C "$SRC_DIR" remote set-url origin "$LLAMA_REPO"
+      git -C "$SRC_DIR" fetch --depth 1 origin "$LLAMA_COMMIT"
+      git -C "$SRC_DIR" checkout --detach -q "$LLAMA_COMMIT"
+    else
+      echo "[llama-static] Using cached llama.cpp @ ${LLAMA_COMMIT}"
+    fi
+  fi
+}
+
+find_archive() {
+  local build_dir="$1"
+  local name="$2"
+  local found
+  found="$(find "$build_dir" -type f -name "$name" | head -n 1)"
+  if [ -z "$found" ] || [ ! -f "$found" ]; then
+    echo "error: expected archive $name not found in $build_dir" >&2
+    exit 1
+  fi
+  printf '%s\n' "$found"
+}
+
+build_target() {
+  local target="$1"
+  local bdir="$BUILD_ROOT/$target"
+  local odir="$OUT_ROOT/$target"
+
+  local -a cmake_args=(
+    -DCMAKE_BUILD_TYPE=Release
+    -DBUILD_SHARED_LIBS=OFF
+    -DGGML_BLAS=OFF
+    -DGGML_ACCELERATE=OFF
+    -DGGML_OPENMP=OFF
+    -DGGML_NATIVE=OFF
+    -DGGML_BUILD_TESTS=OFF
+    -DGGML_BUILD_EXAMPLES=OFF
+    -DLLAMA_BUILD_TESTS=OFF
+    -DLLAMA_BUILD_EXAMPLES=OFF
+    -DLLAMA_BUILD_SERVER=OFF
+    -DLLAMA_BUILD_TOOLS=OFF
+    -DLLAMA_BUILD_COMMON=OFF
+    -DLLAMA_BUILD_APP=OFF
+    -DLLAMA_CURL=OFF
+    -DLLAMA_OPENSSL=OFF
+  )
+
+  local -a build_targets=(llama ggml ggml-base ggml-cpu)
+  local -a expected_libs=(libllama.a libggml.a libggml-base.a libggml-cpu.a)
+
+  case "$target" in
+    macos-metal)
+      cmake_args+=(
+        -DCMAKE_OSX_ARCHITECTURES=arm64
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
+        -DGGML_METAL=ON
+        -DGGML_METAL_EMBED_LIBRARY=ON
+      )
+      build_targets+=(ggml-metal)
+      expected_libs+=(libggml-metal.a)
+      ;;
+    macos-cpu)
+      cmake_args+=(
+        -DCMAKE_OSX_ARCHITECTURES=arm64
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
+        -DGGML_METAL=OFF
+      )
+      ;;
+    ios-arm64)
+      cmake_args+=(
+        -DCMAKE_SYSTEM_NAME=iOS
+        -DCMAKE_OSX_ARCHITECTURES=arm64
+        -DCMAKE_OSX_SYSROOT=iphoneos
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET"
+        -DGGML_METAL=OFF
+      )
+      ;;
+    ios-sim-arm64)
+      cmake_args+=(
+        -DCMAKE_SYSTEM_NAME=iOS
+        -DCMAKE_OSX_ARCHITECTURES=arm64
+        -DCMAKE_OSX_SYSROOT=iphonesimulator
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET"
+        -DGGML_METAL=OFF
+      )
+      ;;
+    *)
+      echo "error: unknown target '$target'" >&2
+      usage
+      ;;
+  esac
+
+  echo "[llama-static] Configuring target=$target in $bdir"
+  mkdir -p "$bdir"
+  cmake -S "$SRC_DIR" -B "$bdir" "${CMAKE_GENERATOR_ARGS[@]}" "${cmake_args[@]}"
+
+  echo "[llama-static] Building target=$target (${build_targets[*]}, -j $JOBS)"
+  cmake --build "$bdir" --config Release --target "${build_targets[@]}" -j "$JOBS"
+
+  rm -rf "$odir"
+  mkdir -p "$odir"
+  for lib in "${expected_libs[@]}"; do
+    local src_lib
+    src_lib="$(find_archive "$bdir" "$lib")"
+    cp -f "$src_lib" "$odir/$lib"
+  done
+
+  {
+    echo "target=$target"
+    echo "commit=$LLAMA_COMMIT"
+    echo "repo=$LLAMA_REPO"
+    echo "libs=${expected_libs[*]}"
+  } > "$odir/BUILD_INFO.txt"
+
+  echo "[llama-static] Installed static archives into $odir:"
+  ls -lh "$odir"/*.a
+}
+
+ensure_source
+
+TARGETS=()
+for arg in "$@"; do
+  if [ "$arg" = "all" ]; then
+    TARGETS+=(macos-metal macos-cpu ios-arm64 ios-sim-arm64)
+  else
+    TARGETS+=("$arg")
+  fi
+done
+
+for t in "${TARGETS[@]}"; do
+  build_target "$t"
+done

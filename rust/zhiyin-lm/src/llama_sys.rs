@@ -5,9 +5,13 @@
 //!    via `ZHIYIN_LLAMA_LIB`, relative `.venv` / sibling paths, or system search paths.
 //! 2. Static linking (`--features static-llama` with `ZHIYIN_LLAMA_STATIC_DIR`) for M3 builds.
 
+#[cfg(not(feature = "static-llama"))]
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_float, c_int, c_uint, c_ulong, c_void};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(feature = "static-llama"))]
+use std::path::PathBuf;
+#[cfg(not(feature = "static-llama"))]
 use std::ptr;
 
 pub type LlamaToken = i32;
