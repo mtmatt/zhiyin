@@ -221,10 +221,12 @@ final class KeyboardViewController: UIInputViewController {
         if before == nil, textDocumentProxy.hasText, after?.isEmpty != false, hasInsertedHere,
            deletedSinceInsert == 0 { return }
         let text = before ?? ""
+        let deleted = deletedSinceInsert
+        deletedSinceInsert = 0
         engine.setContext(.init(
             before: String(text.suffix(Self.contextLength)),
             after: after.map { String($0.prefix(Self.contextAfterLength)) },
-            deleted: deletedSinceInsert,
+            deleted: deleted,
             // Below our limit the app may still have cut it, at a line or a sentence.
             isCut: text.count > Self.contextLength ? true : nil))
     }
@@ -392,7 +394,7 @@ final class KeyboardViewController: UIInputViewController {
         let word = ranking.candidates[index]
         engine.cancelRanking()
         insert(word)
-        engine.commit(word, symbols: ranking.symbols)
+        engine.commit(word, symbols: index > 0 ? ranking.symbols : nil)
         var rest = buffer
         rest.removePrefix(ranking.symbols)
         clearWord()
@@ -449,6 +451,7 @@ final class KeyboardViewController: UIInputViewController {
     private func passToApp(_ text: String) {
         textDocumentProxy.insertText(text)
         lastInserted = nil
+        deletedSinceInsert = 0
     }
 
     // MARK: - Choices

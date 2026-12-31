@@ -116,6 +116,7 @@ class SerialEngine {
 public:
     static constexpr auto kCreateRetryCooldown = std::chrono::seconds(5);
     static constexpr auto kIdleTrimInterval = std::chrono::seconds(180);
+    static constexpr int kAutoSaveCommits = 20;
 
     SerialEngine() {
         zy_linux_resolve_paths(&paths_, nullptr);
@@ -250,10 +251,8 @@ public:
         cancelPendingRanks();
         post([this, w = std::move(word), s = std::move(symbols)](ZyEngine *eng) {
             if (!eng) return;
-            (void)zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
-            has_last_ctx_ = false;
-            dirty_ = true;
-            idle_trimmed_ = false;
+            ZyStatus st = zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
+            recordCommit(eng, st);
         });
     }
 
@@ -261,10 +260,8 @@ public:
         cancelPendingRanks();
         post([this, w = std::move(word)](ZyEngine *eng) {
             if (!eng) return;
-            (void)zy_engine_commit_english(eng, w.c_str());
-            has_last_ctx_ = false;
-            dirty_ = true;
-            idle_trimmed_ = false;
+            ZyStatus st = zy_engine_commit_english(eng, w.c_str());
+            recordCommit(eng, st);
         });
     }
 
@@ -272,10 +269,8 @@ public:
         cancelPendingRanks();
         post([this, t = std::move(text)](ZyEngine *eng) {
             if (!eng) return;
-            (void)zy_engine_commit_text(eng, t.c_str());
-            has_last_ctx_ = false;
-            dirty_ = true;
-            idle_trimmed_ = false;
+            ZyStatus st = zy_engine_commit_text(eng, t.c_str());
+            recordCommit(eng, st);
         });
     }
 
@@ -320,12 +315,28 @@ public:
             if (!eng || !dirty_) return;
             if (zy_engine_save(eng) == ZY_OK) {
                 dirty_ = false;
+                unsaved_commits_ = 0;
             }
         });
     }
 
 private:
     using TaskFn = std::function<void(ZyEngine *)>;
+
+    void recordCommit(ZyEngine *eng, ZyStatus st) {
+        has_last_ctx_ = false;
+        dirty_ = true;
+        idle_trimmed_ = false;
+        if (st == ZY_OK) {
+            ++unsaved_commits_;
+            if (unsaved_commits_ >= kAutoSaveCommits) {
+                if (zy_engine_save(eng) == ZY_OK) {
+                    dirty_ = false;
+                    unsaved_commits_ = 0;
+                }
+            }
+        }
+    }
 
     void post(TaskFn fn) {
         {
@@ -480,6 +491,7 @@ private:
                         if (dirty_) {
                             (void)zy_engine_save(eng);
                             dirty_ = false;
+                            unsaved_commits_ = 0;
                         }
                         zy_engine_destroy(eng);
                         eng = nullptr;
@@ -497,6 +509,7 @@ private:
                     (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
                     if (dirty_ && zy_engine_save(eng) == ZY_OK) {
                         dirty_ = false;
+                        unsaved_commits_ = 0;
                     }
                     idle_trimmed_ = true;
                 }
@@ -531,6 +544,7 @@ private:
     bool has_create_attempt_ = false;
     std::chrono::steady_clock::time_point last_create_attempt_{};
     bool dirty_ = false;
+    int unsaved_commits_ = 0;
     bool idle_trimmed_ = true;
     bool has_last_ctx_ = false;
     std::string last_before_;
@@ -640,10 +654,11 @@ public:
 
         std::string word = st->candidates[idx];
         std::string syms = st->symbols_utf8;
+        size_t global_idx = idx;
         clearAndUpdateUI(ic);
         ic->commitString(word);
         st->deleted_since_insert = 0;
-        engine_.commit(std::move(word), std::move(syms));
+        engine_.commit(std::move(word), global_idx > 0 ? std::move(syms) : std::string());
     }
 
     void keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &event) override {
@@ -890,6 +905,7 @@ private:
         zy_utf8_head_slice(whole.c_str() + end_b, ZY_CONTEXT_AFTER_CHARS,
                            after_buf, sizeof(after_buf));
 
+        st->deleted_since_insert = 0;
         engine_.setContext(before_buf, after_buf, deleted, truncated ? 1 : 0);
     }
 

@@ -114,8 +114,9 @@ final class ZhiyinCoreEngine {
 
     /// Starts the engine with the lexicon alone on `queue`, then opens the
     /// n-gram and the language model off-queue on `loaderQueue` and hands off
-    /// ownership on `queue` in <0.1 ms, so keys typed meanwhile are never
-    /// stalled by model loading. Later calls do nothing.
+    /// ownership on `queue` via `zy_engine_set_ngram` / `zy_engine_set_lm`, so
+    /// keys typed meanwhile are not stalled by off-queue model loading. Later
+    /// calls do nothing.
     func start() {
         guard state == .idle else { return }
         state = .starting
@@ -378,8 +379,9 @@ final class ZhiyinCoreEngine {
         return Ranking(symbols: symbols, candidates: candidates, milliseconds: result.total_ms)
     }
 
-    /// A candidate was chosen for `symbols`: learn it.
-    func commit(_ word: String, symbols: String) {
+    /// A candidate was chosen: learn it. Pass `symbols` only for explicit
+    /// non-top-1 picks (`index > 0`); pass `nil` when committing the #1 candidate.
+    func commit(_ word: String, symbols: String? = nil) {
         perform { engine in
             self.report(zy_engine_commit(engine, word, symbols), "commit")
             self.committed(engine)

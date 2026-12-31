@@ -408,15 +408,21 @@ int main(int argc, char **argv) {
         zy_engine_destroy(eng);
         return 1;
     }
-    /* Copy top candidate into local buffer BEFORE calling mutating zy_engine_commit (C3). */
+    /* Copy candidates into local buffers BEFORE calling mutating zy_engine_commit (C3). */
     char top1[256];
     snprintf(top1, sizeof(top1), "%s", res->candidates[0]);
+    char top2[256] = {0};
+    bool has_top2 = (res->count > 1 && res->candidates[1] != NULL);
+    if (has_top2) {
+        snprintf(top2, sizeof(top2), "%s", res->candidates[1]);
+    }
     printf("[OK] zy_engine_rank(su3cl3) -> %zu candidates (top1=%s, %.2f ms, lm=%.2f ms, degraded=%d)\n",
            res->count, top1, res->total_ms, res->lm_ms, res->degraded ? 1 : 0);
 
-    st = zy_engine_commit(eng, top1, syms);
+    /* Top-1 commit (index == 0): MUST pass NULL for symbols_utf8. */
+    st = zy_engine_commit(eng, top1, NULL);
     if (st != ZY_OK) {
-        fprintf(stderr, "FAIL: zy_engine_commit() -> %d\n", (int)st);
+        fprintf(stderr, "FAIL: zy_engine_commit(top1, NULL) -> %d\n", (int)st);
         zy_engine_destroy(eng);
         return 1;
     }
@@ -431,7 +437,25 @@ int main(int argc, char **argv) {
         zy_engine_destroy(eng);
         return 1;
     }
-    printf("[OK] zy_engine_commit + zy_engine_undo (undone=%s)\n", undone ? undone : "");
+    printf("[OK] zy_engine_commit(top1, NULL) + zy_engine_undo (undone=%s)\n", undone ? undone : "");
+
+    /* Non-top-1 explicit pick (index > 0): pass non-NULL symbols_utf8. */
+    if (has_top2) {
+        st = zy_engine_commit(eng, top2, syms);
+        if (st != ZY_OK) {
+            fprintf(stderr, "FAIL: zy_engine_commit(top2, syms) -> %d\n", (int)st);
+            zy_engine_destroy(eng);
+            return 1;
+        }
+        undone = NULL;
+        st = zy_engine_undo(eng, &undone);
+        if (st != ZY_OK) {
+            fprintf(stderr, "FAIL: zy_engine_undo(top2) -> %d\n", (int)st);
+            zy_engine_destroy(eng);
+            return 1;
+        }
+        printf("[OK] zy_engine_commit(top2, syms) + zy_engine_undo (undone=%s)\n", undone ? undone : "");
+    }
 
     st = zy_engine_commit_english(eng, "Zhiyin");
     assert(st == ZY_OK);

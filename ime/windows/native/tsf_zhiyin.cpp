@@ -14,7 +14,7 @@
  *     page counter, highlight bar, positioned at TSF caret `GetTextExt`)
  *   - Dachen keymap, candidate paging, surrounding text (`ITfContext` ->
  *     `zy_engine_set_context`), commit/English/punctuation/undo (`zy_engine_undo`),
- *     and `zy_engine_trim(ZY_TRIM_AGGRESSIVE)` on deactivate/focus-out.
+ *     and `zy_engine_trim(ZY_TRIM_LIGHT)` on deactivate/focus-out (plus idle trim).
  */
 
 #ifndef UNICODE
@@ -588,6 +588,7 @@ public:
         releaseCompositionHandles();
         comp_.clear();
         candWnd_.destroy();
+        bridge_.trim(ZY_TRIM_LIGHT);
         bridge_.shutdown();
         return S_OK;
     }
@@ -602,6 +603,7 @@ public:
             endActiveComposition(nullptr);
             candWnd_.hide();
             bridge_.saveIfDirty();
+            bridge_.trim(ZY_TRIM_LIGHT);
         }
         if (pdimFocus) {
             settings_ = loadWindowsSettings();
@@ -627,6 +629,7 @@ public:
             endActiveComposition(nullptr);
             candWnd_.hide();
             bridge_.saveIfDirty();
+            bridge_.trim(ZY_TRIM_LIGHT);
         }
         return S_OK;
     }
@@ -849,10 +852,12 @@ private:
         auto picked = comp_.candidateAtPageIndex(onPage);
         std::string syms = comp_.symbolsUtf8();
         if (picked) {
+            size_t global_idx = picked->global_index;
+            std::string word = std::move(picked->word);
             comp_.clear();
             candWnd_.hide();
-            requestCompositionEdit(pic, *picked + suffix, true);
-            bridge_.commit(std::move(*picked), std::move(syms));
+            requestCompositionEdit(pic, word + suffix, true);
+            bridge_.commit(std::move(word), global_idx > 0 ? std::move(syms) : std::string());
         } else if (comp_.hasRanking() && strict) {
             /* Keep composition open on out-of-range Shift+1..4 or empty strict commit. */
             refreshCandidateWindow();

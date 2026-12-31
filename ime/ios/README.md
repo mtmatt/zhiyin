@@ -5,10 +5,11 @@ a small app that carries it. No Python, no network and no Full Access. The
 design and its memory budget are in
 [docs/native_v1_rfc.md](../../docs/native_v1_rfc.md), section 5.
 
-Status: `zhiyin_core.h` is the agreed interface, but `zhiyin-core` does not
-define the `zy_engine_*` functions yet. Until it does, the keyboard links only
-against the stand-in described under [Checks](#checks). Memory, latency and
-page reads on an iPhone have not been measured.
+Status: all 29 `zy_*` / `zy_engine_*` C-ABI functions declared in
+`zhiyin_core.h` are implemented in `rust/zhiyin-core`, and
+`tools/build_ios_xcframework.sh` passes in strict mode (all symbols present, no
+Metal/Accelerate references). Memory, latency and page reads on an iPhone have
+not yet been measured on physical hardware.
 
 ## Build
 
@@ -87,6 +88,6 @@ ime/ios/typecheck.sh                          # the Swift alone, both SDKs
 The first runs the engine wrapper, the key layouts and the composing buffer on
 macOS against `tests/ios/zhiyin_core_stub.c`, a stand-in that records its calls.
 Nothing automatic covers the view controller. To try the
-keyboard in the simulator with that stand-in, compile it for
-`arm64-apple-ios16.0-simulator` and put it in `build/ios/ZhiyinCore.xcframework`
-in place of the engine.
+keyboard in the simulator without building the Rust engine, you can also compile
+that stand-in for `arm64-apple-ios16.0-simulator` and put it in
+`build/ios/ZhiyinCore.xcframework`.

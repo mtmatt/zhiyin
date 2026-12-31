@@ -168,10 +168,14 @@ ZyStatus zy_engine_observe_context(
     int32_t cut                /* < 0 -> unknown, 0 -> false, 1 -> true */
 );
 
+/* Commits a chosen candidate word.
+ * `symbols_utf8` MUST be NULL when committing the #1 candidate (`index == 0`)
+ * and non-NULL ONLY for explicit non-top-1 picks (`index > 0`), so personal
+ * reading overrides are recorded only when the user overrides top-1. */
 ZyStatus zy_engine_commit(
     ZyEngine *eng,
     const char *word_utf8,
-    const char *symbols_utf8   /* Nullable */
+    const char *symbols_utf8   /* Nullable: NULL for index == 0, non-NULL only for index > 0 */
 );
 ZyStatus zy_engine_commit_english(ZyEngine *eng, const char *text_utf8);
 ZyStatus zy_engine_commit_text(ZyEngine *eng, const char *text_utf8);

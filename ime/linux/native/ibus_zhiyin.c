@@ -42,6 +42,7 @@
 #define ZY_MAX_ENGLISH 128
 #define ZY_CREATE_RETRY_COOLDOWN_MS 5000
 #define ZY_IDLE_TRIM_SECS 180
+#define ZY_AUTOSAVE_COMMITS 20
 
 /* ============================================================================
  * Serial Engine Worker (RFC Section 7.3 single-thread ownership)
@@ -365,6 +366,7 @@ static void *zy_worker_main(void *arg) {
     ZyEngine *eng = NULL;
     gint64 last_create_attempt_ms = 0;
     bool dirty = false;
+    int unsaved_commits = 0;
     bool idle_trimmed = true;
 
     /* Context deduplication on serial worker (matches macOS EngineClient) */
@@ -409,6 +411,7 @@ static void *zy_worker_main(void *arg) {
                 (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
                 if (dirty && zy_engine_save(eng) == ZY_OK) {
                     dirty = false;
+                    unsaved_commits = 0;
                 }
                 idle_trimmed = true;
             }
@@ -434,6 +437,7 @@ static void *zy_worker_main(void *arg) {
                 if (dirty) {
                     (void)zy_engine_save(eng);
                     dirty = false;
+                    unsaved_commits = 0;
                 }
                 zy_engine_destroy(eng);
                 eng = NULL;
@@ -554,6 +558,15 @@ static void *zy_worker_main(void *arg) {
                     has_last_ctx = false;
                     dirty = true;
                     idle_trimmed = false;
+                    if (st == ZY_OK) {
+                        unsaved_commits++;
+                        if (unsaved_commits >= ZY_AUTOSAVE_COMMITS) {
+                            if (zy_engine_save(eng) == ZY_OK) {
+                                dirty = false;
+                                unsaved_commits = 0;
+                            }
+                        }
+                    }
                     break;
 
                 case ZY_TASK_COMMIT_ENGLISH:
@@ -561,6 +574,15 @@ static void *zy_worker_main(void *arg) {
                     has_last_ctx = false;
                     dirty = true;
                     idle_trimmed = false;
+                    if (st == ZY_OK) {
+                        unsaved_commits++;
+                        if (unsaved_commits >= ZY_AUTOSAVE_COMMITS) {
+                            if (zy_engine_save(eng) == ZY_OK) {
+                                dirty = false;
+                                unsaved_commits = 0;
+                            }
+                        }
+                    }
                     break;
 
                 case ZY_TASK_COMMIT_TEXT:
@@ -568,6 +590,15 @@ static void *zy_worker_main(void *arg) {
                     has_last_ctx = false;
                     dirty = true;
                     idle_trimmed = false;
+                    if (st == ZY_OK) {
+                        unsaved_commits++;
+                        if (unsaved_commits >= ZY_AUTOSAVE_COMMITS) {
+                            if (zy_engine_save(eng) == ZY_OK) {
+                                dirty = false;
+                                unsaved_commits = 0;
+                            }
+                        }
+                    }
                     break;
 
                 case ZY_TASK_UNDO: {
@@ -587,6 +618,7 @@ static void *zy_worker_main(void *arg) {
                         st = zy_engine_save(eng);
                         if (st == ZY_OK) {
                             dirty = false;
+                            unsaved_commits = 0;
                         }
                     } else {
                         st = ZY_OK;
@@ -963,6 +995,7 @@ static void zhiyin_read_context(ZhiyinIBusEngine *self) {
     zy_utf8_tail_slice(whole, start_b, ZY_CONTEXT_CHARS, before, sizeof(before), &truncated);
     zy_utf8_head_slice(whole + end_b, ZY_CONTEXT_AFTER_CHARS, after, sizeof(after));
 
+    self->deleted_since_insert = 0;
     zy_worker_post_set_context(before, after[0] ? after : NULL, deleted, truncated ? 1 : 0);
 }
 
@@ -1045,11 +1078,11 @@ static void zhiyin_commit_candidate(ZhiyinIBusEngine *self, int on_page, bool st
         zhiyin_rank_and_refresh(self);
     }
     guint pos = ibus_lookup_table_get_cursor_pos(self->table);
-    size_t idx = (on_page < 0)
+    size_t global_idx = (on_page < 0)
         ? (size_t)pos
         : (size_t)((pos / ZY_PAGE_SIZE) * ZY_PAGE_SIZE + (guint)on_page);
 
-    if (!self->has_ranking || idx >= self->cand_count) {
+    if (!self->has_ranking || global_idx >= self->cand_count) {
         if (self->has_ranking && strict) {
             zhiyin_show_table(self);
             return;
@@ -1060,10 +1093,10 @@ static void zhiyin_commit_candidate(ZhiyinIBusEngine *self, int on_page, bool st
         return;
     }
 
-    char *word = zy_strdup_or_null(self->candidates[idx]);
+    char *word = zy_strdup_or_null(self->candidates[global_idx]);
     char *syms = zy_strdup_or_null(self->symbols_utf8);
     zhiyin_insert_text(self, word);
-    zy_worker_post_commit(word, syms);
+    zy_worker_post_commit(word, global_idx > 0 ? syms : NULL);
     free(word);
     free(syms);
     zhiyin_clear(self);

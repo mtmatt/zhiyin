@@ -4,26 +4,32 @@
 
 ## 結構
 
+v1.0 的正式輸入法採用**原生單行程 Rust 架構**：核心引擎（`rust/zhiyin-core`）與語言模型（`rust/zhiyin-lm`，以 llama.cpp 執行 GGUF + PLE）透過 `rust/zhiyin-core/include/zhiyin_core.h` 的 C-ABI 直接連結進各平台原生前端，執行期完全不需要 Python、MLX 或背景 socket 服務。Python 端（`zhiyin/`、`evals/`、`tools/`、`colab/`）保留作為參考實作、評測與訓練工具，並可透過 `evals/rust_engine.py`（`--rust`）直接驅動同一個 Rust 引擎做對照評測。
+
 | 檔案                                                           | 作用                                                                                                       |
 | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `zhiyin/engine/`                                               | 候選產生、排序、學習；要改什麼該看哪個檔案，見它的 `__init__.py`                                           |
-| `zhiyin/lm.py`                                                 | 語言模型（MLX）依前文為候選打分；依詞頻斷詞                                                                |
+| `rust/zhiyin-core/`                                            | v1.0 原生引擎（Rust）：詞庫、mmap 字 n-gram、候選產生、個人學習、領域詞包與 29 個 `zy_*` C-ABI 匯出函式   |
+| `rust/zhiyin-core/include/zhiyin_core.h`                       | 跨平台 C-ABI 標頭檔（單一序列執行緒擁有 `ZyEngine`，離線背景執行緒載入 LM / n-gram 後交接所有權）          |
+| `rust/zhiyin-lm/`                                              | v1.0 原生語言模型引擎（Rust + llama.cpp）：GGUF + `ZYPLE001` Layer-0 PLE 與前綴快取（macOS Metal / CPU）   |
+| `ime/macos/`                                                   | macOS InputMethodKit 前端（Swift），直接連結 `libzhiyin_core`（單行程、無 Python）；安裝見 [ime/README.md](../ime/README.md) |
+| `ime/ios/`                                                     | iOS 鍵盤和主 app（Swift），直接連結 `ZhiyinCore.xcframework`（CPU-only）；建置見 [ime/ios/README.md](../ime/ios/README.md) |
+| `ime/linux/native/`                                            | Linux 原生 IBus（C）與 Fcitx5（C++17）前端，直接連結 `libzhiyin_core.so`（另有舊版 Python 前端在 `ime/linux/ibus/`） |
+| `ime/windows/native/`                                          | Windows 原生 TSF COM DLL（C++17），直接連結 `zhiyin_core.dll`（另有舊版 PIME Python 前端在 `ime/windows/pime/`） |
+| `zhiyin/engine/`                                               | Python 參考引擎（候選產生、排序、學習），供評測與對照驗證；要改什麼見它的 `__init__.py`                     |
+| `zhiyin/lm.py`                                                 | Python 語言模型（MLX）依前文為候選打分；依詞頻斷詞（供評測與開發）                                         |
 | `zhiyin/char_ngram.py`                                         | PTT 字 n-gram 和兩種 lattice：和語言模型一起排序，補不打聲調時的候選                                       |
 | `zhiyin/collision_stats.py`                                    | 讀詞庫；只打首注音時的碰撞統計                                                                             |
-| `zhiyin/llama_lm.py`                                           | 沒有 MLX 時改用 llama.cpp 的語言模型                                                                       |
+| `zhiyin/llama_lm.py`                                           | 沒有 MLX 時改用 llama.cpp 的 Python 語言模型（供評測與轉換驗證）                                           |
 | `zhiyin/progress.py`                                           | 長時間工作的進度檔（`results/progress/*.json`）                                                            |
-| `ime/server.py`                                                | 排序服務：透過只有本人可存取的 Unix socket 提供 `zhiyin/engine/`                                           |
+| `ime/server.py`                                                | 舊版 Python 排序服務（Unix socket / TCP），保留供舊前端與相容測試                                           |
 | `ime/settings.py`、`ime/sync.py`                               | 設定（打字紀錄開關）、在多台 Mac 之間同步個人詞頻                                                          |
-| `ime/macos/`                                                   | InputMethodKit 前端（Swift）；安裝方式見 [ime/README.md](../ime/README.md)                                 |
-| `ime/ios/`                                                     | iOS 鍵盤和主 app（Swift）；建置方式見 [ime/ios/README.md](../ime/ios/README.md)                            |
-| `ime/linux/`、`ime/windows/`                                   | IBus、PIME 前端，和登入時啟動排序服務的 `agent.sh`、`agent.ps1`                                            |
-| `release/`                                                     | 建置、簽署、公證安裝包（見 [release/README.md](../release/README.md)）                                     |
+| `release/`                                                     | 建置、簽署、公證各平台原生安裝包（見 [release/README.md](../release/README.md)）                            |
 | `evals/typing_eval.py`                                         | 逐鍵打字評測：不同設定在同一批題目上的命中率與延遲                                                         |
 | `evals/personal_loo.py`                                        | 用自己的個人詞頻或訊息（`--messages`，含完整前文和畫面上的字）做留一評測：抽掉一次使用紀錄，再照原樣打一次 |
 | `evals/context_eval.py`、`personal_eval.py`、`english_eval.py` | 前文、個人詞頻、英文術語的評測                                                                             |
 | `evals/engine_trace.py`                                        | 記錄一段固定打字的每次排序，確認重構沒有改變任何結果                                                       |
 | `evals/ux_metrics.py`                                          | 使用者體感評測：每打 100 字要修正幾次、省下多少按鍵                                                        |
-| `evals/rust_engine.py`                                         | 讓 `typing_eval`、`engine_trace`、`ux_metrics` 改用 Rust 引擎（`--rust`）；只在開發時使用                  |
+| `evals/rust_engine.py`                                         | 透過 ctypes 呼叫 `libzhiyin_core`，讓 `typing_eval`、`engine_trace`、`ux_metrics` 評測原生 Rust 引擎（`--rust`） |
 | `evals/speed_eval.py`                                          | 排序延遲、第一頁是否與全部精算一致、按反兩鍵的容錯                                                         |
 | `tools/fetch_data.sh`                                          | 下載詞庫、評測語料和 PTT 文章，建現代詞庫和字 n-gram 表                                                    |
 | `tools/modern_corpus.py`                                       | 從 PTT 文章建現代詞庫（新詞與詞頻）和字 n-gram 表                                                          |
@@ -39,15 +45,21 @@
 
 ## 開發環境
 
-需要 Apple Silicon Mac 和 Xcode。
+原生建置需要 Rust 工具鏈（`rustup`）與 CMake；macOS 與 iOS 前端還需要 Xcode。跑 Python 評測與語料工具需要 Python 3。
 
 ```bash
+# 1. 建置原生 Rust 引擎與測試
+(cd rust && cargo test --workspace)
+
+# 2. 準備詞庫、語料與 Python 評測環境
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 tools/fetch_data.sh
+
+# 3. 建置 macOS 原生輸入法（直接內嵌 libzhiyin_core，單行程無 Python）
 ime/macos/build.sh
 ```
 
-接著照 [ime/README.md](../ime/README.md) 安裝輸入法。安裝包和開發版不能同時用（兩邊的排序服務會搶同一個 socket）：已經裝了安裝包的話，先執行它的 `uninstall.sh` 移除。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。從原始碼執行時，個人詞頻在 `data/personal/model.json`；打字紀錄同樣預設關閉，`.venv/bin/python ime/settings.py log on` 打開後寫到 `data/personal/ime_log.jsonl`。
+接著照 [ime/README.md](../ime/README.md) 安裝輸入法（iOS 見 [ime/ios/README.md](../ime/ios/README.md)，Linux 原生 IBus / Fcitx5 見 `ime/linux/native/`，Windows 原生 TSF 見 `ime/windows/native/`）。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。執行原生輸入法時，個人詞頻預設存在各平台使用者資料目錄（macOS 為 `~/Library/Application Support/Zhiyin/model.json`，Linux 為 `~/.local/share/zhiyin/model.json`，Windows 為 `%LOCALAPPDATA%\Zhiyin\model.json`），打字紀錄預設關閉。若需改用舊版 Python socket 服務，安裝包與開發版不可同時啟動（兩者會搶同一個 socket）。
 
 ## 排序
 

@@ -196,7 +196,9 @@ ZyStatus zy_engine_observe_context(ZyEngine *eng, const char *before, int32_t cu
     return leave(ZY_OK);
 }
 ZyStatus zy_engine_commit(ZyEngine *eng, const char *word, const char *symbols) {
-    enter("commit", word);
+    char detail[TEXT];
+    snprintf(detail, sizeof detail, "%s|%s", word ? word : "NULL", symbols ? symbols : "NULL");
+    enter("commit", detail);
     return leave(ZY_OK);
 }
 ZyStatus zy_engine_commit_text(ZyEngine *eng, const char *text) {

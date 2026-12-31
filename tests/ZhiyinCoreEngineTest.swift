@@ -107,10 +107,14 @@ func testTellsContextThenCommits() {
     wait("the model") { engine.modelState == .loaded }
     _ = calls(5)
     engine.setContext(.init(before: "前文", after: "後", deleted: 2, isCut: nil))
-    engine.commit("你好", symbols: "ㄋㄏ")
+    engine.commit("你好", symbols: nil)
     check(calls(4) == [
-        "observe_context(前文)", "set_context(前文|後 deleted=2 cut=-1)", "commit(你好)", "precompute(NULL)",
-    ], "wrong calls for a commit")
+        "observe_context(前文)", "set_context(前文|後 deleted=2 cut=-1)", "commit(你好|NULL)", "precompute(NULL)",
+    ], "wrong calls for a top-1 commit")
+    engine.commit("擬好", symbols: "ㄋㄏ")
+    check(calls(2) == [
+        "commit(擬好|ㄋㄏ)", "precompute(NULL)",
+    ], "wrong calls for a non-top-1 commit")
     engine.suspend()
     check(calls(2) == ["save()", "trim(1)"], "did not save and trim when leaving")
     engine.suspend()

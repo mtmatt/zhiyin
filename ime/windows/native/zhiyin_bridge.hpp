@@ -385,6 +385,7 @@ class ZhiyinEngineBridge {
 public:
     static constexpr auto kCreateRetryCooldown = std::chrono::seconds(5);
     static constexpr auto kIdleTrimInterval = std::chrono::seconds(180);
+    static constexpr int kAutoSaveCommits = 20;
 
     ZhiyinEngineBridge() = default;
 
@@ -413,6 +414,7 @@ public:
         rank_gen_.store(0, std::memory_order_relaxed);
         has_create_attempt_ = false;
         dirty_ = false;
+        unsaved_commits_ = 0;
         idle_trimmed_ = true;
         has_last_ctx_ = false;
         last_before_.clear();
@@ -566,10 +568,8 @@ public:
         cancelPendingRanks();
         post([this, w = std::move(word_utf8), s = std::move(symbols_utf8)](ZyEngine *eng) {
             if (!eng) return;
-            (void)zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
-            has_last_ctx_ = false;
-            dirty_ = true;
-            idle_trimmed_ = false;
+            ZyStatus st = zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
+            recordCommit(eng, st);
         });
     }
 
@@ -577,10 +577,8 @@ public:
         cancelPendingRanks();
         post([this, t = std::move(text_utf8)](ZyEngine *eng) {
             if (!eng) return;
-            (void)zy_engine_commit_english(eng, t.c_str());
-            has_last_ctx_ = false;
-            dirty_ = true;
-            idle_trimmed_ = false;
+            ZyStatus st = zy_engine_commit_english(eng, t.c_str());
+            recordCommit(eng, st);
         });
     }
 
@@ -588,10 +586,8 @@ public:
         cancelPendingRanks();
         post([this, t = std::move(text_utf8)](ZyEngine *eng) {
             if (!eng) return;
-            (void)zy_engine_commit_text(eng, t.c_str());
-            has_last_ctx_ = false;
-            dirty_ = true;
-            idle_trimmed_ = false;
+            ZyStatus st = zy_engine_commit_text(eng, t.c_str());
+            recordCommit(eng, st);
         });
     }
 
@@ -637,12 +633,38 @@ public:
             if (!eng || !dirty_) return;
             if (zy_engine_save(eng) == ZY_OK) {
                 dirty_ = false;
+                unsaved_commits_ = 0;
+            }
+        });
+    }
+
+    void trim(ZyTrimLevel level = ZY_TRIM_LIGHT) {
+        post([this, level](ZyEngine *eng) {
+            if (!eng) return;
+            (void)zy_engine_trim(eng, static_cast<int32_t>(level));
+            if (level == ZY_TRIM_LIGHT || level == ZY_TRIM_AGGRESSIVE) {
+                idle_trimmed_ = true;
             }
         });
     }
 
 private:
     using TaskFn = std::function<void(ZyEngine *)>;
+
+    void recordCommit(ZyEngine *eng, ZyStatus st) {
+        has_last_ctx_ = false;
+        dirty_ = true;
+        idle_trimmed_ = false;
+        if (st == ZY_OK) {
+            ++unsaved_commits_;
+            if (unsaved_commits_ >= kAutoSaveCommits) {
+                if (zy_engine_save(eng) == ZY_OK) {
+                    dirty_ = false;
+                    unsaved_commits_ = 0;
+                }
+            }
+        }
+    }
 
     void post(TaskFn fn) {
         {
@@ -772,6 +794,11 @@ private:
                         if (dirty_) {
                             (void)zy_engine_save(eng);
                             dirty_ = false;
+                            unsaved_commits_ = 0;
+                        }
+                        if (!idle_trimmed_) {
+                            (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
+                            idle_trimmed_ = true;
                         }
                         zy_engine_destroy(eng);
                         eng = nullptr;
@@ -789,6 +816,7 @@ private:
                     (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
                     if (dirty_ && zy_engine_save(eng) == ZY_OK) {
                         dirty_ = false;
+                        unsaved_commits_ = 0;
                     }
                     idle_trimmed_ = true;
                 }
@@ -822,6 +850,7 @@ private:
     bool has_create_attempt_ = false;
     std::chrono::steady_clock::time_point last_create_attempt_{};
     bool dirty_ = false;
+    int unsaved_commits_ = 0;
     bool idle_trimmed_ = true;
     bool has_last_ctx_ = false;
     std::string last_before_;
@@ -962,13 +991,18 @@ public:
         cursor_ = static_cast<size_t>(next_page * kPageSize);
     }
 
-    std::optional<std::string> candidateAtPageIndex(int on_page) const {
+    struct CandidatePick {
+        std::string word;
+        size_t global_index = 0;
+    };
+
+    std::optional<CandidatePick> candidateAtPageIndex(int on_page) const {
         if (candidates_.empty()) return std::nullopt;
-        size_t idx = (on_page < 0)
+        size_t global_idx = (on_page < 0)
             ? cursor_
             : (cursor_ / kPageSize) * kPageSize + static_cast<size_t>(on_page);
-        if (idx >= candidates_.size()) return std::nullopt;
-        return candidates_[idx];
+        if (global_idx >= candidates_.size()) return std::nullopt;
+        return CandidatePick{candidates_[global_idx], global_idx};
     }
 
     CandidatePageView currentPage() const {
