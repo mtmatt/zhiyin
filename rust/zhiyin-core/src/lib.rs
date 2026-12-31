@@ -5,15 +5,24 @@
 //!   - `zhuyin`: Dachen layout, syllable normalization, and `segmentations` with `valid_groups`
 //!   - `char_ngram`: mmap character n-gram (`ZYNG0001`) and its lattices (`zhiyin/char_ngram.py`)
 //!   - `lgbm`: strict, bounds-checked LightGBM v4 text tree evaluator
+//!   - `english`: English terms, phrases, CLI and technical strings typed as Zhuyin
+//!   - `reorder`: recovers Zhuyin typed out of order
+//!   - `fuzzy`: rescues input one wrong or missing key away
 
 pub mod char_ngram;
 pub mod cp950;
+pub mod english;
+pub mod english_wordlist;
+pub mod fuzzy;
 pub mod lgbm;
 pub mod lm_scores;
 pub mod mixed;
 pub mod ngram;
 pub mod personal;
+pub mod reorder;
 pub mod session;
+#[cfg(test)]
+mod test_support;
 pub mod tuning;
 pub mod typing_model;
 pub mod v03_ranker;

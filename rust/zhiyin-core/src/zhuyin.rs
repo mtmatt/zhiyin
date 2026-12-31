@@ -61,16 +61,22 @@ pub fn is_cjk(ch: char) -> bool {
         || (0x20000..=0x3FFFF).contains(&cp)
 }
 
+// The values of `category`.
+pub const INITIAL: u8 = 0;
+pub const MEDIAL: u8 = 1;
+pub const FINAL: u8 = 2;
+pub const TONE: u8 = 3;
+
 /// Position class inside a syllable: initial (0) < medial (1) < final (2) < tone (3).
 /// Matches `zhuyin.category(sym)` exactly.
 #[inline]
 pub fn category(sym: char) -> u8 {
     match sym {
         'ㄅ' | 'ㄆ' | 'ㄇ' | 'ㄈ' | 'ㄉ' | 'ㄊ' | 'ㄋ' | 'ㄌ' | 'ㄍ' | 'ㄎ' | 'ㄏ'
-        | 'ㄐ' | 'ㄑ' | 'ㄒ' | 'ㄓ' | 'ㄔ' | 'ㄕ' | 'ㄖ' | 'ㄗ' | 'ㄘ' | 'ㄙ' => 0,
-        'ㄧ' | 'ㄨ' | 'ㄩ' => 1,
-        'ˊ' | 'ˇ' | 'ˋ' | '˙' | 'ˉ' => 3,
-        _ => 2,
+        | 'ㄐ' | 'ㄑ' | 'ㄒ' | 'ㄓ' | 'ㄔ' | 'ㄕ' | 'ㄖ' | 'ㄗ' | 'ㄘ' | 'ㄙ' => INITIAL,
+        'ㄧ' | 'ㄨ' | 'ㄩ' => MEDIAL,
+        'ˊ' | 'ˇ' | 'ˋ' | '˙' | 'ˉ' => TONE,
+        _ => FINAL,
     }
 }
 
