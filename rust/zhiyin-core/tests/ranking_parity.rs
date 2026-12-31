@@ -295,7 +295,7 @@ impl TypingLexicon for AnyLexicon<'_> {
     }
 
     fn readings_of_word(&self, word: &str) -> &[Vec<String>] {
-        self.0.word_readings(word).unwrap_or(&[])
+        LexiconView::word_readings(self.0, word).unwrap_or(&[])
     }
 
     fn single_char_readings(&self) -> Vec<(char, Vec<String>)> {
@@ -328,7 +328,7 @@ impl NgramLexicon for AnyLexicon<'_> {
 
 impl V03Lexicon for AnyLexicon<'_> {
     fn readings(&self, word: &str) -> Option<&[Vec<String>]> {
-        self.0.word_readings(word)
+        LexiconView::word_readings(self.0, word)
     }
 
     fn is_syllable(&self, toneless_syllable: &str) -> bool {
@@ -346,7 +346,7 @@ impl SessionLexicon for AnyLexicon<'_> {
     }
 
     fn word_readings(&self, word: &str) -> Option<&[Vec<String>]> {
-        self.0.word_readings(word)
+        LexiconView::word_readings(self.0, word)
     }
 
     fn readings_by_use(&self, word: &str) -> Vec<Vec<String>> {
