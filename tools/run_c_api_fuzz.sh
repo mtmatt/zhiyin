@@ -123,11 +123,19 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-command -v clang >/dev/null 2>&1 || die "clang not found in PATH"
+OS="$(uname -s)"
+if [ -n "${CC:-}" ]; then
+  CLANG_BIN="$CC"
+elif [ "$OS" = "Darwin" ] && [ -x /usr/bin/clang ]; then
+  # Prefer Apple Clang on macOS to avoid Homebrew LLVM ASan dyld init deadlocks.
+  CLANG_BIN="/usr/bin/clang"
+else
+  CLANG_BIN="clang"
+fi
+command -v "$CLANG_BIN" >/dev/null 2>&1 || die "$CLANG_BIN not found"
 [ -f "$FUZZ_SRC" ] || die "missing fuzzer source: $FUZZ_SRC"
 [ -f "$INCLUDE_DIR/zhiyin_core.h" ] || die "missing header: $INCLUDE_DIR/zhiyin_core.h"
 
-OS="$(uname -s)"
 case "$OS" in
   Darwin) DYLIB_NAME="libzhiyin_core.dylib" ;;
   Linux)  DYLIB_NAME="libzhiyin_core.so" ;;
@@ -213,7 +221,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 log "Compiling $FUZZ_SRC with ASan + UBSan -> $FUZZ_BIN"
-clang -std=c11 \
+"$CLANG_BIN" -std=c11 \
   -O1 -g \
   -fsanitize=address,undefined \
   -fno-omit-frame-pointer \
