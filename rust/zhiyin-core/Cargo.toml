@@ -13,3 +13,7 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zhiyin-lm = { path = "../zhiyin-lm" }
+
+[dev-dependencies]
+# The parity examples must read Python's floats to the last bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
