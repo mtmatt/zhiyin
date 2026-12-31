@@ -319,7 +319,10 @@ enum Setup {
         print("  tokenizer:    \(mark(paths.tokenizerPath))")
         print("  v03_dir:      \(mark(paths.v03Dir))")
         print("  builtin_packs:\(paths.builtinPacksDir.map { " \(mark($0))" } ?? " none")")
-        print("  personal:     \(mark(paths.personalPath))")
+        let personalDesc = paths.personalPathExplicit
+            ? mark(paths.personalPath)
+            : "\(mark(paths.personalPath)) (auto via config.json)"
+        print("  personal:     \(personalDesc)")
         print("  config:       \(mark(paths.configPath))")
 
         if let bundleID = bundle.bundleIdentifier {

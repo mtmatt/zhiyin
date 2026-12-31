@@ -7,6 +7,7 @@ struct NativeEnginePaths {
     let lexiconMmap: String?
     let ngramMmap: String?
     let personalPath: String
+    let personalPathExplicit: Bool
     let configPath: String
     let builtinPacksDir: String?
     let userPacksDir: String
@@ -20,6 +21,44 @@ struct NativeEnginePaths {
     let lowMemoryMode: Bool
     let disableLM: Bool
 
+    init(
+        dataDir: String,
+        lexiconMmap: String?,
+        ngramMmap: String?,
+        personalPath: String,
+        personalPathExplicit: Bool = false,
+        configPath: String,
+        builtinPacksDir: String?,
+        userPacksDir: String,
+        messagesPath: String?,
+        logPath: String?,
+        v03Dir: String?,
+        ggufPath: String?,
+        plePath: String?,
+        tokenizerPath: String?,
+        backendMode: ZyBackendMode,
+        lowMemoryMode: Bool,
+        disableLM: Bool
+    ) {
+        self.dataDir = dataDir
+        self.lexiconMmap = lexiconMmap
+        self.ngramMmap = ngramMmap
+        self.personalPath = personalPath
+        self.personalPathExplicit = personalPathExplicit
+        self.configPath = configPath
+        self.builtinPacksDir = builtinPacksDir
+        self.userPacksDir = userPacksDir
+        self.messagesPath = messagesPath
+        self.logPath = logPath
+        self.v03Dir = v03Dir
+        self.ggufPath = ggufPath
+        self.plePath = plePath
+        self.tokenizerPath = tokenizerPath
+        self.backendMode = backendMode
+        self.lowMemoryMode = lowMemoryMode
+        self.disableLM = disableLM
+    }
+
     static func resolve(
         bundle: Bundle = .main,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -30,17 +69,22 @@ struct NativeEnginePaths {
         let support = (homeDirectory as NSString)
             .appendingPathComponent("Library/Application Support/Zhiyin")
 
-        let dataDir = resolveDataDir(bundle: bundle, environment: environment, fm: fm)
+        let dataDir = resolveDataDir(
+            bundle: bundle, environment: environment, home: homeDirectory, fm: fm)
         let builtinPacksDir = resolveBuiltinPacksDir(
-            bundle: bundle, dataDir: dataDir, environment: environment, fm: fm)
+            bundle: bundle, dataDir: dataDir, environment: environment, home: homeDirectory, fm: fm)
 
         let personalDir: String
+        let personalPathExplicit: Bool
         if let envPersonal = nonEmpty(environment["ZHIYIN_PERSONAL_DIR"]) {
             personalDir = expandTilde(envPersonal, home: homeDirectory)
+            personalPathExplicit = true
         } else if let plistPersonal = nonEmpty(bundle.infoDictionary?["ZhiyinPersonalDir"] as? String) {
             personalDir = expandTilde(plistPersonal, home: homeDirectory)
+            personalPathExplicit = true
         } else {
             personalDir = support
+            personalPathExplicit = false
         }
 
         let personalPath = (personalDir as NSString).appendingPathComponent("model.json")
@@ -119,6 +163,7 @@ struct NativeEnginePaths {
             lexiconMmap: lexiconMmap,
             ngramMmap: ngramMmap,
             personalPath: personalPath,
+            personalPathExplicit: personalPathExplicit,
             configPath: configPath,
             builtinPacksDir: builtinPacksDir,
             userPacksDir: userPacksDir,
@@ -144,14 +189,16 @@ struct NativeEnginePaths {
     }
 
     private static func resolveDataDir(
-        bundle: Bundle, environment: [String: String], fm: FileManager
+        bundle: Bundle, environment: [String: String], home: String, fm: FileManager
     ) -> String {
         if let envData = nonEmpty(environment["ZHIYIN_DATA"]) {
-            return envData
+            return expandTilde(envData, home: home)
         }
-        if let plistData = nonEmpty(bundle.infoDictionary?["ZhiyinDataDir"] as? String),
-           fm.fileExists(atPath: plistData) {
-            return plistData
+        if let plistData = nonEmpty(bundle.infoDictionary?["ZhiyinDataDir"] as? String) {
+            let expanded = expandTilde(plistData, home: home)
+            if fm.fileExists(atPath: expanded) {
+                return expanded
+            }
         }
         if let resources = bundle.resourceURL {
             let bundled = resources.appendingPathComponent("data").path
@@ -160,17 +207,17 @@ struct NativeEnginePaths {
             }
         }
         if let plistData = nonEmpty(bundle.infoDictionary?["ZhiyinDataDir"] as? String) {
-            return plistData
+            return expandTilde(plistData, home: home)
         }
         return (bundle.resourceURL?.appendingPathComponent("data").path) ?? "data"
     }
 
     private static func resolveBuiltinPacksDir(
-        bundle: Bundle, dataDir: String, environment: [String: String], fm: FileManager
+        bundle: Bundle, dataDir: String, environment: [String: String], home: String, fm: FileManager
     ) -> String? {
         let candidates: [String?] = [
-            nonEmpty(environment["ZHIYIN_PACKS_DIR"]),
-            nonEmpty(bundle.infoDictionary?["ZhiyinPacksDir"] as? String),
+            nonEmpty(environment["ZHIYIN_PACKS_DIR"]).map { expandTilde($0, home: home) },
+            nonEmpty(bundle.infoDictionary?["ZhiyinPacksDir"] as? String).map { expandTilde($0, home: home) },
             bundle.resourceURL?.appendingPathComponent("packs").path,
             ((dataDir as NSString).deletingLastPathComponent as NSString).appendingPathComponent("packs"),
         ]
@@ -372,13 +419,16 @@ struct NativeEnginePaths {
 /// Zero Python, zero Unix socket, zero LaunchAgent daemon:
 /// - Phase 1 startup (`zy_engine_create` with mmap lexicon) completes in <100 ms
 ///   so the first keystroke gets lexicon-frequency candidates immediately.
-/// - Phase 2 (`zy_engine_attach_ngram` + `zy_engine_attach_lm`) runs
-///   asynchronously on the same serial queue right after startup, defaulting to
+/// - Phase 2 loads n-gram (`zy_ngram_open`) and LM (`zy_lm_create`) off-queue on
+///   a background loader `DispatchQueue` (never blocking keystrokes during cold
+///   Metal shader compilation), then hands ownership to `zy_engine_set_ngram` /
+///   `zy_engine_set_lm` on the serial queue in <0.1 ms, defaulting to
 ///   `ZY_BACKEND_METAL` for Motif-0.1B and `ZY_BACKEND_CPU` for Tone-30M /
 ///   low-memory mode.
 /// - Generation-based cancellation, `waitOrRequestSync` handoff, bounded
-///   `requestSync` timeouts, idle cache trim (`ZY_TRIM_LIGHT`), memory-pressure
-///   trim, and graceful `zy_engine_save` on termination are all preserved.
+///   `requestSync` timeouts, periodic/idle auto-save, idle cache trim
+///   (`ZY_TRIM_LIGHT`), memory-pressure trim, and graceful `zy_engine_save` on
+///   termination are all preserved.
 final class EngineClient {
     typealias RequestHandler = ([String: Any]) -> [String: Any]?
 
@@ -386,26 +436,40 @@ final class EngineClient {
 
     private static let maxCandidates = 400
     private static let defaultIdleTrimInterval: TimeInterval = 180.0
+    private static let defaultCreateRetryCooldown: TimeInterval = 15.0
+    private static let autoSaveCommitInterval = 20
+    private static let userWordMutationOps: Set<String> = [
+        "add_custom_word",
+        "remove_custom_word",
+        "block_word",
+        "unblock_word",
+        "forget_word",
+    ]
     private static let terminationNotification = Notification.Name("NSApplicationWillTerminateNotification")
 
     private let queue = DispatchQueue(label: "org.zhiyin.engine", qos: .userInitiated)
+    private let loaderQueue = DispatchQueue(label: "org.zhiyin.loader", qos: .utility)
+    private let loaderGroup = DispatchGroup()
     private let generationLock = NSLock()
     private var nextClientId = 1
     private var generations: [Int: Int] = [:]
     private var currentInFlight: [Int: InFlight] = [:]
     private var lastCompleted: [Int: (generation: Int, reply: [String: Any])] = [:]
     private var activitySeq: UInt64 = 0
+    private var shuttingDown = false
 
     // In-process native engine state (touched ONLY on `queue`).
     private let paths: NativeEnginePaths?
     private let requestHandler: RequestHandler?
     private let idleTrimInterval: TimeInterval
+    private let createRetryCooldown: TimeInterval
     private let onIdleTrim: (() -> Void)?
     private var engine: OpaquePointer?
-    private var createAttempted = false
+    private var lastCreateFailureAt: Date?
     private var deferredAttachScheduled = false
     private var ngramAttached = false
     private var lmAttached = false
+    private var dirtySaves = 0
     private var lastContext: String?
     private var lastAfter: String?
     private var idleTrimWorkItem: DispatchWorkItem?
@@ -417,12 +481,14 @@ final class EngineClient {
     init(
         paths: NativeEnginePaths? = nil,
         idleTrimInterval: TimeInterval = EngineClient.defaultIdleTrimInterval,
+        createRetryCooldown: TimeInterval = EngineClient.defaultCreateRetryCooldown,
         requestHandler: RequestHandler? = nil,
         onIdleTrim: (() -> Void)? = nil
     ) {
         self.requestHandler = requestHandler
         self.paths = requestHandler == nil ? (paths ?? NativeEnginePaths.resolve()) : nil
         self.idleTrimInterval = idleTrimInterval
+        self.createRetryCooldown = createRetryCooldown
         self.onIdleTrim = onIdleTrim
 
         if requestHandler == nil {
@@ -497,6 +563,12 @@ final class EngineClient {
         generationLock.lock()
         defer { generationLock.unlock() }
         return activitySeq
+    }
+
+    private func isShuttingDown() -> Bool {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return shuttingDown
     }
 
     /// Runs the request off the main thread unless a newer generation for the
@@ -608,7 +680,11 @@ final class EngineClient {
         let box = BoolBox()
         queue.async {
             if let eng = self.engine {
-                box.value = (zy_engine_save(eng) == ZY_OK)
+                let ok = (zy_engine_save(eng) == ZY_OK)
+                if ok {
+                    self.dirtySaves = 0
+                }
+                box.value = ok
             }
             done.signal()
         }
@@ -618,7 +694,16 @@ final class EngineClient {
 
     /// Gracefully saves learned counts and destroys the native engine handle.
     /// Safe to call from `NSApplication.willTerminateNotification` or `SIGTERM`.
-    func shutdown(timeout: TimeInterval = 2.0) {
+    /// Returns `true` if both engine teardown and any active off-queue loader
+    /// completed before `timeout`, or `false` if timed out (callers on `SIGTERM`
+    /// should use `_exit(0)` on timeout to avoid C++ static destructor races).
+    @discardableResult
+    func shutdown(timeout: TimeInterval = 4.5) -> Bool {
+        generationLock.lock()
+        shuttingDown = true
+        generationLock.unlock()
+
+        let deadline = DispatchTime.now() + timeout
         let done = DispatchSemaphore(value: 0)
         queue.async {
             if !self.isShutDown {
@@ -633,15 +718,19 @@ final class EngineClient {
                     let status = zy_engine_save(eng)
                     if status != ZY_OK {
                         NSLog("知音: zy_engine_save on shutdown failed (%d): %@",
-                              status.rawValue, self.lastErrorString(eng))
+                              status.rawValue, Self.lastErrorString(eng))
                     }
                     zy_engine_destroy(eng)
                     self.engine = nil
+                    self.dirtySaves = 0
                 }
             }
             done.signal()
         }
-        _ = done.wait(timeout: .now() + timeout)
+        guard done.wait(timeout: deadline) == .success else {
+            return false
+        }
+        return loaderGroup.wait(timeout: deadline) == .success
     }
 
     // MARK: - Native engine lifecycle & execution (on `queue` only)
@@ -666,35 +755,43 @@ final class EngineClient {
 
     /// Phase 1 (RFC Section 7.4): verify C-ABI version and create the engine
     /// with the mmap lexicon (<100 ms) so frequency-ranked candidates work
-    /// immediately; then enqueue Phase 2 (n-gram + LM attachment).
+    /// immediately; then start off-queue Phase 2 (n-gram + LM loading).
     private func ensureEngineCreated() -> OpaquePointer? {
         if isShutDown { return nil }
         if let eng = engine { return eng }
-        if createAttempted { return nil }
-        createAttempted = true
+        if let failedAt = lastCreateFailureAt,
+           Date().timeIntervalSince(failedAt) < createRetryCooldown {
+            return nil
+        }
 
         guard let paths = paths else { return nil }
 
         let runtimeVersion = zy_api_version()
         let expectedVersion = UInt32(ZY_API_VERSION)
         guard runtimeVersion == expectedVersion else {
+            lastCreateFailureAt = Date()
             NSLog("知音: C-ABI version mismatch (runtime=%u, expected=%u)",
                   runtimeVersion, expectedVersion)
             return nil
         }
 
-        ensureSupportDirectory(for: paths.personalPath)
         ensureSupportDirectory(for: paths.configPath)
+        if paths.personalPathExplicit {
+            ensureSupportDirectory(for: paths.personalPath)
+        }
 
         let arena = CStringArena()
         var cfg = zy_engine_default_config()
         cfg.api_version = expectedVersion
         cfg.data_dir = arena.cString(paths.dataDir)
         cfg.lexicon_mmap = arena.cString(paths.lexiconMmap)
-        // Attach n-gram asynchronously in Phase 2 so Phase 1 stays strictly
+        // Load n-gram off-queue in Phase 2 so Phase 1 stays strictly
         // lexicon-only (<100 ms fast first-key startup).
         cfg.ngram_mmap = nil
-        cfg.personal_path = arena.cString(paths.personalPath)
+        // Only pass personal_path when explicitly overridden; passing nil lets
+        // zy_engine_create resolve storage via config.json (`sync_dir` &
+        // `adopt_old_support`).
+        cfg.personal_path = paths.personalPathExplicit ? arena.cString(paths.personalPath) : nil
         cfg.config_path = arena.cString(paths.configPath)
         cfg.builtin_packs_dir = arena.cString(paths.builtinPacksDir)
         cfg.user_packs_dir = arena.cString(paths.userPacksDir)
@@ -708,65 +805,125 @@ final class EngineClient {
             zy_engine_create(&cfg, &created)
         }
         guard (status == ZY_OK || status == ZY_ERR_DEGRADED), let eng = created else {
-            NSLog("知音: zy_engine_create failed (status=%d, data_dir=%@)",
-                  status.rawValue, paths.dataDir)
+            lastCreateFailureAt = Date()
+            NSLog("知音: zy_engine_create failed (status=%d, data_dir=%@): %@",
+                  status.rawValue, paths.dataDir, Self.lastErrorString(nil))
             return nil
         }
+        lastCreateFailureAt = nil
         engine = eng
         scheduleDeferredAttachment()
         return eng
     }
 
-    /// Phase 2 (RFC Section 7.4): enqueue n-gram and LM attachment as separate
-    /// async items on the serial queue so any early keystroke can interleave
-    /// and receive lexicon-frequency candidates immediately.
+    /// Phase 2 (RFC Section 7.4): load n-gram (`zy_ngram_open`) and LM
+    /// (`zy_lm_create`) on a dedicated background loader queue so cold Metal
+    /// shader compilation never stalls keystrokes on `queue`, then hand off
+    /// ownership via `zy_engine_set_ngram` / `zy_engine_set_lm` in <0.1 ms.
     private func scheduleDeferredAttachment() {
-        guard !deferredAttachScheduled else { return }
+        guard !deferredAttachScheduled, !isShutDown, let paths = paths else { return }
         deferredAttachScheduled = true
 
-        queue.async { [weak self] in
-            self?.attachNgramIfNeeded()
+        if !ngramAttached, let zyngPath = paths.ngramMmap {
+            ngramAttached = true
+            let group = loaderGroup
+            group.enter()
+            loaderQueue.async { [weak self] in
+                if self?.isShuttingDown() ?? true {
+                    group.leave()
+                    return
+                }
+                var loadedNgram: OpaquePointer?
+                let status = zy_ngram_open(zyngPath, &loadedNgram)
+                guard status == ZY_OK, let ngram = loadedNgram else {
+                    NSLog("知音: zy_ngram_open(%@) failed (%d): %@",
+                          zyngPath, status.rawValue, Self.lastErrorString(nil))
+                    group.leave()
+                    return
+                }
+                guard let self = self else {
+                    zy_ngram_destroy(ngram)
+                    group.leave()
+                    return
+                }
+                self.queue.async { [weak self] in
+                    defer { group.leave() }
+                    guard let self = self, !self.isShutDown, let eng = self.engine else {
+                        zy_ngram_destroy(ngram)
+                        return
+                    }
+                    let setStatus = zy_engine_set_ngram(eng, ngram)
+                    if setStatus != ZY_OK {
+                        NSLog("知音: zy_engine_set_ngram(%@) failed (%d): %@",
+                              zyngPath, setStatus.rawValue, Self.lastErrorString(eng))
+                    }
+                }
+            }
         }
-        queue.async { [weak self] in
-            self?.attachLMIfNeeded()
+
+        if !lmAttached, !paths.disableLM, let ggufPath = paths.ggufPath {
+            lmAttached = true
+            let plePath = paths.plePath
+            let tokenizerPath = paths.tokenizerPath
+            let backend = Int32(paths.backendMode.rawValue)
+            let backendDesc = paths.backendDescription
+            let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+            let maxPrefixCache: Int32 = paths.lowMemoryMode ? 128 : 512
+            let group = loaderGroup
+            group.enter()
+            loaderQueue.async { [weak self] in
+                if self?.isShuttingDown() ?? true {
+                    group.leave()
+                    return
+                }
+                var loadedLm: OpaquePointer?
+                let status = zy_lm_create(
+                    ggufPath,
+                    plePath,
+                    tokenizerPath,
+                    backend,
+                    threads,
+                    maxPrefixCache,
+                    &loadedLm
+                )
+                guard status == ZY_OK, let lm = loadedLm else {
+                    NSLog("知音: zy_lm_create(%@, backend=%@) failed (%d): %@",
+                          ggufPath, backendDesc, status.rawValue, Self.lastErrorString(nil))
+                    group.leave()
+                    return
+                }
+                guard let self = self else {
+                    zy_lm_destroy(lm)
+                    group.leave()
+                    return
+                }
+                self.queue.async { [weak self] in
+                    defer { group.leave() }
+                    guard let self = self, !self.isShutDown, let eng = self.engine else {
+                        zy_lm_destroy(lm)
+                        return
+                    }
+                    let setStatus = zy_engine_set_lm(eng, lm)
+                    if setStatus != ZY_OK {
+                        NSLog("知音: zy_engine_set_lm(%@, backend=%@) failed (%d): %@",
+                              ggufPath, backendDesc, setStatus.rawValue, Self.lastErrorString(eng))
+                        return
+                    }
+                    self.scheduleIdleTrim()
+                }
+            }
         }
     }
 
-    private func attachNgramIfNeeded() {
-        guard !isShutDown, !ngramAttached, let eng = engine, let paths = paths else { return }
-        ngramAttached = true
-        guard let zyngPath = paths.ngramMmap else { return }
-        let status = zy_engine_attach_ngram(eng, zyngPath)
-        if status != ZY_OK {
-            NSLog("知音: zy_engine_attach_ngram(%@) failed (%d): %@",
-                  zyngPath, status.rawValue, lastErrorString(eng))
+    private func saveIfDirty(_ eng: OpaquePointer) {
+        guard dirtySaves > 0 else { return }
+        let status = zy_engine_save(eng)
+        if status == ZY_OK {
+            dirtySaves = 0
+        } else {
+            NSLog("知音: zy_engine_save failed (%d): %@",
+                  status.rawValue, Self.lastErrorString(eng))
         }
-    }
-
-    private func attachLMIfNeeded() {
-        guard !isShutDown, !lmAttached, let eng = engine, let paths = paths else { return }
-        lmAttached = true
-        guard !paths.disableLM, let ggufPath = paths.ggufPath else { return }
-
-        let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
-        let maxPrefixCache: Int32 = paths.lowMemoryMode ? 128 : 512
-        let backend = Int32(paths.backendMode.rawValue)
-
-        let status = zy_engine_attach_lm(
-            eng,
-            ggufPath,
-            paths.plePath,
-            paths.tokenizerPath,
-            backend,
-            threads,
-            maxPrefixCache
-        )
-        if status != ZY_OK {
-            NSLog("知音: zy_engine_attach_lm(%@, backend=%@) failed (%d): %@",
-                  ggufPath, paths.backendDescription, status.rawValue, lastErrorString(eng))
-            return
-        }
-        scheduleIdleTrim()
     }
 
     private func execute(_ object: [String: Any]) -> [String: Any]? {
@@ -795,10 +952,13 @@ final class EngineClient {
             ]
         case "save":
             let status = zy_engine_save(eng)
+            if status == ZY_OK {
+                dirtySaves = 0
+            }
             return ["ok": status == ZY_OK]
         case "boost":
             if let text = object["text"] as? String, !text.isEmpty {
-                let ttl = (object["ttl"] as? Double) ?? 0.0
+                let ttl = (object["ttl"] as? NSNumber)?.doubleValue ?? -1.0
                 _ = zy_engine_boost_text(eng, text, ttl)
             }
             return ["ok": true]
@@ -809,15 +969,30 @@ final class EngineClient {
             return ["ok": true]
         default:
             let reply = dispatchJSON(eng, object)
+            let ok = (reply?["ok"] as? Bool) ?? false
             if op == "commit" || op == "commit_text" || op == "commit_english" {
                 lastContext = nil
                 lastAfter = nil
-                if zy_engine_has_lm(eng) {
-                    scheduleIdleTrim()
-                    if paths?.backendMode == ZY_BACKEND_METAL {
-                        schedulePrecompute(kind: ZY_PRECOMPUTE_AFTER_CONTEXT, payload: nil)
+                if ok {
+                    dirtySaves += 1
+                    if dirtySaves >= Self.autoSaveCommitInterval {
+                        saveIfDirty(eng)
                     }
                 }
+                scheduleIdleTrim()
+                if zy_engine_has_lm(eng), paths?.backendMode == ZY_BACKEND_METAL {
+                    schedulePrecompute(kind: ZY_PRECOMPUTE_AFTER_CONTEXT, payload: nil)
+                }
+            } else if op == "undo" {
+                lastContext = nil
+                lastAfter = nil
+                if ok {
+                    dirtySaves += 1
+                    scheduleIdleTrim()
+                }
+            } else if Self.userWordMutationOps.contains(op), ok {
+                dirtySaves += 1
+                saveIfDirty(eng)
             }
             return reply
         }
@@ -829,7 +1004,7 @@ final class EngineClient {
         if let ctx = object["context"] as? String {
             let after = object["after"] as? String
             let cut: Int32 = (object["cut"] as? Bool).map { $0 ? 1 : 0 } ?? -1
-            let deleted: Int32 = (object["deleted"] as? Int).map { Int32($0) } ?? -1
+            let deleted: Int32 = (object["deleted"] as? Int).map { Int32(clamping: $0) } ?? -1
             if ctx != lastContext {
                 _ = zy_engine_observe_context(eng, ctx, cut)
                 _ = zy_engine_set_context(eng, ctx, after, deleted, cut)
@@ -850,7 +1025,7 @@ final class EngineClient {
         var resultPtr: UnsafePointer<ZyRankResult>?
         let status = zy_engine_rank(eng, symbols, rawKeys, &resultPtr)
         guard (status == ZY_OK || status == ZY_ERR_DEGRADED), let ptr = resultPtr else {
-            NSLog("知音: zy_engine_rank failed (%d): %@", status.rawValue, lastErrorString(eng))
+            NSLog("知音: zy_engine_rank failed (%d): %@", status.rawValue, Self.lastErrorString(eng))
             return nil
         }
 
@@ -903,7 +1078,7 @@ final class EngineClient {
         let status = zy_engine_request_json(eng, reqString, &outPtr)
         guard (status == ZY_OK || status == ZY_ERR_DEGRADED), let cstr = outPtr else {
             NSLog("知音: zy_engine_request_json failed (%d): %@",
-                  status.rawValue, lastErrorString(eng))
+                  status.rawValue, Self.lastErrorString(eng))
             return nil
         }
         let replyData = Data(bytes: cstr, count: strlen(cstr))
@@ -923,6 +1098,7 @@ final class EngineClient {
             }
             guard let eng = self.engine else { return }
             _ = zy_engine_trim(eng, Int32(ZY_TRIM_LIGHT.rawValue))
+            self.saveIfDirty(eng)
         }
         idleTrimWorkItem = work
         queue.asyncAfter(deadline: .now() + idleTrimInterval, execute: work)
@@ -951,7 +1127,7 @@ final class EngineClient {
         )
     }
 
-    private func lastErrorString(_ eng: OpaquePointer) -> String {
+    private static func lastErrorString(_ eng: OpaquePointer?) -> String {
         guard let cstr = zy_engine_last_error(eng) else { return "unknown error" }
         return String(cString: cstr)
     }

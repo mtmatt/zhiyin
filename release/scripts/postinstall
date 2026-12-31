@@ -20,13 +20,30 @@ LEGACY_LABEL="org.zhiyin.engine.app"
 LEGACY_AGENT="/Library/LaunchAgents/$LEGACY_LABEL.plist"
 log() { echo "Zhiyin postinstall: $*"; }
 
+# Waits up to 5 s for processes matching `pgrep` arguments to exit.
+wait_gone() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep "$@" >/dev/null || return 0
+    sleep 0.5
+  done
+  log "still running after 5 s: $(pgrep "$@" | tr '\n' ' ')"
+  return 1
+}
+
 touch "/Library/Input Methods" "$APP" 2>/dev/null || true
 if [ -x "$LSREG" ]; then
   "$LSREG" -f -R -trusted "$APP" 2>/dev/null || true
 fi
 rm -f -- /Library/Caches/com.apple.IntlDataCache* 2>/dev/null || true
 
-# Remove obsolete 0.7.x engine LaunchAgent if still present.
+# Boot out obsolete 0.7.x engine LaunchAgent across all active user UIDs (>= 501)
+# and remove its plist if still present.
+ACTIVE_UIDS="$(ps -axo uid= 2>/dev/null | awk '$1 >= 501 { print $1 }' | sort -u || true)"
+for uid in $ACTIVE_UIDS; do
+  if launchctl bootout "gui/$uid/$LEGACY_LABEL" 2>/dev/null; then
+    log "unloaded obsolete 0.7.x login agent $LEGACY_LABEL for uid $uid"
+  fi
+done
 if [ -f "$LEGACY_AGENT" ]; then
   rm -f "$LEGACY_AGENT" && log "removed obsolete 0.7.x LaunchAgent $LEGACY_AGENT"
 fi
@@ -46,18 +63,28 @@ if [ -x "$LSREG" ]; then
     "$LSREG" -f -R -trusted "$APP" 2>/dev/null || true
 fi
 
-# Stop any mid-install Zhiyin process or stray legacy 0.7.x daemon and clean
+# Stop any mid-install Zhiyin process (waiting for it to exit before
+# bootstrapping org.zhiyin.register) or stray legacy 0.7.x daemon, and clean
 # obsolete socket files while keeping user data (model.json, config.json, packs)
 # untouched.
-pkill -TERM -x Zhiyin 2>/dev/null || true
-launchctl bootout "gui/$USER_ID/$LEGACY_LABEL" 2>/dev/null || true
+if [ "$USER_ID" -ge 501 ] 2>/dev/null; then
+  launchctl bootout "gui/$USER_ID/$LEGACY_LABEL" 2>/dev/null || true
+fi
+if pkill -TERM -x Zhiyin 2>/dev/null; then
+  log "stopped mid-install Zhiyin process"
+  if ! wait_gone -x Zhiyin; then
+    if pkill -KILL -x Zhiyin 2>/dev/null; then
+      log "force-killed unresponsive Zhiyin after 5 s timeout"
+      wait_gone -x Zhiyin || true
+    fi
+  fi
+elif pgrep -x Zhiyin >/dev/null 2>&1; then
+  wait_gone -x Zhiyin || true
+fi
 BUNDLED_DAEMON='Zhiyin\.app/Contents/Resources/engine/ime/server\.py'
 if pkill -TERM -f "$BUNDLED_DAEMON" 2>/dev/null; then
   log "stopped stray legacy ranking daemon(s)"
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -f "$BUNDLED_DAEMON" >/dev/null || break
-    sleep 0.5
-  done
+  wait_gone -f "$BUNDLED_DAEMON" || true
 fi
 pkill -TERM -x zhiyind 2>/dev/null || true
 

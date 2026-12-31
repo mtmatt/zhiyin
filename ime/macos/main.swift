@@ -26,12 +26,27 @@ if CommandLine.arguments.count > 1, let mode = modes[CommandLine.arguments[1]] {
 // SIGTERM / SIGINT (e.g., during an installer upgrade or logout).
 let signalQueue = DispatchQueue(label: "org.zhiyin.signals")
 var signalSources: [DispatchSourceSignal] = []
+var shuttingDownFromSignal = false
 for sig in [SIGTERM, SIGINT] {
     signal(sig, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
     source.setEventHandler {
-        EngineClient.shared.shutdown()
-        exit(0)
+        guard !shuttingDownFromSignal else { return }
+        shuttingDownFromSignal = true
+        let completed = EngineClient.shared.shutdown(timeout: 4.5)
+        if completed {
+            DispatchQueue.main.async {
+                NSApplication.shared.terminate(nil)
+            }
+            // Fallback if the main run loop does not process terminate promptly.
+            signalQueue.asyncAfter(deadline: .now() + 0.4) {
+                exit(0)
+            }
+        } else {
+            // Engine or off-queue libllama/Metal loader is still active; skip
+            // C++ static destructors so they never race live threads.
+            _exit(0)
+        }
     }
     source.resume()
     signalSources.append(source)
@@ -48,4 +63,6 @@ EngineClient.shared.startEngineIfNeeded()
 withExtendedLifetime((server, signalSources)) {
     NSApplication.shared.run()
 }
-EngineClient.shared.shutdown()
+if !EngineClient.shared.shutdown(timeout: 4.5) {
+    _exit(0)
+}

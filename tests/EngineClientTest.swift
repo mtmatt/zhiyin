@@ -121,35 +121,71 @@ precondition(
     "ZHIYIN_LM_BACKEND=cpu override must take precedence"
 )
 
-// MARK: - 3. Real C-ABI in-process lifecycle test (via linked C stub)
+// MARK: - 3. Path resolution tests (H2 sync_dir & L1 tilde expansion)
 
 let tmpRoot = (NSTemporaryDirectory() as NSString).appendingPathComponent("zhiyin-cabi-test-\(UUID().uuidString)")
 try! FileManager.default.createDirectory(atPath: tmpRoot, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(atPath: tmpRoot) }
 
+let fakeHome = "\(tmpRoot)/home"
+let tildeData = "\(fakeHome)/custom-data"
+let tildePacks = "\(fakeHome)/custom-packs"
+try! FileManager.default.createDirectory(atPath: tildeData, withIntermediateDirectories: true)
+try! FileManager.default.createDirectory(atPath: tildePacks, withIntermediateDirectories: true)
+
+let resolvedDefault = NativeEnginePaths.resolve(
+    environment: ["ZHIYIN_DATA": "~/custom-data", "ZHIYIN_PACKS_DIR": "~/custom-packs"],
+    homeDirectory: fakeHome
+)
+precondition(!resolvedDefault.personalPathExplicit, "default personal path must not be marked explicit")
+precondition(resolvedDefault.dataDir == tildeData, "ZHIYIN_DATA tilde not expanded: \(resolvedDefault.dataDir)")
+precondition(resolvedDefault.builtinPacksDir == tildePacks, "ZHIYIN_PACKS_DIR tilde not expanded: \(String(describing: resolvedDefault.builtinPacksDir))")
+
+let resolvedExplicit = NativeEnginePaths.resolve(
+    environment: ["ZHIYIN_PERSONAL_DIR": "~/my-personal"],
+    homeDirectory: fakeHome
+)
+precondition(resolvedExplicit.personalPathExplicit, "ZHIYIN_PERSONAL_DIR must mark personalPathExplicit=true")
+precondition(resolvedExplicit.personalPath == "\(fakeHome)/my-personal/model.json", "unexpected personalPath: \(resolvedExplicit.personalPath)")
+
+// MARK: - 4. Real C-ABI in-process lifecycle tests (C5, H2, H3, H7, M1)
+
+func readStubStats() -> [String: Any] {
+    var statsPtr: UnsafePointer<CChar>?
+    let statsStatus = zy_engine_state_json(nil, &statsPtr)
+    precondition(statsStatus == ZY_OK && statsPtr != nil, "stub stats unavailable")
+    return try! JSONSerialization.jsonObject(
+        with: Data(bytes: statsPtr!, count: strlen(statsPtr!))
+    ) as! [String: Any]
+}
+
+// 4a. Off-queue LM & n-gram loading (C5) + default sync_dir personal_path=NULL (H2) + M1 ops.
 let nativePaths = NativeEnginePaths(
     dataDir: tmpRoot,
     lexiconMmap: "\(tmpRoot)/lexicon.zylx",
     ngramMmap: "\(tmpRoot)/char3.zyng",
     personalPath: "\(tmpRoot)/model.json",
+    personalPathExplicit: false,
     configPath: "\(tmpRoot)/config.json",
     builtinPacksDir: nil,
     userPacksDir: "\(tmpRoot)/packs",
     messagesPath: nil,
     logPath: nil,
     v03Dir: nil,
-    ggufPath: "\(tmpRoot)/zhiyin-2.1-motif-0.1b-q8_0.gguf",
-    plePath: "\(tmpRoot)/zhiyin-2.1-motif-0.1b.ple_layer0.zyple",
+    ggufPath: "\(tmpRoot)/slow-lm-motif-0.1b-q8_0.gguf",
+    plePath: "\(tmpRoot)/slow-lm.ple_layer0.zyple",
     tokenizerPath: "\(tmpRoot)/tokenizer.json",
     backendMode: ZY_BACKEND_METAL,
     lowMemoryMode: false,
     disableLM: false
 )
 
-let nativeClient = EngineClient(paths: nativePaths, idleTrimInterval: 0.10)
+let nativeClient = EngineClient(paths: nativePaths, idleTrimInterval: 0.12)
 nativeClient.startEngineIfNeeded()
 
-// Rank uses direct zy_engine_rank fast path; async ngram + LM attach complete on serial queue.
+// C5: Even while zy_lm_create sleeps 180ms on org.zhiyin.loader, rank on
+// org.zhiyin.engine must complete immediately (<100ms) in lexicon-only mode.
+let rankStart = Date()
 let nativeRank = nativeClient.requestSync([
     "op": "rank",
     "symbols": "ㄋㄧˇㄏㄠˇ",
@@ -157,39 +193,145 @@ let nativeRank = nativeClient.requestSync([
     "context": "今天",
     "after": "",
     "cut": false,
-    "deleted": 0,
-])
+    "deleted": Int.max,  // M1: must clamp cleanly via Int32(clamping:) without trapping
+], timeout: 1.0)
+let rankElapsed = Date().timeIntervalSince(rankStart)
 precondition(nativeRank?["ok"] as? Bool == true, "native rank failed: \(String(describing: nativeRank))")
 precondition((nativeRank?["candidates"] as? [String])?.first == "你好", "unexpected native candidates: \(String(describing: nativeRank))")
+precondition(rankElapsed < 0.12, "rank stalled on off-queue LM load (\(rankElapsed)s)")
 
-// Non-hot-path JSON op uses zy_engine_request_json.
-let nativeCommit = nativeClient.requestSync(["op": "commit", "word": "你好"])
-precondition(nativeCommit?["ok"] as? Bool == true, "native commit failed: \(String(describing: nativeCommit))")
+var stats = readStubStats()
+precondition((stats["last_deleted"] as? Int) == Int(Int32.max), "deleted was not clamped to Int32.max: \(stats)")
+precondition((stats["null_personal_creates"] as? Int) == 1, "H2: expected personal_path=NULL create: \(stats)")
 
-// Wait for deferred attach + idle trim (`zy_engine_trim(eng, ZY_TRIM_LIGHT)`).
-Thread.sleep(forTimeInterval: 0.25)
+// M1: boost without ttl must pass -1.0 (default tuning.boost_ttl), and numeric ttl (Int/Double) must pass through.
+let boostDefault = nativeClient.requestSync(["op": "boost", "text": "知音"])
+precondition(boostDefault?["ok"] as? Bool == true)
+stats = readStubStats()
+precondition(abs((stats["last_boost_ttl"] as? Double ?? 0.0) - (-1.0)) < 0.001, "expected default boost ttl -1.0: \(stats)")
+
+let boostExplicit = nativeClient.requestSync(["op": "boost", "text": "知音", "ttl": 45])
+precondition(boostExplicit?["ok"] as? Bool == true)
+stats = readStubStats()
+precondition(abs((stats["last_boost_ttl"] as? Double ?? 0.0) - 45.0) < 0.001, "expected explicit boost ttl 45.0: \(stats)")
+
+// M1: undo must clear lastContext/lastAfter so the next rank with the same context calls zy_engine_set_context again.
+let ctxBeforeUndo = readStubStats()["context_sets"] as? Int ?? 0
+let undoReply = nativeClient.requestSync(["op": "undo"])
+precondition(undoReply?["ok"] as? Bool == true)
+_ = nativeClient.requestSync(["op": "rank", "symbols": "ㄋㄧˇ", "context": "今天", "after": ""])
+let ctxAfterUndo = readStubStats()["context_sets"] as? Int ?? 0
+precondition(ctxAfterUndo == ctxBeforeUndo + 1, "undo did not clear lastContext/lastAfter: \(ctxBeforeUndo) -> \(ctxAfterUndo)")
+
+// M1: user-word mutation triggers immediate zy_engine_save.
+let savesBeforeMut = readStubStats()["saves"] as? Int ?? 0
+let addWord = nativeClient.requestSync(["op": "add_custom_word", "word": "知音", "reading": "ㄓ ㄧㄣ"])
+precondition(addWord?["ok"] as? Bool == true)
+let savesAfterMut = readStubStats()["saves"] as? Int ?? 0
+precondition(savesAfterMut == savesBeforeMut + 1, "user-word mutation did not trigger immediate save: \(savesBeforeMut) -> \(savesAfterMut)")
+
+// M1: 20 commits trigger periodic auto-save.
+let savesBefore20 = readStubStats()["saves"] as? Int ?? 0
+for _ in 0..<20 {
+    let c = nativeClient.requestSync(["op": "commit", "word": "你好"])
+    precondition(c?["ok"] as? Bool == true)
+}
+let savesAfter20 = readStubStats()["saves"] as? Int ?? 0
+precondition(savesAfter20 >= savesBefore20 + 1, "20 commits did not trigger periodic auto-save: \(savesBefore20) -> \(savesAfter20)")
+
+// Trigger one more dirty commit so idle trim flushes it.
+_ = nativeClient.requestSync(["op": "commit", "word": "世界"])
+let savesBeforeIdle = readStubStats()["saves"] as? Int ?? 0
+
+// Wait for off-queue LM load (180ms) + idle trim (120ms).
+Thread.sleep(forTimeInterval: 0.35)
 
 let ping = nativeClient.requestSync(["op": "ping"])
-precondition(ping?["ok"] as? Bool == true && ping?["has_lm"] as? Bool == true, "expected LM attached: \(String(describing: ping))")
+precondition(ping?["ok"] as? Bool == true && ping?["has_lm"] as? Bool == true, "expected LM attached off-queue: \(String(describing: ping))")
+let savesAfterIdle = readStubStats()["saves"] as? Int ?? 0
+precondition(savesAfterIdle >= savesBeforeIdle + 1, "idle trim did not flush dirty commit: \(savesBeforeIdle) -> \(savesAfterIdle)")
 
-// Graceful shutdown must call zy_engine_save + zy_engine_destroy.
-nativeClient.shutdown()
+// Normal shutdown must complete in time and return true.
+let cleanShutdown = nativeClient.shutdown(timeout: 4.5)
+precondition(cleanShutdown, "expected clean shutdown to return true")
 
-// Verify C stub telemetry via `zy_engine_state_json` (pass NULL -> global stub counters).
-var statsPtr: UnsafePointer<CChar>?
-let statsStatus = zy_engine_state_json(nil, &statsPtr)
-precondition(statsStatus == ZY_OK && statsPtr != nil, "stub stats unavailable")
-let statsJSON = try! JSONSerialization.jsonObject(
-    with: Data(bytes: statsPtr!, count: strlen(statsPtr!))
-) as! [String: Any]
-precondition((statsJSON["creates"] as? Int) == 1, "expected 1 create: \(statsJSON)")
-precondition((statsJSON["ngram_attaches"] as? Int) == 1, "expected 1 deferred ngram attach: \(statsJSON)")
-precondition((statsJSON["lm_attaches"] as? Int) == 1, "expected 1 deferred LM attach: \(statsJSON)")
-precondition((statsJSON["lm_backend"] as? Int) == Int(ZY_BACKEND_METAL.rawValue), "expected Metal backend: \(statsJSON)")
-precondition((statsJSON["ranks"] as? Int) == 1, "expected 1 direct zy_engine_rank call: \(statsJSON)")
-precondition((statsJSON["json_requests"] as? Int) == 1, "expected 1 zy_engine_request_json call: \(statsJSON)")
-precondition((statsJSON["trims"] as? Int ?? 0) >= 1, "expected >= 1 idle zy_engine_trim call: \(statsJSON)")
-precondition((statsJSON["saves"] as? Int ?? 0) >= 1, "expected >= 1 zy_engine_save on shutdown: \(statsJSON)")
-precondition((statsJSON["destroys"] as? Int) == 1, "expected 1 zy_engine_destroy on shutdown: \(statsJSON)")
+stats = readStubStats()
+precondition((stats["creates"] as? Int) == 1, "expected 1 create: \(stats)")
+precondition((stats["sync_ngram_attaches"] as? Int) == 0, "C5: must NOT call blocking zy_engine_attach_ngram: \(stats)")
+precondition((stats["sync_lm_attaches"] as? Int) == 0, "C5: must NOT call blocking zy_engine_attach_lm: \(stats)")
+precondition((stats["ngram_opens"] as? Int) == 1 && (stats["ngram_sets"] as? Int) == 1, "expected off-queue ngram open+set: \(stats)")
+precondition((stats["lm_creates"] as? Int) == 1 && (stats["lm_sets"] as? Int) == 1, "expected off-queue lm create+set: \(stats)")
+precondition((stats["lm_backend"] as? Int) == Int(ZY_BACKEND_METAL.rawValue), "expected Metal backend: \(stats)")
+precondition((stats["trims"] as? Int ?? 0) >= 1, "expected >= 1 idle zy_engine_trim call: \(stats)")
+precondition((stats["destroys"] as? Int) == 1, "expected 1 zy_engine_destroy on shutdown: \(stats)")
+
+// 4b. C5 + H3: shutdown while off-queue LM load is still running must time out
+// (returning false so main.swift uses _exit(0)) and destroy the late ZyLm* handle.
+let racePaths = NativeEnginePaths(
+    dataDir: tmpRoot,
+    lexiconMmap: nil,
+    ngramMmap: nil,
+    personalPath: "\(tmpRoot)/explicit-model.json",
+    personalPathExplicit: true,
+    configPath: "\(tmpRoot)/config.json",
+    builtinPacksDir: nil,
+    userPacksDir: "\(tmpRoot)/packs",
+    messagesPath: nil,
+    logPath: nil,
+    v03Dir: nil,
+    ggufPath: "\(tmpRoot)/slow-lm-race.gguf",
+    plePath: nil,
+    tokenizerPath: nil,
+    backendMode: ZY_BACKEND_CPU,
+    lowMemoryMode: true,
+    disableLM: false
+)
+let raceClient = EngineClient(paths: racePaths, idleTrimInterval: 0)
+_ = raceClient.requestSync(["op": "ping"])
+// Give loaderQueue a moment to enter zy_lm_create (180ms sleep).
+Thread.sleep(forTimeInterval: 0.03)
+let raceClean = raceClient.shutdown(timeout: 0.05)
+precondition(!raceClean, "H3: expected shutdown during slow LM load to time out and return false")
+// Wait for background zy_lm_create to finish and observe shutdown -> zy_lm_destroy.
+Thread.sleep(forTimeInterval: 0.25)
+stats = readStubStats()
+precondition((stats["explicit_personal_creates"] as? Int) == 1, "H2: expected explicit personal_path create: \(stats)")
+precondition((stats["lm_destroys"] as? Int ?? 0) >= 1, "C5: expected zy_lm_destroy when engine shut down mid-load: \(stats)")
+
+// 4c. H7: retry cooldown after zy_engine_create failure instead of permanent one-shot failure.
+let failOnceDir = "\(tmpRoot)/fail-once-dir"
+let retryPaths = NativeEnginePaths(
+    dataDir: failOnceDir,
+    lexiconMmap: nil,
+    ngramMmap: nil,
+    personalPath: "\(tmpRoot)/retry-model.json",
+    personalPathExplicit: true,
+    configPath: "\(tmpRoot)/config.json",
+    builtinPacksDir: nil,
+    userPacksDir: "\(tmpRoot)/packs",
+    messagesPath: nil,
+    logPath: nil,
+    v03Dir: nil,
+    ggufPath: nil,
+    plePath: nil,
+    tokenizerPath: nil,
+    backendMode: ZY_BACKEND_CPU,
+    lowMemoryMode: false,
+    disableLM: true
+)
+let retryClient = EngineClient(paths: retryPaths, idleTrimInterval: 0, createRetryCooldown: 0.08)
+let attemptsBefore = readStubStats()["create_attempts"] as? Int ?? 0
+precondition(retryClient.requestSync(["op": "ping"]) == nil, "first create should fail")
+let attemptsAfterFirst = readStubStats()["create_attempts"] as? Int ?? 0
+precondition(attemptsAfterFirst == attemptsBefore + 1)
+// Immediate retry within cooldown must NOT call zy_engine_create again.
+precondition(retryClient.requestSync(["op": "ping"]) == nil, "within cooldown should return nil")
+let attemptsDuringCooldown = readStubStats()["create_attempts"] as? Int ?? 0
+precondition(attemptsDuringCooldown == attemptsAfterFirst, "H7: create was called during cooldown")
+// After cooldown elapses, retry must succeed.
+Thread.sleep(forTimeInterval: 0.10)
+let recoveredPing = retryClient.requestSync(["op": "ping"])
+precondition(recoveredPing?["ok"] as? Bool == true, "H7: retry after cooldown failed: \(String(describing: recoveredPing))")
+precondition(retryClient.shutdown(timeout: 4.5))
 
 print("OK")

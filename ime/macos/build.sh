@@ -17,25 +17,41 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 APP="$ROOT/build/macos/Zhiyin.app"
 MIN_MACOS="${MIN_MACOS:-14.0}"
 LINK_MODE="${ZHIYIN_LINK_MODE:-static}"
+VERSION="$(tr -d '[:space:]' < "$ROOT/release/VERSION")"
 RUST_MANIFEST="$ROOT/rust/Cargo.toml"
 INCLUDE_DIR="$ROOT/rust/zhiyin-core/include"
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 
-# Locate static llama.cpp archives (built via tools/build_llama_static.sh).
-if [ -n "${ZHIYIN_LLAMA_STATIC_DIR:-}" ]; then
-  LLAMA_DIR="$ZHIYIN_LLAMA_STATIC_DIR"
-elif [ -d "$ROOT/build/llama-static/macos-metal" ]; then
-  LLAMA_DIR="$ROOT/build/llama-static/macos-metal"
-elif [ -d "$ROOT/build/llama-static/macos-cpu" ]; then
-  LLAMA_DIR="$ROOT/build/llama-static/macos-cpu"
-else
-  die "static llama.cpp archives not found; run: tools/build_llama_static.sh macos-metal"
+if [ -n "${ZHIYIN_CORE_LIB:-}" ]; then
+  case "$ZHIYIN_CORE_LIB" in
+    *.dylib) LINK_MODE="dynamic" ;;
+    *) LINK_MODE="static" ;;
+  esac
 fi
 
-for archive in libllama.a libggml.a libggml-cpu.a libggml-base.a; do
-  [ -f "$LLAMA_DIR/$archive" ] || die "missing $LLAMA_DIR/$archive (run tools/build_llama_static.sh macos-metal)"
-done
+NEED_LLAMA_STATIC=0
+if [ "$LINK_MODE" = "static" ] || { [ -z "${ZHIYIN_CORE_LIB:-}" ] && [ "${SKIP_CARGO_BUILD:-0}" != "1" ]; }; then
+  NEED_LLAMA_STATIC=1
+fi
+
+LLAMA_DIR=""
+if [ "$NEED_LLAMA_STATIC" = "1" ]; then
+  # Locate static llama.cpp archives (built via tools/build_llama_static.sh).
+  if [ -n "${ZHIYIN_LLAMA_STATIC_DIR:-}" ]; then
+    LLAMA_DIR="$ZHIYIN_LLAMA_STATIC_DIR"
+  elif [ -d "$ROOT/build/llama-static/macos-metal" ]; then
+    LLAMA_DIR="$ROOT/build/llama-static/macos-metal"
+  elif [ -d "$ROOT/build/llama-static/macos-cpu" ]; then
+    LLAMA_DIR="$ROOT/build/llama-static/macos-cpu"
+  else
+    die "static llama.cpp archives not found; run: tools/build_llama_static.sh macos-metal"
+  fi
+
+  for archive in libllama.a libggml.a libggml-cpu.a libggml-base.a; do
+    [ -f "$LLAMA_DIR/$archive" ] || die "missing $LLAMA_DIR/$archive (run tools/build_llama_static.sh macos-metal)"
+  done
+fi
 
 # Build libzhiyin_core unless caller supplied a prebuilt archive/dylib.
 if [ -z "${ZHIYIN_CORE_LIB:-}" ]; then
@@ -53,10 +69,6 @@ if [ -z "${ZHIYIN_CORE_LIB:-}" ]; then
   fi
 else
   CORE_LIB="$ZHIYIN_CORE_LIB"
-  case "$CORE_LIB" in
-    *.dylib) LINK_MODE="dynamic" ;;
-    *) LINK_MODE="static" ;;
-  esac
 fi
 
 [ -f "$CORE_LIB" ] || die "native engine library not found at $CORE_LIB"
@@ -75,17 +87,17 @@ if [ "$LINK_MODE" = "dynamic" ]; then
   )
 else
   LINK_ARGS+=("$CORE_LIB")
+  # Static llama.cpp + Metal / C++ runtime link flags (static mode only;
+  # dynamic mode links against libzhiyin_core.dylib which already embeds llama.cpp).
+  LINK_ARGS+=(-L "$LLAMA_DIR" -lllama -lggml -lggml-cpu)
+  if [ -f "$LLAMA_DIR/libggml-metal.a" ]; then
+    LINK_ARGS+=(-lggml-metal)
+  fi
+  if [ -f "$LLAMA_DIR/libggml-blas.a" ]; then
+    LINK_ARGS+=(-lggml-blas -framework Accelerate)
+  fi
+  LINK_ARGS+=(-lggml-base -lc++)
 fi
-
-# Static llama.cpp + Metal / C++ runtime link flags.
-LINK_ARGS+=(-L "$LLAMA_DIR" -lllama -lggml -lggml-cpu)
-if [ -f "$LLAMA_DIR/libggml-metal.a" ]; then
-  LINK_ARGS+=(-lggml-metal)
-fi
-if [ -f "$LLAMA_DIR/libggml-blas.a" ]; then
-  LINK_ARGS+=(-lggml-blas -framework Accelerate)
-fi
-LINK_ARGS+=(-lggml-base -lc++)
 
 # The same sources and frameworks as release/build_app.sh.
 swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
@@ -99,13 +111,16 @@ swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
   "${LINK_ARGS[@]}" \
   -o "$APP/Contents/MacOS/Zhiyin"
 
-sed -e "s|__DATA_DIR__|$ROOT/data|" \
-    -e "s|__PACKS_DIR__|$ROOT/packs|" \
-    "$HERE/Info.plist" > "$APP/Contents/Info.plist"
+PLIST="$APP/Contents/Info.plist"
+cp "$HERE/Info.plist" "$PLIST"
+plutil -replace ZhiyinDataDir -string "$ROOT/data" "$PLIST"
+plutil -replace ZhiyinPacksDir -string "$ROOT/packs" "$PLIST"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$PLIST"
 # A new build number each build: macOS caches an input method's icon per
 # version, and would otherwise keep showing the old one.
-plutil -replace CFBundleVersion -string "$(date +%Y%m%d%H%M%S)" "$APP/Contents/Info.plist"
-plutil -lint "$APP/Contents/Info.plist" >/dev/null
+plutil -replace CFBundleVersion -string "$(date +%Y%m%d%H%M%S)" "$PLIST"
+plutil -lint "$PLIST" >/dev/null
 
 swift "$HERE/make_icon.swift" "$APP/Contents/Resources/icon.tiff"
 swift "$HERE/make_app_icon.swift" "$APP/Contents/Resources/AppIcon.icns"
