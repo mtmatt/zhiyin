@@ -5,9 +5,78 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::backend::{EvalBase, LlamaBackend, LmBackend, TreeNode, TrimLevel};
+use crate::ple::f16_to_f32;
 use crate::tokenizer::BpeTokenizer;
 
 const DEFAULT_MAX_PREFIX_CACHE: usize = 512;
+
+/// IEEE 754 binary32 -> binary16 (round-to-nearest-even), matching NumPy `astype(np.float16)`.
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        if frac == 0 {
+            return sign | 0x7c00; // +/-Inf
+        }
+        return sign | 0x7e00 | ((frac >> 13) as u16).max(1); // NaN
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 0x1f {
+        return sign | 0x7c00; // overflow -> Inf
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign; // underflow -> +/-0
+        }
+        let mant = (frac | 0x0080_0000) >> (14 - new_exp);
+        let rem = (frac | 0x0080_0000) & ((1u32 << (14 - new_exp)) - 1);
+        let half = 1u32 << (13 - new_exp);
+        let round = if rem > half || (rem == half && (mant & 1) != 0) {
+            1
+        } else {
+            0
+        };
+        return sign | ((mant + round) as u16);
+    }
+    let mant = frac >> 13;
+    let rem = frac & 0x1fff;
+    let round = if rem > 0x1000 || (rem == 0x1000 && (mant & 1) != 0) {
+        1
+    } else {
+        0
+    };
+    let combined = ((new_exp as u32) << 10) + mant + round;
+    if combined >= 0x7c00 {
+        sign | 0x7c00
+    } else {
+        sign | (combined as u16)
+    }
+}
+
+#[inline]
+fn quantize_lp_f16(lp: &[f32]) -> Vec<u16> {
+    lp.iter().map(|&x| f32_to_f16(x)).collect()
+}
+
+#[inline]
+fn checked_lp(arr: &[f32], id: u32) -> Result<f64, String> {
+    arr.get(id as usize)
+        .copied()
+        .map(|v| v as f64)
+        .ok_or_else(|| format!("token id {} out of range (vocab={})", id, arr.len()))
+}
+
+#[inline]
+fn checked_lp_f16(arr: &[u16], id: u32) -> Result<f64, String> {
+    arr.get(id as usize)
+        .copied()
+        .map(|b| f16_to_f32(b) as f64)
+        .ok_or_else(|| format!("token id {} out of range (vocab={})", id, arr.len()))
+}
 
 /// True when a trailing space after `ch` should be healed (ASCII/Latin/digits/punctuation),
 /// not after another space or a CJK character. Matches `zhiyin/lm.py::_healable_prev`.
@@ -50,9 +119,10 @@ pub struct NativeContextLM {
     pub tail_healing: bool,
     pub max_prefix_cache: usize,
 
-    // Prefix log-prob caches (token prefix -> log-prob vector over vocab).
-    prefix_lp: HashMap<Vec<u32>, Vec<f32>>,
-    prev_prefix_lp: HashMap<Vec<u32>, Vec<f32>>,
+    // Prefix log-prob caches stored as IEEE binary16 (token prefix -> f16 log-prob vector
+    // over vocab), matching Python's float16 cache and RFC §5.2's 4 MiB iOS budget (64 * 32K * 2B).
+    prefix_lp: HashMap<Vec<u32>, Vec<u16>>,
+    prev_prefix_lp: HashMap<Vec<u32>, Vec<u16>>,
 
     // Trailing-space healing state.
     pending_space: bool,
@@ -269,10 +339,16 @@ impl NativeContextLM {
             match (text_opt, ids_opt) {
                 (Some(text), Some(ids)) => {
                     let lp_prev = self.backend.prev_last_lp().unwrap();
-                    let logz = logsumexp_subset(lp_prev, &ids).unwrap_or(0.0);
-                    self.last_tok_text = text;
-                    self.tail_logz = logz;
-                    self.tail_unmerged_shift = (lp_prev[last_id as usize] as f64) - logz;
+                    if let Some(&last_lp_val) = lp_prev.get(last_id as usize) {
+                        let logz = logsumexp_subset(lp_prev, &ids).unwrap_or(0.0);
+                        self.last_tok_text = text;
+                        self.tail_logz = logz;
+                        self.tail_unmerged_shift = (last_lp_val as f64) - logz;
+                    } else {
+                        self.last_tok_text.clear();
+                        self.tail_logz = 0.0;
+                        self.tail_unmerged_shift = 0.0;
+                    }
                 }
                 _ => {
                     self.last_tok_text.clear();
@@ -363,28 +439,46 @@ impl NativeContextLM {
             protect.insert(p.clone());
         }
 
+        // Enforce a COMBINED cap (`prefix_lp.len() + prev_prefix_lp.len() <= max_prefix_cache`)
+        // so both caches together stay within RFC §5.2's 4 MiB iOS dirty footprint budget.
+        let total_after = self.prefix_lp.len() + self.prev_prefix_lp.len() + evaluated;
+        let mut overflow = total_after.saturating_sub(self.max_prefix_cache);
+        if overflow > 0 {
+            let (primary, secondary) = match base {
+                EvalBase::Current => (&mut self.prefix_lp, &mut self.prev_prefix_lp),
+                EvalBase::Prev => (&mut self.prev_prefix_lp, &mut self.prefix_lp),
+            };
+            // Evict from the inactive cache first (it holds no protected entries for this call).
+            if !secondary.is_empty() {
+                let take = overflow.min(secondary.len());
+                let drop_sec: Vec<Vec<u32>> = secondary.keys().take(take).cloned().collect();
+                for k in drop_sec {
+                    secondary.remove(&k);
+                    overflow = overflow.saturating_sub(1);
+                }
+            }
+            if overflow > 0 {
+                let mut to_remove = Vec::with_capacity(overflow);
+                for k in primary.keys() {
+                    if to_remove.len() >= overflow {
+                        break;
+                    }
+                    if !protect.contains(k) {
+                        to_remove.push(k.clone());
+                    }
+                }
+                for k in to_remove {
+                    primary.remove(&k);
+                }
+            }
+        }
+
         let cache = match base {
             EvalBase::Current => &mut self.prefix_lp,
             EvalBase::Prev => &mut self.prev_prefix_lp,
         };
-        let overflow = (cache.len() + evaluated).saturating_sub(self.max_prefix_cache);
-        if overflow > 0 {
-            let mut to_remove = Vec::with_capacity(overflow);
-            for k in cache.keys() {
-                if to_remove.len() >= overflow {
-                    break;
-                }
-                if !protect.contains(k) {
-                    to_remove.push(k.clone());
-                }
-            }
-            for k in to_remove {
-                cache.remove(&k);
-            }
-        }
-
         for (p, lp) in trie_prefixes.into_iter().zip(lps.into_iter()) {
-            cache.insert(p, lp);
+            cache.insert(p, quantize_lp_f16(&lp));
         }
         Ok(evaluated)
     }
@@ -400,16 +494,25 @@ impl NativeContextLM {
         let mut firsts = Vec::with_capacity(phrases.len());
         let mut lens = Vec::with_capacity(phrases.len());
         if heal {
-            let lp_prev = self.backend.prev_last_lp().unwrap().to_vec();
+            let lp_prev = self
+                .backend
+                .prev_last_lp()
+                .ok_or_else(|| "missing prev_last_lp".to_string())?
+                .to_vec();
             let space_logz = self.space_logz;
             let t_logz = self.tail_logz;
             let t_shift = self.tail_unmerged_shift;
             for &p in phrases {
                 let (merged, s) = self.healed_cand(p);
+                if s.is_empty() {
+                    firsts.push(0.0);
+                    lens.push(0);
+                    continue;
+                }
                 let sc = if merged {
-                    (lp_prev[s[0] as usize] as f64) - t_logz
+                    checked_lp(&lp_prev, s[0])? - t_logz
                 } else {
-                    (lp0[s[0] as usize] as f64) - space_logz + t_shift
+                    checked_lp(&lp0, s[0])? - space_logz + t_shift
                 };
                 firsts.push(sc);
                 lens.push(s.len());
@@ -418,7 +521,12 @@ impl NativeContextLM {
             let space_logz = self.space_logz;
             for &p in phrases {
                 let s = self.encode_cand(p);
-                firsts.push((lp0[s[0] as usize] as f64) - space_logz);
+                if s.is_empty() {
+                    firsts.push(0.0);
+                    lens.push(0);
+                    continue;
+                }
+                firsts.push(checked_lp(&lp0, s[0])? - space_logz);
                 lens.push(s.len());
             }
         }
@@ -486,30 +594,27 @@ impl NativeContextLM {
             }
             let (mut sc, pfx) = if heal && *merged {
                 let lp_p = lp_prev.ok_or_else(|| "missing prev_last_lp".to_string())?;
-                (
-                    (lp_p[s[0] as usize] as f64) - self.tail_logz,
-                    &self.prev_prefix_lp,
-                )
+                (checked_lp(lp_p, s[0])? - self.tail_logz, &self.prev_prefix_lp)
             } else if heal {
                 (
-                    (lp0[s[0] as usize] as f64) - self.space_logz + self.tail_unmerged_shift,
+                    checked_lp(lp0, s[0])? - self.space_logz + self.tail_unmerged_shift,
                     &self.prefix_lp,
                 )
             } else {
-                ((lp0[s[0] as usize] as f64) - self.space_logz, &self.prefix_lp)
+                (checked_lp(lp0, s[0])? - self.space_logz, &self.prefix_lp)
             };
 
             for d in 1..s.len() {
                 let dist = pfx
                     .get(&s[..d])
                     .ok_or_else(|| format!("missing prefix {:?} in cache", &s[..d]))?;
-                sc += dist[s[d] as usize] as f64;
+                sc += checked_lp_f16(dist, s[d])?;
             }
             if let Some(commit_id) = cid {
                 let dist = pfx
                     .get(s.as_slice())
                     .ok_or_else(|| format!("missing full prefix {:?} for commit", s))?;
-                sc += cw * (dist[commit_id as usize] as f64);
+                sc += cw * checked_lp_f16(dist, commit_id)?;
             }
             scores.push(sc);
         }
@@ -549,12 +654,15 @@ impl NativeContextLM {
     }
 
     #[inline]
-    pub fn prefix_lp_get(&self, prefix: &[u32], base: EvalBase) -> Option<&[f32]> {
+    pub fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, base: EvalBase) -> Option<f32> {
         let cache = match base {
             EvalBase::Current => &self.prefix_lp,
             EvalBase::Prev => &self.prev_prefix_lp,
         };
-        cache.get(prefix).map(|v| v.as_slice())
+        cache
+            .get(prefix)
+            .and_then(|v| v.get(token_id as usize))
+            .map(|&bits| f16_to_f32(bits))
     }
 
     #[inline]
@@ -588,24 +696,30 @@ impl NativeContextLM {
         let lp0 = self.backend.last_lp()?;
         let (mut sc, pfx) = if heal && merged {
             let lp_p = self.backend.prev_last_lp()?;
-            ((lp_p[s[0] as usize] as f64) - self.tail_logz, &self.prev_prefix_lp)
+            (
+                (*lp_p.get(s[0] as usize)? as f64) - self.tail_logz,
+                &self.prev_prefix_lp,
+            )
         } else if heal {
             (
-                (lp0[s[0] as usize] as f64) - self.space_logz + self.tail_unmerged_shift,
+                (*lp0.get(s[0] as usize)? as f64) - self.space_logz + self.tail_unmerged_shift,
                 &self.prefix_lp,
             )
         } else {
-            ((lp0[s[0] as usize] as f64) - self.space_logz, &self.prefix_lp)
+            (
+                (*lp0.get(s[0] as usize)? as f64) - self.space_logz,
+                &self.prefix_lp,
+            )
         };
         for d in 1..s.len() {
             match pfx.get(&s[..d]) {
-                Some(dist) => sc += dist[s[d] as usize] as f64,
+                Some(dist) => sc += f16_to_f32(*dist.get(s[d] as usize)?) as f64,
                 None => return Some((sc, false)),
             }
         }
         if let Some(commit_id) = cid {
             match pfx.get(s.as_slice()) {
-                Some(dist) => sc += cw * (dist[commit_id as usize] as f64),
+                Some(dist) => sc += cw * (f16_to_f32(*dist.get(commit_id as usize)?) as f64),
                 None => return Some((sc, false)),
             }
         }
@@ -614,11 +728,10 @@ impl NativeContextLM {
 
     /// Score `phrases` using only already-cached prefixes (matching `zhiyin/lm.py::score_cached`).
     pub fn score_cached(&mut self, phrases: &[&str]) -> Result<Vec<f64>, String> {
-        let lp0 = self
+        let _ = self
             .backend
             .last_lp()
             .ok_or_else(|| "context not initialized".to_string())?;
-        let _ = lp0;
         let mut out = Vec::with_capacity(phrases.len());
         for &phrase in phrases {
             let s = self.encode_cand(phrase);
@@ -626,14 +739,17 @@ impl NativeContextLM {
                 out.push(0.0);
                 continue;
             }
-            let lp0 = self.backend.last_lp().unwrap();
-            let mut sc = (lp0[s[0] as usize] as f64) - self.space_logz;
+            let lp0 = self
+                .backend
+                .last_lp()
+                .ok_or_else(|| "context not initialized".to_string())?;
+            let mut sc = checked_lp(lp0, s[0])? - self.space_logz;
             for d in 1..s.len() {
                 let dist = self
                     .prefix_lp
                     .get(&s[..d])
                     .ok_or_else(|| format!("score_cached: missing prefix {:?}", &s[..d]))?;
-                sc += dist[s[d] as usize] as f64;
+                sc += checked_lp_f16(dist, s[d])?;
             }
             out.push(sc);
         }

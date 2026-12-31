@@ -1776,7 +1776,7 @@ mod tests {
         fn prev_last_lp(&self) -> Option<&[f32]> {
             None
         }
-        fn prefix_lp_get(&self, _prefix: &[u32], _base: EvalBase) -> Option<&[f32]> {
+        fn prefix_lp_at(&self, _prefix: &[u32], _token_id: u32, _base: EvalBase) -> Option<f32> {
             None
         }
         fn has_prefix(&self, prefix: &[u32], _base: EvalBase) -> bool {

@@ -41,7 +41,7 @@ pub trait ContextLm {
     fn space_logz(&self) -> f64;
     fn last_lp(&self) -> Option<&[f32]>;
     fn prev_last_lp(&self) -> Option<&[f32]>;
-    fn prefix_lp_get(&self, prefix: &[u32], base: EvalBase) -> Option<&[f32]>;
+    fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, base: EvalBase) -> Option<f32>;
     fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool;
 }
 
@@ -106,8 +106,8 @@ impl ContextLm for NativeContextLM {
     fn prev_last_lp(&self) -> Option<&[f32]> {
         NativeContextLM::prev_last_lp(self)
     }
-    fn prefix_lp_get(&self, prefix: &[u32], base: EvalBase) -> Option<&[f32]> {
-        NativeContextLM::prefix_lp_get(self, prefix, base)
+    fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, base: EvalBase) -> Option<f32> {
+        NativeContextLM::prefix_lp_at(self, prefix, token_id, base)
     }
     fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool {
         NativeContextLM::has_prefix(self, prefix, base)
@@ -372,9 +372,8 @@ impl LmScores {
                                     .and_then(|a| a.get(s[0] as usize))
                                     .map(|&v| (v as f64) - lm.space_logz())
                             } else {
-                                lm.prefix_lp_get(&s[..d], EvalBase::Current)
-                                    .and_then(|dist| dist.get(s[d] as usize))
-                                    .map(|&v| v as f64)
+                                lm.prefix_lp_at(&s[..d], s[d], EvalBase::Current)
+                                    .map(|v| v as f64)
                             };
                             match step_lp {
                                 Some(v) => sum += v,
@@ -415,9 +414,8 @@ impl LmScores {
                                     .and_then(|a| a.get(s[0] as usize))
                                     .map(|&v| v as f64)
                             } else {
-                                lm.prefix_lp_get(&s[..d], EvalBase::Prev)
-                                    .and_then(|dist| dist.get(s[d] as usize))
-                                    .map(|&v| v as f64)
+                                lm.prefix_lp_at(&s[..d], s[d], EvalBase::Prev)
+                                    .map(|v| v as f64)
                             };
                             match step_lp {
                                 Some(v) => sum += v,
@@ -503,9 +501,7 @@ impl LmScores {
                         let v = if seq.is_empty() {
                             lm.last_lp().and_then(|a| a.get(cid as usize)).copied()
                         } else {
-                            lm.prefix_lp_get(seq, EvalBase::Current)
-                                .and_then(|a| a.get(cid as usize))
-                                .copied()
+                            lm.prefix_lp_at(seq, cid, EvalBase::Current)
                         };
                         if let Some(val) = v {
                             self.commit.insert(w.clone(), val as f64);
@@ -533,9 +529,7 @@ impl LmScores {
                                 .and_then(|a| a.get(cid as usize))
                                 .copied()
                         } else {
-                            lm.prefix_lp_get(seq, EvalBase::Prev)
-                                .and_then(|a| a.get(cid as usize))
-                                .copied()
+                            lm.prefix_lp_at(seq, cid, EvalBase::Prev)
                         };
                         if let Some(val) = v {
                             self.commit.insert(w.clone(), val as f64);
