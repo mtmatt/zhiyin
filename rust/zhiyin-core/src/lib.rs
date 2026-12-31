@@ -1,6 +1,8 @@
 //! Native Rust IME engine core for Zhiyin v1.0 (C-ABI).
 //!
 //! Modules:
+//!   - `c_api`: the C interface of the engine (`include/zhiyin_core.h`)
+//!   - `engine`: the engine, made of the other modules (`zhiyin/engine/core.py`)
 //!   - `tuning`: exact ranking & engine tuning constants (`zhiyin/engine/tuning.py`)
 //!   - `zhuyin`: Dachen layout, syllable normalization, and `segmentations` with `valid_groups`
 //!   - `char_ngram`: mmap character n-gram (`ZYNG0001`) and its lattices (`zhiyin/char_ngram.py`)
@@ -10,9 +12,11 @@
 //!   - `fuzzy`: rescues input one wrong or missing key away
 
 pub mod adapters;
+pub mod c_api;
 pub mod candidates;
 pub mod char_ngram;
 pub mod cp950;
+pub mod engine;
 pub mod english;
 pub mod english_wordlist;
 pub mod fuzzy;

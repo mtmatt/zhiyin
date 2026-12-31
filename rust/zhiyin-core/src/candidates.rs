@@ -99,6 +99,8 @@ pub struct CandidateOutput {
     /// spelling (-1) and as typed (-0.5): then every negative cost is doubled.
     /// Only their order and their sign mean anything.
     pub costs: HashMap<String, i32>,
+    /// Whether the negative `costs` are twice Python's.
+    pub has_doubled_costs: bool,
     /// The candidates in the order found (that of Python's dict), which breaks
     /// the ranking's ties.
     pub order: Vec<String>,
@@ -112,6 +114,17 @@ pub struct CandidateOutput {
     /// How well each candidate matches a text on the screen, copied, or in the
     /// context (`V03Ranker::copy_matches`).
     pub copy_scores: HashMap<String, f64>,
+}
+
+impl CandidateOutput {
+    /// What Python has for a cost of `costs`.
+    pub fn python_cost(&self, cost: i32) -> f64 {
+        if self.has_doubled_costs && cost < 0 {
+            f64::from(cost) / 2.0
+        } else {
+            f64::from(cost)
+        }
+    }
 }
 
 /// The candidates while they are found, in order.
@@ -182,6 +195,7 @@ impl Found {
                 .into_iter()
                 .map(|(text, cost)| (text, whole(cost)))
                 .collect(),
+            has_doubled_costs: has_half,
             pieces: self.pieces,
             abbreviated,
             copy_scores,

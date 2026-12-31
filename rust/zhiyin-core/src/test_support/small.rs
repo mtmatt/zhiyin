@@ -11,7 +11,10 @@ use crate::{CharNgramParts, CharNgramTable};
 
 #[path = "../../tests/common/fake_lm.rs"]
 mod fake_lm;
+#[path = "../../tests/common/mod.rs"]
+mod common;
 
+pub use common::TempFolder;
 pub use fake_lm::FakeLm;
 
 /// Words, a reading of each and its count.
@@ -48,6 +51,10 @@ pub fn groups(spaced: &str) -> Vec<String> {
 }
 
 pub fn small_lexicon() -> Lexicon {
+    Lexicon::from_data(&small_data()).unwrap()
+}
+
+pub fn small_data() -> LexiconData {
     let mut data = LexiconData::default();
     for &(word, reading, count) in WORDS {
         let mut readings = data.readings.get(word).cloned().unwrap_or_default();
@@ -55,7 +62,7 @@ pub fn small_lexicon() -> Lexicon {
         data.readings.insert(word, readings);
         data.occ.insert(word, count);
     }
-    Lexicon::from_data(&data).unwrap()
+    data
 }
 
 /// A pack with one word.

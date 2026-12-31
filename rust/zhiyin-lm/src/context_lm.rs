@@ -2,7 +2,7 @@
 //! prefix caching, trailing-space healing, and exact `BPE_TOKEN_HEALING`
 //! matching `zhiyin/lm.py` and `zhiyin/llama_lm.py`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::backend::{EvalBase, LlamaBackend, LmBackend, TreeNode, TrimLevel};
 use crate::ple::f16_to_f32;
@@ -113,6 +113,57 @@ fn logsumexp_subset(lp: &[f32], ids: &[u32]) -> Option<f64> {
     Some(max_v + sum.ln())
 }
 
+/// The distributions after token prefixes. The oldest go first, as from
+/// Python's dict: which are evaluated again, and in which batch, moves the
+/// scores' last bits, so a random order would rank differently from run to run.
+#[derive(Default)]
+struct PrefixCache {
+    lps: HashMap<Vec<u32>, Vec<u16>>,
+    /// The keys of `lps`, oldest first.
+    order: VecDeque<Vec<u32>>,
+}
+
+impl PrefixCache {
+    fn len(&self) -> usize {
+        self.lps.len()
+    }
+
+    fn clear(&mut self) {
+        self.lps.clear();
+        self.order.clear();
+    }
+
+    fn get(&self, prefix: &[u32]) -> Option<&Vec<u16>> {
+        self.lps.get(prefix)
+    }
+
+    fn contains_key(&self, prefix: &[u32]) -> bool {
+        self.lps.contains_key(prefix)
+    }
+
+    /// One already there keeps its age.
+    fn insert(&mut self, prefix: Vec<u32>, lp: Vec<u16>) {
+        if self.lps.insert(prefix.clone(), lp).is_none() {
+            self.order.push_back(prefix);
+        }
+    }
+
+    /// Drop the `count` oldest but those in `keep`, or as many as there are.
+    /// Returns how many.
+    fn evict(&mut self, count: usize, keep: &HashSet<Vec<u32>>) -> usize {
+        let before = self.lps.len();
+        let lps = &mut self.lps;
+        self.order.retain(|prefix| {
+            let stays = before - lps.len() == count || keep.contains(prefix);
+            if !stays {
+                lps.remove(prefix);
+            }
+            stays
+        });
+        before - self.lps.len()
+    }
+}
+
 pub struct NativeContextLM {
     pub tokenizer: BpeTokenizer,
     pub backend: LlamaBackend,
@@ -121,8 +172,8 @@ pub struct NativeContextLM {
 
     // Prefix log-prob caches stored as IEEE binary16 (token prefix -> f16 log-prob vector
     // over vocab), matching Python's float16 cache and RFC §5.2's 4 MiB iOS budget (64 * 32K * 2B).
-    prefix_lp: HashMap<Vec<u32>, Vec<u16>>,
-    prev_prefix_lp: HashMap<Vec<u32>, Vec<u16>>,
+    prefix_lp: PrefixCache,
+    prev_prefix_lp: PrefixCache,
 
     // Trailing-space healing state.
     pending_space: bool,
@@ -149,8 +200,8 @@ impl NativeContextLM {
             backend,
             tail_healing: true,
             max_prefix_cache: DEFAULT_MAX_PREFIX_CACHE,
-            prefix_lp: HashMap::new(),
-            prev_prefix_lp: HashMap::new(),
+            prefix_lp: PrefixCache::default(),
+            prev_prefix_lp: PrefixCache::default(),
             pending_space: false,
             can_pend_space: false,
             space_logz: 0.0,
@@ -449,28 +500,8 @@ impl NativeContextLM {
                 EvalBase::Prev => (&mut self.prev_prefix_lp, &mut self.prefix_lp),
             };
             // Evict from the inactive cache first (it holds no protected entries for this call).
-            if !secondary.is_empty() {
-                let take = overflow.min(secondary.len());
-                let drop_sec: Vec<Vec<u32>> = secondary.keys().take(take).cloned().collect();
-                for k in drop_sec {
-                    secondary.remove(&k);
-                    overflow = overflow.saturating_sub(1);
-                }
-            }
-            if overflow > 0 {
-                let mut to_remove = Vec::with_capacity(overflow);
-                for k in primary.keys() {
-                    if to_remove.len() >= overflow {
-                        break;
-                    }
-                    if !protect.contains(k) {
-                        to_remove.push(k.clone());
-                    }
-                }
-                for k in to_remove {
-                    primary.remove(&k);
-                }
-            }
+            overflow -= secondary.evict(overflow, &HashSet::new());
+            primary.evict(overflow, &protect);
         }
 
         let cache = match base {
@@ -767,5 +798,26 @@ impl NativeContextLM {
             return Ok(0);
         }
         self.eval_prefixes(&prefixes, EvalBase::Current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oldest_prefixes_go_first() {
+        let mut cache = PrefixCache::default();
+        for token in 0..5 {
+            cache.insert(vec![token], Vec::new());
+        }
+        cache.insert(vec![0], Vec::new()); // as old as before
+        let keep = HashSet::from([vec![1]]);
+        assert_eq!(cache.evict(2, &keep), 2);
+        let has = |token| cache.contains_key(&[token]);
+        assert_eq!([0, 1, 2, 3, 4].map(has), [false, true, false, true, true]);
+        assert_eq!(cache.evict(9, &keep), 2);
+        assert_eq!((cache.len(), cache.order.len()), (1, 1));
+        assert_eq!(cache.evict(1, &keep), 0);
     }
 }

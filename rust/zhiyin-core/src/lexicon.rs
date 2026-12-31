@@ -331,6 +331,13 @@ impl Lexicon {
         Ok(Self::new(Image::from_bytes(zylx::encode(data)?)?))
     }
 
+    /// Use the constants of `tuning`, before any packs or phrases are added. The
+    /// weights of the word counts are not among them: `load_lexicon` takes those.
+    pub fn with_tuning(mut self, tuning: &Tuning) -> Self {
+        self.tuning = tuning.clone();
+        self
+    }
+
     fn new(image: Image) -> Self {
         let syllable_table = Syllables::new(&image);
         let syllables: HashSet<String> = (0..)

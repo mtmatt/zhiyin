@@ -93,6 +93,7 @@ impl std::error::Error for UserWordError {}
 pub enum PersonalError {
     Io(io::Error),
     Json(serde_json::Error),
+    /// Never quotes a word: the message may be logged.
     InvalidFormat(String),
     CloudNotReady(String),
     CorruptFile { path: PathBuf, reason: String },
@@ -1353,32 +1354,24 @@ impl UserWords {
             })?;
             for (word, entry_val) in custom_obj {
                 let entry_obj = entry_val.as_object().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!(
-                        "custom_words[{word:?}] must be a JSON object"
-                    ))
+                    PersonalError::InvalidFormat("an entry of custom_words is not a JSON object".into())
                 })?;
                 let readings_arr = entry_obj
                     .get("readings")
                     .and_then(|v| v.as_array())
                     .ok_or_else(|| {
-                        PersonalError::InvalidFormat(format!(
-                            "custom_words[{word:?}] missing readings array"
-                        ))
+                        PersonalError::InvalidFormat("an entry of custom_words has no array of readings".into())
                     })?;
                 let at = entry_obj
                     .get("at")
                     .and_then(|v| v.as_i64())
                     .ok_or_else(|| {
-                        PersonalError::InvalidFormat(format!(
-                            "custom_words[{word:?}] missing integer at"
-                        ))
+                        PersonalError::InvalidFormat("an entry of custom_words has no integer `at`".into())
                     })?;
                 let mut readings = Vec::with_capacity(readings_arr.len());
                 for r_val in readings_arr {
                     let r_str = r_val.as_str().ok_or_else(|| {
-                        PersonalError::InvalidFormat(format!(
-                            "custom_words[{word:?}].readings entries must be strings"
-                        ))
+                        PersonalError::InvalidFormat("a reading in custom_words is not a string".into())
                     })?;
                     readings.push(r_str.split_whitespace().map(|s| s.to_string()).collect());
                 }
@@ -1391,9 +1384,7 @@ impl UserWords {
             })?;
             for (word, at_val) in blocked_obj {
                 let at = at_val.as_i64().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!(
-                        "blocked_words[{word:?}] must be an integer"
-                    ))
+                    PersonalError::InvalidFormat("a time in blocked_words is not an integer".into())
                 })?;
                 words.blocked.insert(word.clone(), at);
             }
@@ -1404,9 +1395,7 @@ impl UserWords {
             })?;
             for (key, at_val) in dropped_obj {
                 let at = at_val.as_i64().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!(
-                        "dropped_words[{key:?}] must be an integer"
-                    ))
+                    PersonalError::InvalidFormat("a time in dropped_words is not an integer".into())
                 })?;
                 words.dropped.insert(key.clone(), at);
             }
@@ -1629,7 +1618,7 @@ impl Counts {
             })?;
             for (word, c_val) in uni_obj {
                 let c = c_val.as_i64().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!("unigram[{word:?}] must be an integer"))
+                    PersonalError::InvalidFormat("a count in unigram is not an integer".into())
                 })?;
                 counts.uni.insert(word.clone(), c);
             }
@@ -1642,12 +1631,10 @@ impl Counts {
                 let mut parts = key.split('\t');
                 let (Some(prev), Some(word), None) = (parts.next(), parts.next(), parts.next())
                 else {
-                    return Err(PersonalError::InvalidFormat(format!(
-                        "bigram key {key:?} must contain exactly one tab"
-                    )));
+                    return Err(PersonalError::InvalidFormat("a key in bigram does not have exactly one tab".into()));
                 };
                 let c = c_val.as_i64().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!("bigram[{key:?}] must be an integer"))
+                    PersonalError::InvalidFormat("a count in bigram is not an integer".into())
                 })?;
                 counts.bi.insert((prev.to_string(), word.to_string()), c);
             }
@@ -1658,14 +1645,12 @@ impl Counts {
             })?;
             for (low, forms_val) in eng_obj {
                 let forms_obj = forms_val.as_object().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!("english[{low:?}] must be a JSON object"))
+                    PersonalError::InvalidFormat("an entry of english is not a JSON object".into())
                 })?;
                 let entry = counts.english.entry(low.clone()).or_default();
                 for (form, c_val) in forms_obj {
                     let c = c_val.as_i64().ok_or_else(|| {
-                        PersonalError::InvalidFormat(format!(
-                            "english[{low:?}][{form:?}] must be an integer"
-                        ))
+                        PersonalError::InvalidFormat("a count in english is not an integer".into())
                     })?;
                     *entry.entry(form.clone()).or_insert(0) += c;
                 }
@@ -1677,16 +1662,12 @@ impl Counts {
             })?;
             for (symbols, words_val) in picks_obj {
                 let words_obj = words_val.as_object().ok_or_else(|| {
-                    PersonalError::InvalidFormat(format!(
-                        "picks[{symbols:?}] must be a JSON object"
-                    ))
+                    PersonalError::InvalidFormat("an entry of picks is not a JSON object".into())
                 })?;
                 let entry = counts.picks.entry(symbols.clone()).or_default();
                 for (word, c_val) in words_obj {
                     let c = c_val.as_i64().ok_or_else(|| {
-                        PersonalError::InvalidFormat(format!(
-                            "picks[{symbols:?}][{word:?}] must be an integer"
-                        ))
+                        PersonalError::InvalidFormat("a count in picks is not an integer".into())
                     })?;
                     *entry.entry(word.clone()).or_insert(0) += c;
                 }
@@ -2755,23 +2736,24 @@ impl PersonalModel {
     /// When running without `shared_dir` (e.g. multiple apps sharing a single
     /// local `model.json` under Windows TSF), merge newer on-disk counts via
     /// `merge_max` before writing so another process's commits are never wiped.
-    fn merge_disk_if_newer(&mut self) -> Result<(), PersonalError> {
+    /// Returns whether there were any.
+    fn merge_disk_if_newer(&mut self) -> Result<bool, PersonalError> {
         if self.path.as_os_str().is_empty() || !self.path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let disk_mtime = match file_mtime_nanos(&self.path) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(PersonalError::Io(e)),
         };
         if let Some(last) = self.last_disk_mtime {
             if disk_mtime <= last {
-                return Ok(());
+                return Ok(false);
             }
         }
         let text = match fs::read_to_string(&self.path) {
             Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(PersonalError::Io(e)),
         };
         let disk_val: Value =
@@ -2825,14 +2807,14 @@ impl PersonalModel {
 
         self.last_disk_mtime = Some(disk_mtime);
         self.re_sum();
-        Ok(())
+        Ok(true)
     }
 
     /// Atomically save this machine's counts and merge peer updates.
     /// Returns `Err(PersonalError::CorruptFileProtected)` without touching disk
     /// if the model was loaded from a corrupt file.
     /// Returns `Ok(false)` without touching disk if no mutations occurred since
-    /// the last load or save.
+    /// the last load or save, else whether counts came in from elsewhere.
     pub fn save(&mut self) -> Result<bool, PersonalError> {
         if self.path.as_os_str().is_empty() {
             return Ok(false);
@@ -2843,14 +2825,12 @@ impl PersonalModel {
         if !self.dirty {
             return Ok(false);
         }
-        if self.shared_dir.is_none() {
-            self.merge_disk_if_newer()?;
-        }
+        let has_merged = self.shared_dir.is_none() && self.merge_disk_if_newer()?;
         let snapshot = self.snapshot_for_save()?;
         let scan = Self::write_and_scan(&snapshot, false)?;
         self.dirty = false;
         self.last_disk_mtime = file_mtime_nanos(&self.path).ok();
-        Ok(self.apply_others(scan))
+        Ok(self.apply_others(scan) || has_merged)
     }
 }
 

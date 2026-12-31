@@ -110,7 +110,9 @@ void zy_engine_destroy(ZyEngine *eng);
 /* Off-queue loading of LM and n-gram (RFC Section 7.4: safe to run on a dedicated
  * background loader thread — including ~10 s cold Metal shader compilation — while
  * the serial engine queue serves lexicon-only keystrokes in <100 ms, then hand off
- * ownership to `zy_engine_set_lm` / `zy_engine_set_ngram` on the serial queue in <0.1 ms). */
+ * ownership to `zy_engine_set_lm` / `zy_engine_set_ngram` on the serial queue. The
+ * hand-off itself is not free: it indexes the engine's lexicon for the new part, which
+ * takes about 0.2 s for the LM and 0.05 s for the n-gram on an Apple Silicon Mac). */
 ZyStatus zy_lm_create(
     const char *gguf_path,
     const char *ple_path,
@@ -158,6 +160,8 @@ ZyStatus zy_engine_set_context(
     int32_t cut                /* < 0 -> unknown, 0 -> false, 1 -> true */
 );
 
+/* Learns the English terms in the text before the cursor. Call it before
+ * `zy_engine_set_context` for the same text: after it, that text is no news. */
 ZyStatus zy_engine_observe_context(
     ZyEngine *eng,
     const char *before_utf8,

@@ -410,6 +410,11 @@ fn parse_bool(key: &str, val: &Value) -> Result<bool, String> {
         .ok_or_else(|| format!("tuning override `{key}` must be a boolean"))
 }
 
+fn parse_strings(key: &str, val: &Value) -> Result<Vec<String>, String> {
+    serde_json::from_value(val.clone())
+        .map_err(|_| format!("tuning override `{key}` must be an array of strings"))
+}
+
 fn parse_weights(key: &str, val: &Value) -> Result<(f64, f64, f64), String> {
     let arr = val
         .as_array()
@@ -634,6 +639,9 @@ impl Tuning {
             }
             "swaps" | "fuzzy" | "ngram_fusion" | "use_lm" => {
                 let _ = parse_bool(raw_key, val)?;
+            }
+            "packs" => {
+                parse_strings(raw_key, val)?;
             }
             _ => return self.apply_const_entry(raw_key, val),
         }

@@ -317,6 +317,13 @@ pub fn disable_pack(paths: &PackPaths, id: &str) -> Result<(), PackError> {
 
 /// Turn on exactly the packs `ids`; an error if one does not exist.
 pub fn enable_packs<S: AsRef<str>>(paths: &PackPaths, ids: &[S]) -> Result<(), PackError> {
+    check_installed(paths, ids)?;
+    let ids = ids.iter().map(|id| id.as_ref().to_string()).collect();
+    write_enabled_packs(paths, ids)
+}
+
+/// An error that names those of the packs `ids` that do not exist, if any.
+pub fn check_installed<S: AsRef<str>>(paths: &PackPaths, ids: &[S]) -> Result<(), PackError> {
     let packs = find_packs(paths);
     let mut unknown: Vec<&str> = ids
         .iter()
@@ -325,11 +332,11 @@ pub fn enable_packs<S: AsRef<str>>(paths: &PackPaths, ids: &[S]) -> Result<(), P
         .collect();
     unknown.sort_unstable();
     unknown.dedup();
-    if !unknown.is_empty() {
-        return Err(no_such_packs(&unknown.join(", ")));
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(no_such_packs(&unknown.join(", ")))
     }
-    let ids = ids.iter().map(|id| id.as_ref().to_string()).collect();
-    write_enabled_packs(paths, ids)
 }
 
 fn no_such_packs(ids: &str) -> PackError {
