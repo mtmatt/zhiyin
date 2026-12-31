@@ -33,10 +33,12 @@
 2. 下載 `zhiyin-<版本>-linux-x86_64.tar.gz`，解開後執行 `./install.sh`：裝到 `/opt/zhiyin`、向 IBus 註冊，並啟用排序服務 `zhiyin-engine.service`。
 3. 在桌面的「設定」→「鍵盤」→「輸入來源」加入「中文（台灣）」→「知音」。
 
-### Windows（x64，PIME）
+### Windows（x64，PIME — 支援至 v0.7.1）
+
+> `v0.7.1` 為目前支援 Windows 的最後一個版本（0.8.0 起暫時專注於 macOS 與 Linux）。Windows 使用者請直接下載 [v0.7.1](https://github.com/mtmatt/zhiyin/releases/tag/v0.7.1) 的 `Zhiyin-0.7.1-windows-x64.zip`。
 
 1. 先裝 [PIME](https://github.com/EasyIME/PIME/releases) 輸入法框架。
-2. 下載 `Zhiyin-<版本>-windows-x64.zip`，整個解開後按兩下 `install.bat`：裝到 `C:\Program Files\Zhiyin`、向 PIME 註冊，並設定登入時自動啟動。
+2. 下載 `Zhiyin-0.7.1-windows-x64.zip`，整個解開後按兩下 `install.bat`：裝到 `C:\Program Files\Zhiyin`、向 PIME 註冊，並設定登入時自動啟動。
 3. 重新啟動 PIME（或重新登入 Windows），在 Windows 的語言設定加入「知音 (Zhiyin)」。
 
 ## 功能

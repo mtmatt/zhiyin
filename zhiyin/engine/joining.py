@@ -412,15 +412,15 @@ class LmJoiner:
                 continue
 
             valid_prevs = [i for i in edges_by_end[pos] if fwd[i] and bwd[i] and i in states_at]
-            need_eval = []
+            active_prefs = []
             for i in valid_prevs:
                 for _, _, _, text, _ in states_at[i]:
                     if text:
-                        pref = tuple(lm.encode_cand(text))
-                        if pref not in lm._prefix_lp:
-                            need_eval.append(pref)
-            if need_eval:
-                lm._eval_prefixes(list(dict.fromkeys(need_eval)))
+                        active_prefs.append(tuple(lm.encode_cand(text)))
+            if active_prefs:
+                # Pass every active prefix (not only missing ones) so _eval_prefixes
+                # puts already-cached parents into its eviction `keep` set.
+                lm._eval_prefixes(list(dict.fromkeys(active_prefs)))
 
             raw_ext = {}
             for i in valid_prevs:

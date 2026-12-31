@@ -118,6 +118,26 @@ class TestV070Upgrades(unittest.TestCase):
         c4, _ = self.engine.rank(list("ㄇㄟㄧㄊㄧㄢ"))
         self.assertEqual(c4[0], "每一天", f"got {c4[:4]}")
 
+    def test_dag_join_prefix_cache_eviction_no_keyerror(self):
+        """When lm._prefix_lp is at capacity (_MAX_PREFIX_CACHE), dag_join must
+        protect active parent prefixes in keep so _eval_prefixes never evicts
+        a prefix right before lookup."""
+        lm = self.engine.lm
+        orig_cap = lm._MAX_PREFIX_CACHE
+        try:
+            self.engine.set_context("今天")
+            # Tight cap forces eviction on every _eval_prefixes call inside dag_join.
+            lm._MAX_PREFIX_CACHE = 32
+            for zh in (
+                "ㄨㄛㄇㄣㄧㄠㄑㄩㄔㄈㄢ",
+                "ㄊㄚㄇㄣㄕㄨㄛㄓㄜㄍㄜㄏㄣㄏㄠ",
+                "ㄐㄧㄣㄊㄧㄢㄊㄧㄢㄑㄧㄓㄣㄉㄜㄏㄣㄏㄠ",
+            ):
+                ranked, _ = self.engine.rank(list(zh))
+                self.assertTrue(ranked, f"empty ranking for {zh}")
+        finally:
+            lm._MAX_PREFIX_CACHE = orig_cap
+
 
 if __name__ == "__main__":
     unittest.main()
