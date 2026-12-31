@@ -109,8 +109,15 @@ def read_json(path):
 
 def merge_max(a, b):
     """Counts files a and b combined by the larger value of each count, so the
-    learning both share is not doubled and neither side's newer learning is lost."""
-    out = {}
+    learning both share is not doubled and neither side's newer learning is lost.
+    Of the words the user added, blocked or had forgotten, the newest choice."""
+    seen = list(dict.fromkeys(a.get("english_seen", []) + b.get("english_seen", [])))
+    ours, theirs = eg.Counts.from_json(a), eg.Counts.from_json(b)
+    theirs.catch_up(ours.words.dropped)  # or a word forgotten in one would come back from the other
+    ours.catch_up(theirs.words.dropped)
+    ours.words.merge(theirs.words)
+    a, b = ours.to_json(), theirs.to_json()
+    out = ours.words.to_json()
     for key in ("unigram", "bigram"):
         merged = dict(a.get(key, {}))
         for k, v in b.get(key, {}).items():
@@ -128,7 +135,7 @@ def merge_max(a, b):
         for word, v in words.items():
             mine[word] = max(mine.get(word, 0), v)
     out["picks"] = picks
-    out["english_seen"] = list(dict.fromkeys(a.get("english_seen", []) + b.get("english_seen", [])))
+    out["english_seen"] = seen
     return out
 
 

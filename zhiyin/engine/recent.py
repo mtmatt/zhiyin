@@ -31,6 +31,11 @@ class RecentWords:
         if self._words and self._words[-1] == word:
             self._counts[self._words.pop()] -= 1
 
+    def forget(self, word):
+        """Drop every `word`, which the user had forgotten."""
+        self._words = collections.deque(w for w in self._words if w != word)
+        self._counts.pop(word, None)
+
     def share(self, word):
         """How much of the recent writing is `word`: out of a full window,
         so that the first few words after a start do not count for much."""

@@ -143,10 +143,8 @@ class TestPackFolders(TemporaryHome):
 
 # ---------------------------------------------------------------- the daemon and the CLI
 
-class TestDaemonAndSettings(TemporaryHome):
-    """A daemon without the LM, on a tiny lexicon, and ime/settings.py."""
-
-    WORD, KEYS = "稻你好", "ㄉㄠㄋㄧㄏㄠ"  # of write_pack's; in syllables the tiny lexicon has
+class DaemonHome(TemporaryHome):
+    """A test with a daemon of its own, without the LM and on a tiny lexicon."""
 
     def setUp(self):
         super().setUp()
@@ -158,15 +156,14 @@ class TestDaemonAndSettings(TemporaryHome):
         found = self.python("-c", "import sys; sys.path.insert(0, 'zhiyin'); import platforms; print(platforms.SUPPORT)")
         self.support = Path(found.stdout.strip())
         self.assertIn(self.home, self.support.parents)
-        self.source = write_pack(self.home / "downloads")
 
     def python(self, *args):
         return subprocess.run(
             [sys.executable, *args], cwd=REPO, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=60)
 
-    def packs(self, *args):
-        """The output of ime/settings.py packs ..., which must succeed."""
-        done = self.python("ime/settings.py", "packs", *args)
+    def settings(self, *args):
+        """The output of ime/settings.py ..., which must succeed."""
+        done = self.python("ime/settings.py", *args)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
@@ -196,6 +193,19 @@ class TestDaemonAndSettings(TemporaryHome):
 
     def rank(self, keys):
         return self.ask(op="rank", symbols=keys, context=None)["candidates"]
+
+
+class TestDaemonAndSettings(DaemonHome):
+    """A daemon without the LM, on a tiny lexicon, and ime/settings.py."""
+
+    WORD, KEYS = "稻你好", "ㄉㄠㄋㄧㄏㄠ"  # of write_pack's; in syllables the tiny lexicon has
+
+    def setUp(self):
+        super().setUp()
+        self.source = write_pack(self.home / "downloads")
+
+    def packs(self, *args):
+        return self.settings("packs", *args)
 
     def enabled(self):
         """The settings file's choice."""

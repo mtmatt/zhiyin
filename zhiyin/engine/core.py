@@ -11,10 +11,11 @@ from .joining import LmJoiner
 from .lexicon import Lexicon
 from .lm_scores import LmScores
 from .on_screen import OnScreenWords
-from .packs import enabled_packs, load_packs
+from .packs import PackWords, enabled_packs, load_packs
 from .paths import LM_ID, MESSAGES
 from .precompute import Precomputer
 from .session import Session
+from .user_words import with_custom_words
 from .v03_ranker import V03Ranker
 from .zhuyin import category
 
@@ -66,8 +67,10 @@ class Engine:
 
         self.personal = personal
         self.lexicon = Lexicon(personal)
-        if packs:
-            self.lexicon.use_packs(load_packs(packs))
+        self._pack_words = load_packs(packs) if packs else PackWords({}, {})
+        self._custom_used = {}  # the user's words (UserWords.custom) the lexicon has now
+        if packs or personal.words.custom:
+            self._give_lexicon_added_words()
         self.session = Session(self.lexicon, personal, self._context_changed)
         self.copied = CopiedWords(self.lexicon)
         self.on_screen = OnScreenWords(self.lexicon.segment)
@@ -126,7 +129,19 @@ class Engine:
     def use_pack_words(self, words):
         """reload_packs with the words already read (load_packs), which the
         daemon does off its lock."""
-        self.lexicon.use_packs(words)
+        self._pack_words = words
+        self._replace_added_words()
+
+    def _give_lexicon_added_words(self):
+        """Have the lexicon know the packs' words and the user's own."""
+        custom = self.personal.words.custom
+        self.lexicon.use_packs(with_custom_words(self._pack_words, custom))
+        self._custom_used = dict(custom)
+
+    def _replace_added_words(self):
+        """The packs' or the user's words changed: tell the lexicon, and what
+        was made from it."""
+        self._give_lexicon_added_words()
         self.on_screen.use_segmenter(self.lexicon.segment)
         if self.joiner is not None and tuning.DAG_WHOLE_SYLLABLE:
             self.joiner._ensure_dag_index()  # now, not on the next key
@@ -143,11 +158,14 @@ class Engine:
         return ranking.rank(self, symbols, raw_keys=raw_keys)
 
     def candidates(self, symbols, raw_keys=None):
-        """{candidate: cost} (CandidateSearch), unranked."""
+        """{candidate: cost} (CandidateSearch), unranked, without the words
+        the user blocked."""
         symbols, raw_keys = _strip_trailing_space_delimiter(symbols, raw_keys)
         search = CandidateSearch(self, symbols, raw_keys=raw_keys)
         self.pieces = search.pieces
         self._last_abbreviated = search.abbreviated
+        for word in self.personal.words.blocked:
+            search.costs.pop(word, None)
         return search.costs
 
     def boost_text(self, text, ttl=tuning.BOOST_TTL):
@@ -190,7 +208,12 @@ class Engine:
             self._fusion.set_context(self.context)
 
     def counts_changed(self):
-        """Another machine's counts were merged into the personal ones."""
+        """The personal counts changed other than by a commit: another
+        machine's were merged into them, or the user added, blocked or had
+        forgotten a word."""
+        if self.personal.words.custom != self._custom_used:
+            self._replace_added_words()
+        self.lexicon.drop_forgotten_phrases()
         self.lexicon.index_learned_phrases()
         self.lexicon.counts_changed()
 

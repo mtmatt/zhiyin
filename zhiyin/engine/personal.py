@@ -1,5 +1,6 @@
 """What the user's own writing taught: counts of words, word pairs, English
-terms and picks, saved as JSON and shared between the user's machines."""
+terms and picks, saved as JSON and shared between the user's machines, with
+the words they added, blocked and had forgotten (user_words.py)."""
 
 import collections
 import json
@@ -14,19 +15,22 @@ from .config import evicted_name, fetch_from_icloud, remember_shared_file, saved
 from .english import ENGLISH_STOPWORDS, ENGLISH_WORD, OCCURRENCE_HASH, occurrence_key
 from .lexicon import load_lexicon
 from .paths import MESSAGES
+from .user_words import BLOCKED, CUSTOM, LEARNED, CustomWord, UserWords, drop_key
 
 SHARED_FILE = re.compile(r"model-[A-Za-z0-9-]+\.json")  # not "model-x 2.json" (sync conflicts)
 
 
 class Counts:
     """One machine's learned counts: unigram, bigram, English term forms, and
-    picks (the Zhuyin typed -> the words chosen for it)."""
+    picks (the Zhuyin typed -> the words chosen for it); and `words`, what
+    the user said on it about words (UserWords)."""
 
     def __init__(self):
         self.uni = collections.Counter()
         self.bi = collections.Counter()
         self.english = collections.defaultdict(collections.Counter)
         self.picks = collections.defaultdict(collections.Counter)
+        self.words = UserWords()
 
     @classmethod
     def from_json(cls, data):
@@ -39,6 +43,7 @@ class Counts:
             counts.english[low].update(forms)
         for symbols, words in data.get("picks", {}).items():
             counts.picks[symbols].update(words)
+        counts.words = UserWords.from_json(data)
         return counts
 
     def to_json(self):
@@ -47,6 +52,7 @@ class Counts:
             "bigram": {f"{p}\t{w}": c for (p, w), c in self.bi.items()},
             "english": {low: dict(forms) for low, forms in self.english.items()},
             "picks": {symbols: dict(words) for symbols, words in self.picks.items()},
+            **self.words.to_json(),
         }
 
     def add(self, other):
@@ -56,6 +62,33 @@ class Counts:
             self.english[low].update(forms)
         for symbols, words in other.picks.items():
             self.picks[symbols].update(words)
+        self.words.merge(other.words)
+
+    def forget(self, keys):
+        """Take out all that was learned of the words with these drop_keys."""
+        words = {*self.uni, *(w for pair in self.bi for w in pair), *(w for ws in self.picks.values() for w in ws)}
+        gone = {word for word in words if drop_key(LEARNED, word) in keys}
+        for word in gone & self.uni.keys():
+            del self.uni[word]
+        for pair in [pair for pair in self.bi if gone.intersection(pair)]:
+            del self.bi[pair]
+        for symbols, words in list(self.picks.items()):
+            for word in gone & words.keys():
+                del words[word]
+            if not words:
+                del self.picks[symbols]
+        for low in [low for low in self.english if drop_key(LEARNED, low) in keys]:
+            del self.english[low]
+
+    def catch_up(self, dropped):
+        """Forget the words dropped (UserWords.dropped) on another machine
+        since this one last did, and record that it has: what it learns
+        of them from now on counts again."""
+        newer = {key: at for key, at in dropped.items() if self.words.dropped.get(key, 0) < at}
+        if newer:
+            self.forget(newer.keys())
+            self.words.dropped.update(newer)
+            self.words.settle()
 
 
 def read_others(shared_dir, mine, known, wait=False):
@@ -87,7 +120,7 @@ def read_others(shared_dir, mine, known, wait=False):
                 continue
             with open(path, encoding="utf-8") as f:
                 changed[path] = (mtime, Counts.from_json(json.load(f)))
-        except (OSError, ValueError, AttributeError, TypeError):
+        except (OSError, ValueError, AttributeError, TypeError, KeyError):
             continue
     return changed, present
 
@@ -105,7 +138,9 @@ class PersonalModel:
     other model-<machine>.json in it, so no file is ever written from two
     places. `summed` adds all of them up and is what ranking reads (`uni`,
     `bi`, `english`); learning changes this machine's `own` counts and
-    `summed` alike.
+    `summed` alike. A word forgotten on one machine is forgotten on all:
+    each takes it out of its own file once it reads the others' (catch_up),
+    and until then its counts are left out of the sum.
     """
 
     def __init__(self, path, shared_dir=None):
@@ -167,11 +202,67 @@ class PersonalModel:
                 del counts.picks[symbols]
 
     def _sum(self):
-        summed = Counts()
-        summed.add(self.own)
-        for _, counts in self._others.values():
-            summed.add(counts)
-        self.summed = summed
+        machines = [self.own, *(counts for _, counts in self._others.values())]
+        words = UserWords()
+        for counts in machines:
+            words.merge(counts.words)
+        self.summed = Counts()
+        for counts in machines:
+            counts.catch_up(words.dropped)
+            self.summed.add(counts)
+
+    # ------------------------------------------------------------ the user's own words
+
+    @property
+    def words(self):
+        """The UserWords of all the machines: change them by the methods below."""
+        return self.summed.words
+
+    def add_custom(self, word, readings):
+        """Add `word`, or give it other readings. It is no longer blocked, not
+        even by a machine whose file has yet to arrive here."""
+        now = self.words.next_time()
+        self.own.words.custom[word] = CustomWord(readings, now)
+        self.own.words.drop(BLOCKED, word, now)
+        self._sum()
+
+    def remove_custom(self, word):
+        self.own.words.drop(CUSTOM, word, self.words.next_time())
+        self._sum()
+
+    def block(self, word):
+        self.own.words.blocked[word] = self.words.next_time()
+        self._sum()
+
+    def unblock(self, word):
+        self.own.words.drop(BLOCKED, word, self.words.next_time())
+        self._sum()
+
+    def forget(self, word):
+        """Forget what was learned of `word`, in every letter case."""
+        self.own.forget({drop_key(LEARNED, word)})
+        self.own.words.drop(LEARNED, word, self.words.next_time())
+        self._sum()
+
+    def has_learned(self, word):
+        return (
+            word in self.uni or word.lower() in self.english or any(word in words for words in self.picks.values())
+        )
+
+    def learned_words(self):
+        """[{"word", "count", "picks"}], the most used first: how often each
+        word or English term was written, and picked below the first place."""
+        counts = collections.Counter(self.uni)
+        for forms in self.english.values():
+            form = forms.most_common(1)[0][0]
+            counts[form] = max(counts[form], sum(forms.values()))
+        picks = collections.Counter()
+        for words in self.picks.values():
+            picks.update(words)
+        return [
+            {"word": word, "count": counts[word], "picks": picks[word]}
+            for word in sorted(counts.keys() | picks.keys(), key=lambda w: (-counts[w], -picks[w], w))
+        ]
 
     def learn_english(self, word, sign=1):
         """Count one sighting of an English term, in the form it was written.
@@ -241,7 +332,8 @@ class PersonalModel:
         path, data, shared_dir, known_mtimes, pruned = snapshot
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        # The words the user writes: for this user only, whatever the umask of the caller.
+        with open(tmp, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
             json.dump(data, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())

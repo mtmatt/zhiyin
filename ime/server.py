@@ -47,6 +47,20 @@ One JSON object per line in each direction:
       in the settings file; an unknown id changes nothing and is an error
   {"op": "reload_packs"} -> as list_packs    reads the choice and the packs
       from disk again (ime/settings.py packs changed them)
+  {"op": "list_user_words", "query": "..." | absent, "limit": N | absent}
+      -> {"ok": true, "changed": false,
+          "custom": [{"word": "知音", "readings": ["ㄓˉ ㄧㄣˉ"]}, ...],
+          "blocked": ["...", ...],
+          "learned": [{"word": ..., "count": 12, "picks": 1}, ...], "learned_total": N}
+      the words the user added, those never offered, and those learned from
+      use, the most used first (engine/user_words.py): only the ones with
+      "query" in them, and at most "limit" of the learned ones
+  {"op": "add_custom_word", "word": "知音", "reading": "ㄓˉ ㄧㄣˉ" | absent}
+  {"op": "remove_custom_word" | "block_word" | "unblock_word" | "forget_word",
+   "word": ...} -> as list_user_words, by the same "query" and "limit"
+      changes them from the next ranking on, and saves in the background.
+      "changed" is false if it was so already; one refused changes nothing
+      and is an error with a "reason" (engine.user_words.UserWordError)
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -320,6 +334,24 @@ class Service:
             for pack in eg.find_packs().values()
         ]}
 
+    def handle_user_words(self, req):
+        """list_user_words and the changes to them (engine.USER_WORD_OPS)."""
+        with self.lock:
+            reply = eg.answer_user_words(self.engine, req)
+            if reply.get("changed"):
+                with self._state_lock:
+                    self._ctx_gen += 1  # what was to be precomputed was for the words before
+                self.save_soon()
+        return reply
+
+    def save_soon(self):
+        """Have the background worker save the counts (call with the lock held)."""
+        snapshot = self.engine.personal.snapshot_for_save()
+        self.unsaved = 0
+        with self._state_lock:
+            self._pending_snapshot = snapshot
+        self._save_event.set()
+
     def handle(self, req):
         if not isinstance(req, dict):
             return {"ok": False, "error": "a request is a JSON object"}
@@ -331,6 +363,8 @@ class Service:
             return {"ok": True}
         if op in ("list_packs", "set_packs", "reload_packs"):
             return self.handle_packs(req)
+        if op in eg.USER_WORD_OPS:
+            return self.handle_user_words(req)
         if op == "abandon":
             if isinstance(req.get("log"), dict):
                 with self.lock:
@@ -414,11 +448,7 @@ class Service:
                         "after_chars": after_chars,
                     })
                 if self.unsaved >= SAVE_EVERY:
-                    snapshot = self.engine.personal.snapshot_for_save()
-                    self.unsaved = 0
-                    with self._state_lock:
-                        self._pending_snapshot = snapshot
-                    self._save_event.set()
+                    self.save_soon()
                 return {"ok": True}
             if op == "commit_text":
                 # The punctuation menu offers a full-width space, which is not printable in Python.

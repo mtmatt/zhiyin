@@ -19,6 +19,18 @@
                   lexicon.txt and counts.occ (zhiyin/engine/packs.py).
                   It stays off until enabled
   packs remove ID delete a pack you imported
+  words list [TEXT]
+                  show the words you added, those never offered, and those
+                  learned from use with their counts (with TEXT in them)
+  words add WORD [ZHUYIN]
+                  add a word, e.g. words add 知音 "ㄓ ㄧㄣ"; without Zhuyin,
+                  its characters' usual readings
+  words remove WORD
+                  take out a word you added
+  words block WORD, words unblock WORD
+                  never offer a word, or offer it again
+  words forget WORD
+                  forget what was learned of a word
 
 The typing log records each word committed or given up, with the keys typed
 and up to 50 characters of the text before it, for ime/log_report.py. It
@@ -31,10 +43,12 @@ import-counts stops the ranking daemon the same way, so it saves first and
 cannot write its older counts over the merged file afterwards. With sync on,
 the counts go into this machine's file in the sync folder.
 
-A change to the packs reaches a running daemon at once, without stopping it.
+A change to the packs or the words reaches a running daemon at once, without
+stopping it. The words are kept with the counts, in the counts file.
 
 Usage: .venv/bin/python ime/settings.py status | log on|off|PATH | import-counts PATH
        | packs list | packs enable|disable|remove ID | packs import PATH
+       | words list [TEXT] | words add WORD [ZHUYIN] | words remove|block|unblock|forget WORD
 """
 
 import argparse
@@ -49,6 +63,15 @@ import platforms  # noqa: E402
 import sync  # noqa: E402
 
 PACK_ACTIONS = ("list", "enable", "disable", "import", "remove")
+# words ACTION -> (the daemon's operation, what to say when it is done, and when it was so already)
+WORD_ACTIONS = {
+    "list": ("list_user_words", None, None),
+    "add": ("add_custom_word", "added", "was added already"),
+    "remove": ("remove_custom_word", "removed", "is not a word you added"),
+    "block": ("block_word", "will not be offered", "is blocked already"),
+    "unblock": ("unblock_word", "will be offered again", "is not blocked"),
+    "forget": ("forget_word", "forgotten", "was never learned"),
+}
 
 
 def reload_daemon_packs():
@@ -110,15 +133,70 @@ def change_packs(action, target):
     reload_daemon_packs()
 
 
+def ask_about_words(request):
+    """The reply to one of engine.USER_WORD_OPS: from the running daemon, which
+    holds the counts, or worked out here on the counts file without one."""
+    try:
+        return platforms.request(request, timeout=10)
+    except TimeoutError:
+        sys.exit("the ranking daemon is busy and did not answer; look with words list before trying again")
+    except (OSError, ValueError):  # none is running, or it is starting or stopping
+        pass
+    if request["op"] == "list_user_words":
+        return answer_without_daemon(request)
+    lock = sync.hold_daemon_lock()  # none may start meanwhile and save over the change
+    reply = answer_without_daemon(request)
+    lock.close()
+    return reply
+
+
+def answer_without_daemon(request):
+    engine = eg.Engine(eg.load_personal(messages=None), use_lm=False, packs=eg.enabled_packs())
+    reply = eg.answer_user_words(engine, request)
+    if reply.get("changed"):
+        engine.personal.save()
+    return reply
+
+
+def print_words(reply):
+    print(f"added by you: {len(reply['custom'])}")
+    for entry in reply["custom"]:
+        print(f"  {entry['word']}  {' / '.join(entry['readings'])}")
+    print(f"never offered: {len(reply['blocked'])}")
+    for word in reply["blocked"]:
+        print(f"  {word}")
+    print(f"learned from use: {reply['learned_total']}")
+    for entry in reply["learned"]:
+        picks = f", picked {entry['picks']}" if entry["picks"] else ""
+        print(f"  {entry['word']}  {entry['count']}{picks}")
+
+
+def change_words(action, word, reading):
+    """words add, remove, block, unblock and forget."""
+    op, done, already = WORD_ACTIONS[action]
+    reply = ask_about_words({"op": op, "word": word, "reading": reading, "query": word})
+    if not reply.get("ok"):
+        sys.exit(f"{reply.get('error')}; nothing changed")
+    if not reply["changed"]:
+        print(f"{word} {already}")
+        return
+    readings = [entry["readings"] for entry in reply["custom"] if entry["word"] == word] if action == "add" else []
+    print(f"{word}: {done}" + "".join(f", read {' / '.join(rs)}" for rs in readings))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=["status", "log", "import-counts", "packs"])
+    ap.add_argument("command", choices=["status", "log", "import-counts", "packs", "words"])
     ap.add_argument(
         "value", nargs="?",
-        help=f"log: on, off or a file path; import-counts: a counts file; packs: {', '.join(PACK_ACTIONS)}",
+        help=f"log: on, off or a file path; import-counts: a counts file; packs: {', '.join(PACK_ACTIONS)}; "
+             f"words: {', '.join(WORD_ACTIONS)}",
     )
-    ap.add_argument("target", nargs="?", help="packs: a pack's id, or for import its folder")
+    ap.add_argument("target", nargs="?", help="packs: a pack's id, or for import its folder; words: the word")
+    ap.add_argument("reading", nargs="*", help="words add: the word's Zhuyin")
     args = ap.parse_args()
+    if args.reading and (args.command, args.value) != ("words", "add"):
+        ap.error("too many values")
     os.umask(0o077)
 
     if args.command == "status":
@@ -140,6 +218,19 @@ def main():
             list_packs()
         else:
             change_packs(args.value, args.target)
+        return
+    if args.command == "words":
+        if args.value not in WORD_ACTIONS:
+            ap.error(f"words needs one of {', '.join(WORD_ACTIONS)}")
+        if args.value == "list":
+            reply = ask_about_words({"op": "list_user_words", "query": args.target or ""})
+            if not reply.get("ok"):
+                sys.exit(f"the words cannot be listed: {reply.get('error')}")
+            print_words(reply)
+        elif args.target is None:
+            ap.error(f"words {args.value} needs a word")
+        else:
+            change_words(args.value, args.target, " ".join(args.reading))
         return
     if args.target is not None:
         ap.error(f"{args.command} takes one value")

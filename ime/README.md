@@ -114,6 +114,34 @@ it in `data/corpora/ptt/`); `server.log` records each step's time.
 | Tab in an English word   | as typed → lowercase → uppercase (Shift-Tab: back); Enter, space or punctuation commits that form. Tab no longer reaches the app here: Enter first                |                                                                                                             |
 | Caps Lock                | with macOS "Use the Caps Lock key to switch to and from ABC" on, a tap switches between 知音 and ABC (committing first); while Caps Lock is on, keys pass through |                                                                                                             |
 
+The keys that move the highlight, turn the page, move the cursor, cancel and
+delete every symbol are the defaults on macOS, where they can be changed: see
+[Composition display and shortcuts](#composition-display-and-shortcuts-on-macos).
+
+## Composition display and shortcuts on macOS
+
+**偏好與快捷鍵…** in the input menu opens a window with both.
+
+The composition can show:
+
+- **the Zhuyin** (default),
+- **the keys pressed**, such as `su3cl3`, or
+- **the candidate**: the highlighted one, such as 你好. While there is none
+  yet it shows the Zhuyin, and keys not ranked yet follow the candidate as
+  Zhuyin. Moving the cursor brings the Zhuyin back, to show where the cursor
+  is, until something is typed at its end or another candidate is highlighted.
+
+The window lists every shortcut. Click one and press the new keys; Esc can be
+recorded too, and clicking again stops. A shortcut that another action has
+moves to the new one, and the window says which action lost it. Keys that type,
+commit or delete, and combinations with Command, are refused. A key without a
+shortcut commits the word and goes to the app, except that Shift with an arrow
+still acts as the arrow alone and Shift+Backspace as Backspace. One button swaps
+←/→ with Option+←/→, so that the plain arrows move the cursor and the ones with
+Option turn the page; another restores the defaults. The shortcuts apply while
+composing Zhuyin. The keys of the punctuation list and of English words stay as
+they are.
+
 ## Punctuation candidates on macOS
 
 By default, the keys above insert punctuation immediately. Turn on
@@ -122,12 +150,21 @@ is highlighted using the system selection color.
 Turning it off accepts any highlighted mark and restores direct input.
 Shift+9 and Shift+0 then pass through to the app as ordinary parentheses.
 
-The built-in lists offer up to nine choices with Traditional Chinese names.
+The built-in lists give each mark its Traditional Chinese name.
 Shift+comma shows **，** highlighted above **、**, a full-width space, **《**,
-**〈** and **＜**. Shift+period has nine choices, including **⋯⋯**.
+**〈** and **＜**. Shift+period has **⋯⋯** among others.
 Shift+9 and Shift+0 open the lists for **（** and **）**.
 
-Click a row or press its number to insert it directly. Turn off **用數字鍵選標點**
+`"`, `\`, `<`, `>`, `:` and `?` offer their half-width mark too, and `"` the
+curly quotes. After Chinese the full-width mark is first (**、** for `"` and
+`\`). After English, a number or code (`git commit -m `, `vector`, `10`) the
+half-width one is, with the full-width one second. What counts is the text on
+the line since the last Chinese character: two or more letters, digits or
+symbols, not all of them symbols. A single letter counts as Chinese, as in
+選項 A：.
+
+Click a row or press its number to insert it directly; rows after the ninth
+have none. Turn off **用數字鍵選標點**
 in the input menu to let the top number row start the next Zhuyin word instead.
 Tab and the arrow keys move the highlight. Shift+Tab goes backwards.
 Keypad digits and Shift+arrow keys accept the current mark and pass through
@@ -159,6 +196,10 @@ In the input menu (the menu bar's input source icon), off unless noted:
   with custom colors, opacity, corner radius, system glass, pill vs. accent bar,
   and JSON file import/export), saving custom themes to and hot-reloading from
   `~/Library/Application Support/Zhiyin/theme.json`.
+- **偏好與快捷鍵…** — opens a window for what the
+  [composition shows and the shortcuts](#composition-display-and-shortcuts-on-macos).
+- **自訂詞庫…** — opens a window for [your own words](#your-own-words): add
+  and block words, and search and delete learned ones.
 - **領域詞包…** — opens a window that lists the optional
   [domain packs](#domain-packs); checking one turns it on at once.
 - **參考畫面上的字** — as a message is started in an empty text field, the
@@ -209,6 +250,37 @@ A pack's word gains `PACK_BONUS` (`zhiyin/engine/tuning.py`) where its
 syllables are typed whole, as the LM hardly knows such names; typed by its
 initials alone, it stays behind the common words.
 
+## Your own words
+
+Add a word the lexicon lacks, stop one from being offered, or delete what was
+learned of one: in the input menu on macOS (**自訂詞庫…**), or on any system with
+
+```bash
+.venv/bin/python ime/settings.py words list             # or list TEXT
+.venv/bin/python ime/settings.py words add 知音 "ㄓ ㄧㄣ"  # Zhuyin optional
+.venv/bin/python ime/settings.py words remove 知音
+.venv/bin/python ime/settings.py words block 烏梅       # or unblock
+.venv/bin/python ime/settings.py words forget 指引
+```
+
+A running daemon uses the change from the next key on. A word to add is 2 to 20
+Chinese characters. Its Zhuyin can be written with or without spaces and tones,
+or as the keys of the Dachen layout (`5 up `); without any, it gets the usual
+readings of its characters. It can then be typed by its first symbols and
+without tones like any other word, and gains `CUSTOM_BONUS`
+(`zhiyin/engine/tuning.py`). Up to two added words that still fall below the
+first four candidates are moved to third and fourth place.
+
+Adding a blocked word unblocks it, and adding a word again with other Zhuyin
+replaces it. Removing one the lexicon lacks also forgets what was learned of
+it. Forgetting a word takes out its count, its
+word pairs and its picks; it is learned again if you go on writing it.
+
+The words are in the personal counts file, readable by you only, and are
+[shared between machines](#sharing-counts-between-machines) with the counts: the
+newest change to a word wins, and a word forgotten on one machine is forgotten
+on all. Words removed, unblocked or forgotten are remembered there as hashes.
+
 ## English terms
 
 English terms are candidates when the Dachen keys typed spell one (`rust`
@@ -240,7 +312,8 @@ you can read. In iCloud Drive, set the folder to Keep Downloaded. If this
 machine's file is missing after it was saved there (iCloud Drive signed out
 or still downloading) or cannot be read, the daemon stops instead of starting
 empty; if that file is really gone, `ime/sync.py disable` then `enable`
-starts over. The file holds no text you typed beyond words and their counts:
+starts over. The file holds no text you typed beyond words and their counts,
+and the words you added or blocked:
 English terms' occurrences are kept as hashes.
 If both Macs already learned from the same `data/personal/messages.jsonl`,
 enable sync on one with its counts and start the other from an empty

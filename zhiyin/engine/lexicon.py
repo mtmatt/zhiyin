@@ -103,8 +103,9 @@ def first_symbols(reading):
 class Lexicon:
     """The lexicon's words and the learned phrases, with their readings and
     corpus counts; `personal` (the user's counts) only orders the matches.
+    "Packs" here are the domain packs and the words the user added alike.
 
-    `readings` and `occ` are replaced, never changed, when the domain packs
+    `readings` and `occ` are replaced, never changed, when the packs
     do (use_packs), so whoever holds one can read it off the daemon's lock.
     Learned phrases and packs come and go: whoever remembers something made
     from `readings_of` compares `readings_version`, and from `match`,
@@ -248,10 +249,11 @@ class Lexicon:
     # ------------------------------------------------------------ domain packs
 
     def use_packs(self, words):
-        """Know the domain packs' `words` (packs.PackWords) too, instead of
-        those of the packs in use before. With none, everything is as if
-        there had never been any; with some, as if they had been there from
-        the start (learned phrases are cut anew, as at a restart).
+        """Know the `words` (packs.PackWords) of the domain packs and the user
+        (user_words.with_custom_words) too, instead of those in use before.
+        With none, everything is as if there had never been any; with some,
+        as if they had been there from the start (learned phrases are cut
+        anew, as at a restart).
 
         A word the lexicon has keeps its readings, gets those of the pack it
         lacks, and the larger count of the two."""
@@ -372,6 +374,11 @@ class Lexicon:
         for groups in [g for g in self._raw_matches if first_symbols(g) in firsts]:
             del self._raw_matches[groups]
         self._drop_matches(firsts)
+
+    def drop_forgotten_phrases(self):
+        """Stop offering the learned phrases no count is left of."""
+        for word in [w for w in self._phrases if self.personal.uni[w] <= 0]:
+            self.remove_phrase(word)
 
     # ------------------------------------------------------------ matching
 

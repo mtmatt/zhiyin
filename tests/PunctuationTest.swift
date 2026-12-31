@@ -28,6 +28,7 @@ final class BlankDocument: NSObject, IMKTextInput {
     var text = ""
     var marked = ""
     var suffix = ""
+    var hidesText = false  // as apps that do not support reading it
     func string(_ value: Any?) -> String { (value as? NSAttributedString)?.string ?? value as? String ?? "" }
     func insertText(_ value: Any!, replacementRange: NSRange) {
         text += string(value)
@@ -36,7 +37,7 @@ final class BlankDocument: NSObject, IMKTextInput {
     func setMarkedText(_ value: Any!, selectionRange: NSRange, replacementRange: NSRange) {
         marked = string(value)
     }
-    func selectedRange() -> NSRange { NSRange(location: text.utf16.count, length: 0) }
+    func selectedRange() -> NSRange { NSRange(location: hidesText ? NSNotFound : text.utf16.count, length: 0) }
     func markedRange() -> NSRange {
         NSRange(location: marked.isEmpty ? NSNotFound : text.utf16.count, length: marked.utf16.count)
     }
@@ -283,5 +284,84 @@ for (key, code, want) in [("!", UInt16(18), "疊"), ("@", UInt16(19), "跌"), ("
     expect(want)
 }
 EngineClient.shared.mockCandidates = ["我"]
+
+// The half-width mark a key also types leads after English, numbers and code,
+// and is offered lower down after Chinese.
+document.suffix = ""
+let halfWidthKeys: [(key: String, code: UInt16, flags: NSEvent.ModifierFlags, chinese: String)] = [
+    ("\"", 39, .shift, "、"), ("\\", 42, [], "、"), ("<", 43, .shift, "，"),
+    (">", 47, .shift, "。"), (":", 41, .shift, "："), ("?", 44, .shift, "？"),
+]
+for (key, code, flags, chinese) in halfWidthKeys {
+    for before in ["git commit -m ", "vector", "10", "看這個 http", "我用 v2 "] {
+        document.text = before
+        press(key, code: code, flags: flags)
+        expect(before, marked: key)
+        press("\t", code: 48)
+        expect(before, marked: chinese)
+        press("\u{1b}", code: 53)
+    }
+    for before in ["", "我們", "vector 很快", "選項 A", "git\n", "你好 "] {
+        document.text = before
+        press(key, code: code, flags: flags)
+        expect(before, marked: chinese)
+        press("\u{1b}", code: 53)
+    }
+    for afterEnglish in [true, false] {
+        let marks = Punctuation.candidates(forKey: key, afterEnglish: afterEnglish)
+        precondition(marks.contains { $0.text == key } && Set(marks.map(\.text)).count == marks.count)
+        precondition(marks.allSatisfy { !$0.name.isEmpty && $0.name != $0.text })
+    }
+}
+let quoteMarks = Punctuation.candidates(forKey: "\"", afterEnglish: false).map(\.text)
+precondition(quoteMarks == ["、", "\"", "“", "”", "「", "」"])
+let backslashMarks = Punctuation.candidates(forKey: "\\", afterEnglish: false).map(\.text)
+precondition(Set(backslashMarks).isSuperset(of: ["、", "\\", "＼", "｜"]))
+for (key, unshifted) in [("<", ","), (">", ".")] {
+    precondition(Punctuation.candidates(forKey: key, afterEnglish: false).contains { $0.text == unshifted })
+}
+
+// Typing on takes the first mark with no extra key, whichever it is.
+for (before, mark) in [("git commit -m ", "\""), ("我們", "、")] {
+    document.text = before
+    press("\"", code: 39, flags: .shift)
+    press("j", code: 38)
+    expect(before + mark, marked: "ㄨ")
+    press("\u{1b}", code: 53)
+}
+
+// What was just committed counts, though the app may not show it yet.
+document.text = "vector"
+press("j", code: 38)
+press("\"", code: 39, flags: .shift)
+expect("vector我", marked: "、")
+press("\u{1b}", code: 53)
+document.text = "我們"
+press("H", code: 4, flags: .shift)
+press("i", code: 34)
+press(":", code: 41, flags: .shift)
+expect("我們Hi", marked: ":")
+press("\u{1b}", code: 53)
+
+// In an app that does not tell its text, what we inserted counts until it gets a key of its own.
+document.hidesText = true
+press("H", code: 4, flags: .shift)
+press("i", code: 34)
+press("\"", code: 39, flags: .shift)
+precondition(document.marked == "\"")
+press("\r", code: 36)
+press("\r", code: 36, handled: false)
+press("\"", code: 39, flags: .shift)
+precondition(document.marked == "、")
+press("\u{1b}", code: 53)
+document.hidesText = false
+
+// Without the list, the keys insert what they always did, whatever is before.
+toggle(candidates)
+for (key, code, flags, chinese) in halfWidthKeys {
+    document.text = "git"
+    press(key, code: code, flags: flags)
+    expect("git" + chinese)
+}
 
 print("OK")

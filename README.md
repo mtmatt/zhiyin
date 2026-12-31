@@ -49,7 +49,9 @@
 - **按反了也找得到**：同一個字的注音順序打反（例如把 `ㄉㄧㄢˋㄋㄠˇ` 打成 `ㄉㄢㄧˋㄋㄠˇ`、`ㄉˋㄧㄢㄋㄠˇ`，把 `ㄨㄛˇ` 打成 `ㄛㄨˇ`、`ㄨˇㄛ`，把 `ㄗㄣˇㄇㄜ˙` 打成 `ㄗˇㄣㄇㄜ˙`）、聲調按到下一個字聲母之後（例如 `ㄋㄧㄏˇㄠˇ`），或高驚訝度語境下的跨音節打反與相鄰鍵誤觸（例如 `ㄩㄑㄝㄕㄇㄣ` →「缺什麼」），會由語言模型自動救回首選；若原按鍵本身就是首注音常用詞（例如 `ㄧㄐ` 的「以及／已經」），則保留原本預測並把調換後的候選排在後面。
 - **候選視窗風格與自訂主題（macOS）**：點擊輸入法選單的「候選視窗風格（…）…」開啟即時預覽風格視窗，可一鍵切換 7 套內建風格（系統預設、極簡側標、知音青黛、溫潤宣紙、抹茶森林、深夜極簡、夜幕紫韻），或自訂顏色、背景透明度、圓角、毛玻璃與選取樣式，並支援匯入／匯出 JSON（設定檔位於 `~/Library/Application Support/Zhiyin/theme.json`，手動編輯也會即時生效）。
 - **中英混打，不用切換**：在同一段注音組字裡，只要在英文前後空一格即可直接混打中英文，按 `Shift` 輸入的大寫字母會原樣保留（例如 `我在 M4 上跑 PyTorch`、`我把程式碼推到 GitHub 了`）。純英文句子、指令與技術字串也會自動排入候選（例如 `i dont know` → `I don't know`、`git commit -m`、`--cask`、`utf-8`、`llama.cpp`），你自己夾在中文裡寫過的英文術語也會邊用邊學。在非組字狀態下按 Shift＋字母則直接開始獨立英文字，直到空白、標點或 Enter 為止。
-- **標點符號選字（macOS）**：預設關閉，按標點鍵直接輸入；在輸入法選單打開「標點符號選字」後，按標點鍵（含 Shift＋9、Shift＋0 的 `（`、`）`）會列出內建的繁體中文標點與名稱（每組最多九個，例如 Shift＋逗號有 `，`、`、`、全形空格、`《`、`〈`、`＜`，Shift＋句號有 `。`、`⋯⋯` 等）。按 Enter 先確認標點，再按一次才送給 app，在聊天視窗打完標點多按一次 Enter 不會把訊息送出。可用 Tab／方向鍵、滑鼠或上排數字鍵選取（「用數字鍵選標點」預設開啟，關掉後上排數字鍵直接開始下一個注音詞）；繼續打字會先收下目前標點，Esc、Backspace 或 Fn＋Delete 則取消（見 [ime/README.md](ime/README.md#punctuation-candidates-on-macos)）。
+- **標點符號選字（macOS）**：預設關閉，按標點鍵直接輸入；在輸入法選單打開「標點符號選字」後，按標點鍵（含 Shift＋9、Shift＋0 的 `（`、`）`）會列出內建的繁體中文標點與名稱（例如 Shift＋逗號有 `，`、`、`、全形空格、`《`、`〈`、`＜`，Shift＋句號有 `。`、`⋯⋯` 等）。`"`、`\`、`<`、`>`、`:`、`?` 也列出按鍵本身的半形符號：前文是中文時全形在第一個，前文是英文、數字或程式碼（例如 `git commit -m `）時半形在第一個。按 Enter 先確認標點，再按一次才送給 app，在聊天視窗打完標點多按一次 Enter 不會把訊息送出。可用 Tab／方向鍵、滑鼠或上排數字鍵選取（「用數字鍵選標點」預設開啟，關掉後上排數字鍵直接開始下一個注音詞）；繼續打字會先收下目前標點，Esc、Backspace 或 Fn＋Delete 則取消（見 [ime/README.md](ime/README.md#punctuation-candidates-on-macos)）。
+- **自訂詞庫**：可以自己加詞（注音可不填）、封鎖不想看到的候選詞，以及查看並刪除學壞的詞，立即生效。加入的詞一樣可以只打首注音、不打聲調。macOS 在輸入法選單的「自訂詞庫…」，其他系統用 `settings.py words`（見 [ime/README.md](ime/README.md#your-own-words)）。
+- **組字顯示與快捷鍵（macOS）**：輸入法選單的「偏好與快捷鍵…」可選組字區顯示注音（預設）、實際按下的鍵，或目前的候選詞；移動游標、翻頁、選字、清空和取消的快捷鍵都能重新錄製，也能一鍵交換 `←`／`→` 與 `Option`＋`←`／`→`，隨時可恢復預設（見 [ime/README.md](ime/README.md#composition-display-and-shortcuts-on-macos)）。
 - **領域詞包**：動漫／遊戲／VTuber、醫藥、台灣在地地名三包專有名詞，預設全部關閉。macOS 在輸入法選單的「領域詞包…」勾選，其他系統用 `settings.py packs enable`，立即生效（見 [ime/README.md](ime/README.md#domain-packs)）。
 
 完整的按鍵和設定見 [ime/README.md](ime/README.md#keys)，排序的公式見 [docs/development.md](docs/development.md#排序)。
@@ -57,7 +59,7 @@
 ## 隱私
 
 - 輸入與排序全部在本機執行，平常不連網路：語言模型、詞庫和 PTT 字 n-gram 都在安裝包裡。只有 macOS 上手動點擊輸入法選單的「檢查更新」，或自行開啟「每日自動檢查更新」（預設關閉）時，才會連線至 GitHub 查詢最新版本號。
-- 邊用邊學的詞頻只存在本機：macOS 是 `~/Library/Application Support/Zhiyin/model.json`，Linux 是 `~/.local/share/zhiyin`，Windows 是 `%LOCALAPPDATA%\Zhiyin`。只有自己用 `sync.py` 指定同步資料夾時才會放到那裡。
+- 邊用邊學的詞頻，以及自己加入、封鎖的詞，只存在本機：macOS 是 `~/Library/Application Support/Zhiyin/model.json`，Linux 是 `~/.local/share/zhiyin`，Windows 是 `%LOCALAPPDATA%\Zhiyin`。只有自己用 `sync.py` 指定同步資料夾時才會放到那裡。
 - 「參考畫面上的字」（只有 macOS）預設關閉，在輸入法選單裡打開，需要「輔助使用」權限。打開後，在空的輸入框開始打字時，會讀目前視窗裡輸入框上方的文字（最多 1400 字，例如對方剛傳來的訊息），讓裡面的詞排前面一點。只有裡面的詞留在記憶體，下次讀取時換掉，10 分鐘後不再使用；不寫檔、不進打字紀錄、不上網。密碼欄位不讀，常見的密碼管理 app 也不讀（系統的密碼和鑰匙圈、1Password、Bitwarden、KeePassXC、Dashlane、LastPass、Enpass），其他 app 可以在選單裡選「不要讀」；選單也看得到上次讀了幾個字。Chrome 和 Electron 做的 app（Discord、VS Code 等）被讀過後，會一直維護給輔助功能用的畫面資料，多用一些記憶體，直到那個 app 重開。
 - 打字紀錄（每個送出的詞、按鍵和前文 50 字）預設關閉。它是給開發者用原始碼裡的 `ime/log_report.py` 分析自己打字用的，安裝包裡沒有讀它的工具，一般使用者不需要打開。macOS 上要打開或關閉：
 

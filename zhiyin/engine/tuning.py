@@ -34,6 +34,21 @@ DOMAIN_WEIGHT = float(os.environ.get("ZHIYIN_DOMAIN_WEIGHT", "1"))
 # character, as short words collide the most (爽世 with 雙手), and none for
 # initials alone, which say too little to prefer a rare name (ㄋㄕㄣ is 女神).
 PACK_BONUS = float(os.environ.get("ZHIYIN_PACK_BONUS", "5"))
+# Words the user added (user_words.py) gain PACK_BONUS too where the lexicon
+# lacks them.
+# Nats such a word gains besides, when it is the whole candidate and fits the
+# keys as typed (cost 0), first symbols alone included: the user asked for it
+# (知音 for ㄓㄧ goes from 22nd to 3rd).
+CUSTOM_BONUS = float(os.environ.get("ZHIYIN_CUSTOM_BONUS", "4"))
+# The corpus count it gets, on the scale of phrase.occ: a common word's.
+CUSTOM_COUNT = 2000
+# Names typed by their initials still fall far below (王樂萌 for ㄨㄌㄇ: 31st),
+# so up to CUSTOM_PAGE_SLOTS of them are moved to the end of the first
+# CUSTOM_PAGE candidates, a front end's page.
+CUSTOM_PAGE = 4
+CUSTOM_PAGE_SLOTS = 2
+CUSTOM_MAX_CHARS = 20  # the longest word that can be added
+CUSTOM_READINGS = 8  # most readings kept of a word added without any
 PHRASE_READINGS = 16  # readings indexed per learned phrase (its pieces' combined, commonest first)
 
 # ------------------------------------------------------------ the LM

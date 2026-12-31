@@ -32,24 +32,47 @@ from .zhuyin import has_tone
 
 def rank(engine, symbols, raw_keys=None):
     """Ranked candidates and timings in ms: {'total', 'lm', 'scored'}."""
+    ranked, costs, timing = _rank_all(engine, symbols, raw_keys)
+    words = engine.personal.words
+    if words.blocked:  # again: fuzzy.py and reorder.py offer more words than engine.candidates
+        ranked = [word for word in ranked if word not in words.blocked]
+    if words.custom:
+        ranked = _with_custom_on_first_page(ranked, costs, words.custom)
+    return ranked, timing
+
+
+def _with_custom_on_first_page(ranked, costs, custom):
+    """`ranked` with the first few words the user added that are typed so but
+    fell below page one moved to its end: a name typed by its initials
+    alone is too unlikely to the LM to get there by its score."""
+    below = [word for word in ranked[tuning.CUSTOM_PAGE:] if word in custom and costs.get(word) == 0]
+    moved = below[:tuning.CUSTOM_PAGE_SLOTS]
+    if not moved:
+        return ranked
+    kept = ranked[:tuning.CUSTOM_PAGE - len(moved)]
+    return kept + moved + [word for word in ranked[len(kept):] if word not in moved]
+
+
+def _rank_all(engine, symbols, raw_keys):
+    """rank() before the user's own words have their say: (ranked, costs, timing)."""
     start = time.perf_counter()
     costs = engine.candidates(symbols, raw_keys=raw_keys)
     if not costs:
-        return [], {"total": 0.0, "lm": 0.0, "scored": 0}
+        return [], costs, {"total": 0.0, "lm": 0.0, "scored": 0}
     scores = engine.scores
     if scores:
         scores.seconds = 0.0
     ranking = Ranking(engine, symbols, costs)
     ranked = ranking.order()
-    # A pack's name typed as is looks mistyped to the LM, which hardly knows it.
+    # A name of a pack or the user's typed as is looks mistyped to the LM, which hardly knows it.
     if costs[ranked[0]] == 0 and engine.lexicon.pack_bonus_in(ranked[0]):
-        return ranked, _timing(start, scores, ranking)
+        return ranked, costs, _timing(start, scores, ranking)
     rescued_swap = False
     if scores and engine.swaps and len(symbols) >= 2:
         ranked, rescued_swap = reorder.rescue(engine, symbols, ranked, costs)
     if not rescued_swap and scores and engine.fuzzy and len(symbols) >= 3 and not any(is_mixed_cjk_latin(w) for w in ranked[:4]):
         ranked = fuzzy.rescue(engine, symbols, ranked, costs=costs)
-    return ranked, _timing(start, scores, ranking)
+    return ranked, costs, _timing(start, scores, ranking)
 
 
 def _timing(start, scores, ranking):
@@ -72,6 +95,7 @@ class Ranking:
         self.prev = engine.prev
         self.recent = engine.session.recent
         self.on_screen = engine.on_screen
+        self._custom = engine.personal.words.custom  # the words the user added
         copied = engine.copied.active()
         self.scored = self._words_to_score(copied)
         self._scored_set = set(self.scored)
@@ -102,9 +126,9 @@ class Ranking:
         for word in copied:
             if word in self._scored_set:
                 self._adjust[word] = self._adjust.get(word, 0.0) + tuning.BOOST_BONUS
-        if engine.lexicon.pack_bonus:
+        if engine.lexicon.pack_bonus or self._custom:
             for word in self.scored:
-                bonus = self._pack_bonus(word)
+                bonus = self._added_word_bonus(word)
                 if bonus:
                     self._adjust[word] = self._adjust.get(word, 0.0) + bonus
         if tuning.FULL_CHAR_BONUS > 0.0 and not has_tone(symbols) and not getattr(engine, "_last_abbreviated", True):
@@ -127,6 +151,12 @@ class Ranking:
                     if delta:
                         self._adjust[word] = self._adjust.get(word, 0.0) + delta
 
+    def _added_word_bonus(self, word):
+        """What `word` gains as one the user added (tuning.CUSTOM_BONUS), and
+        for the added words in it, theirs or the domain packs'."""
+        custom = tuning.CUSTOM_BONUS if word in self._custom and self.costs[word] == 0 else 0.0
+        return custom + self._pack_bonus(word)
+
     def _pack_bonus(self, word):
         """What `word` gains for the domain packs' words in it (see tuning.PACK_BONUS)."""
         bonus = self.engine.lexicon.pack_bonus_in(word)
@@ -145,7 +175,7 @@ class Ranking:
         )
         return (
             words[:top_k]
-            + [w for w in words[top_k:] if uni[w] > 0 or w in copied]
+            + [w for w in words[top_k:] if uni[w] > 0 or w in copied or w in self._custom]
             + [w for w in self.costs if w not in readings]
         )
 
@@ -645,13 +675,13 @@ class Ranking:
                 nats = ng_w * fusion.logp(w) + self._keys_logps.get(w, 0.0)
                 self._adjust[w] = nats
             # Apply the exact same shift as top1 so scores are 100% comparable!
-            # (Its pack bonus is its own: a homophone may break the pack's word.)
-            base_top1_raw = ng_w * fusion.logp(top1) + self._keys_logps.get(top1, 0.0) + self._pack_bonus(top1)
+            # (Its bonus for added words is its own: a homophone may break the word.)
+            base_top1_raw = ng_w * fusion.logp(top1) + self._keys_logps.get(top1, 0.0) + self._added_word_bonus(top1)
             top1_shift = self._adjust.get(top1, 0.0) - base_top1_raw
             if tuning.FULL_CHAR_BONUS > 0.0 and not toned and not getattr(self.engine, "_last_abbreviated", True):
                 top1_shift -= tuning.FULL_CHAR_BONUS * len(top1)
             for w in new_cands:
-                self._adjust[w] += top1_shift + self._pack_bonus(w)
+                self._adjust[w] += top1_shift + self._added_word_bonus(w)
         if tuning.FULL_CHAR_BONUS > 0.0 and not toned and not getattr(self.engine, "_last_abbreviated", True):
             cb = tuning.FULL_CHAR_BONUS
             for w in new_cands:

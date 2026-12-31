@@ -1034,12 +1034,14 @@ private final class PunctuationRow: NSButton {
         let numColor = active ? palette.selectedShortcutColor : palette.shortcutColor
         let markColor = active ? palette.selectedTextColor : palette.textColor
         let nameColor = active ? palette.selectedShortcutColor : palette.shortcutColor
-        drawText(
-            String(tag + 1),
-            x: 9 + accentExtra,
-            font: .monospacedDigitSystemFont(ofSize: 9, weight: .regular),
-            color: numColor
-        )
+        if tag < 9 {  // the number keys pick no further
+            drawText(
+                String(tag + 1),
+                x: 9 + accentExtra,
+                font: .monospacedDigitSystemFont(ofSize: 9, weight: .regular),
+                color: numColor
+            )
+        }
         // Leave a gap before the description even for a two-character ellipsis.
         drawText(
             mark.text,
@@ -1048,6 +1050,666 @@ private final class PunctuationRow: NSButton {
             color: markColor
         )
         drawText(mark.name, x: 46 + accentExtra, font: Self.nameFont, color: nameColor)
+    }
+}
+
+// MARK: - Settings Windows
+
+/// A floating window of the input method. It takes keys without activating
+/// this background app, which has no menu bar: the editing shortcuts of its
+/// text fields, elsewhere menu items, are its own.
+private final class SettingsPanel: NSPanel {
+    private static let editing: [String: Selector] = [
+        "x": #selector(NSText.cut(_:)), "c": #selector(NSText.copy(_:)), "v": #selector(NSText.paste(_:)),
+        "a": #selector(NSText.selectAll(_:)),
+    ]
+
+    init(title: String, size: NSSize) {
+        super.init(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.title = title
+        level = .floating
+        hidesOnDeactivate = false
+        isFloatingPanel = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        isReleasedWhenClosed = false
+        center()
+    }
+
+    func present() {
+        orderFrontRegardless()
+        makeKey()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        guard event.modifierFlags.intersection(KeyStroke.modifierMask) == .command,
+              let action = Self.editing[event.charactersIgnoringModifiers ?? ""] else { return false }
+        return firstResponder?.tryToPerform(action, with: nil) ?? false
+    }
+}
+
+private func sectionTitle(_ text: String) -> NSTextField {
+    let label = NSTextField(labelWithString: text)
+    label.font = .systemFont(ofSize: 12, weight: .semibold)
+    label.textColor = .secondaryLabelColor
+    return label
+}
+
+private func hintLabel(_ text: String = "") -> NSTextField {
+    let label = NSTextField(wrappingLabelWithString: text)
+    label.font = .systemFont(ofSize: 11)
+    label.textColor = .secondaryLabelColor
+    return label
+}
+
+private func smallButton(_ title: String, target: AnyObject?, action: Selector) -> NSButton {
+    let button = NSButton(title: title, target: target, action: action)
+    button.controlSize = .small
+    button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+    button.sizeToFit()
+    return button
+}
+
+// MARK: - Preferences Window
+
+/// Floating window for what the composition shows and for the shortcuts. A
+/// click on a shortcut records the next key pressed in its place.
+final class PreferencesWindowController: NSWindowController {
+    /// One of an action's places for a shortcut.
+    struct Place: Hashable {
+        let action: KeyAction
+        let index: Int
+    }
+
+    private(set) var recording: Place?
+    private(set) var statusText = ""
+
+    private let displayControl = NSSegmentedControl(
+        labels: CompositionDisplay.allCases.map(\.displayName), trackingMode: .selectOne, target: nil, action: nil)
+    private var recorders: [Place: KeyRecorderButton] = [:]
+    private let statusLabel = hintLabel()
+
+    private static let size = NSSize(width: 460, height: 486)
+    private static let margin: CGFloat = 18
+
+    init() {
+        let win = SettingsPanel(title: "知音 — 偏好與快捷鍵", size: Self.size)
+        super.init(window: win)
+        buildUI(in: win)
+        showCurrent()
+    }
+
+    required init?(coder: NSCoder) { fatalError("PreferencesWindowController is created in code") }
+
+    func showPreferences() {
+        stopRecording()
+        setStatus("")
+        (window as? SettingsPanel)?.present()
+    }
+
+    // MARK: Changes
+
+    func setDisplay(_ display: CompositionDisplay) {
+        UserDefaults.standard.set(display.rawValue, forKey: Settings.compositionDisplayKey)
+        showCurrent()
+    }
+
+    func swapArrows() {
+        change { $0.swapArrows() }
+        setStatus("已交換 ←／→ 與 ⌥←／⌥→，再按一次換回來。")
+    }
+
+    func resetAll() {
+        KeyBindings.current = .standard
+        stopRecording()
+        setStatus("快捷鍵已全部恢復預設。")
+    }
+
+    func reset(_ action: KeyAction) {
+        change { $0.reset(action) }
+        setStatus("「\(action.displayName)」已恢復預設。")
+    }
+
+    func startRecording(_ place: Place) {
+        recording = place
+        showCurrent()
+        window?.makeFirstResponder(recorders[place])
+        setStatus("請按下「\(place.action.displayName)」的新按鍵；再點一次取消。")
+    }
+
+    /// Gives the place being recorded its new shortcut.
+    func record(_ stroke: KeyStroke) {
+        guard let place = recording else { return }
+        if let refusal = stroke.refusal {
+            setStatus(refusal)
+            return
+        }
+        var previous: KeyAction?
+        change { previous = $0.assign(stroke, to: place.action, at: place.index) }
+        let moved = previous.map { "（原本是「\($0.displayName)」）" } ?? ""
+        setStatus("「\(place.action.displayName)」改為 \(stroke.label)\(moved)。")
+    }
+
+    func stopRecording() {
+        recording = nil
+        window?.makeFirstResponder(nil)
+        showCurrent()
+    }
+
+    private func change(_ edit: (inout KeyBindings) -> Void) {
+        var bindings = KeyBindings.current
+        edit(&bindings)
+        KeyBindings.current = bindings
+        stopRecording()
+    }
+
+    private func setStatus(_ text: String) {
+        statusText = text
+        statusLabel.stringValue = text
+    }
+
+    /// Brings the controls up to date with the settings.
+    private func showCurrent() {
+        let bindings = KeyBindings.current
+        displayControl.selectedSegment = CompositionDisplay.allCases.firstIndex(of: Settings.compositionDisplay) ?? 0
+        for (place, recorder) in recorders {
+            let strokes = bindings.strokes[place.action] ?? []
+            recorder.title = place == recording ? "按下新按鍵…"
+                : strokes.indices.contains(place.index) ? strokes[place.index].label : "未設定"
+        }
+    }
+
+    // MARK: Actions
+
+    @objc private func displayChosen(_ sender: NSSegmentedControl) {
+        setDisplay(CompositionDisplay.allCases[sender.selectedSegment])
+    }
+
+    @objc private func swapClicked(_ sender: Any?) { swapArrows() }
+
+    @objc private func resetAllClicked(_ sender: Any?) { resetAll() }
+
+    @objc private func resetClicked(_ sender: NSButton) { reset(KeyAction.allCases[sender.tag]) }
+
+    @objc private func recorderClicked(_ sender: KeyRecorderButton) {
+        if recording == sender.place {
+            stopRecording()
+            setStatus("")
+        } else {
+            startRecording(sender.place)
+        }
+    }
+
+    // MARK: Layout
+
+    private func buildUI(in win: NSWindow) {
+        let root = FlippedView(frame: NSRect(origin: .zero, size: Self.size))
+        win.contentView = root
+        let width = Self.size.width - 2 * Self.margin
+        var y: CGFloat = 14
+        func add(_ view: NSView, height: CGFloat, gap: CGFloat) {
+            view.frame = NSRect(x: Self.margin, y: y, width: width, height: height)
+            root.addSubview(view)
+            y += height + gap
+        }
+
+        add(sectionTitle("組字時在輸入框裡顯示"), height: 16, gap: 6)
+        displayControl.target = self
+        displayControl.action = #selector(displayChosen(_:))
+        displayControl.segmentDistribution = .fillEqually
+        add(displayControl, height: 24, gap: 6)
+        add(hintLabel("選「首選候選字」時，移動組字游標會暫時改回注音，繼續打字就恢復。"), height: 16, gap: 16)
+
+        add(sectionTitle("快捷鍵"), height: 16, gap: 4)
+        add(hintLabel("點一下按鍵，再按下想用的新按鍵。Enter 送出、⇧1 到 ⇧4 選字、Backspace 刪除一個注音，這幾個固定不變。"),
+            height: 30, gap: 6)
+        let swapButton = smallButton("交換 ←／→ 與 ⌥←／⌥→", target: self, action: #selector(swapClicked(_:)))
+        add(swapButton, height: swapButton.frame.height, gap: 8)
+        swapButton.sizeToFit()  // not as wide as the window
+
+        let rowHeight: CGFloat = 30
+        let card = SettingsGroupCard(frame: .zero)
+        add(card, height: CGFloat(KeyAction.allCases.count) * rowHeight + 8, gap: 12)
+        for (row, action) in KeyAction.allCases.enumerated() {
+            addRow(action, to: card, y: 4 + CGFloat(row) * rowHeight, height: rowHeight)
+        }
+
+        let resetAllButton = smallButton("全部恢復預設", target: self, action: #selector(resetAllClicked(_:)))
+        resetAllButton.frame.origin = NSPoint(x: Self.size.width - Self.margin - resetAllButton.frame.width, y: y)
+        root.addSubview(resetAllButton)
+        statusLabel.frame = NSRect(
+            x: Self.margin, y: y, width: resetAllButton.frame.minX - Self.margin - 8, height: 30)
+        root.addSubview(statusLabel)
+    }
+
+    /// The action's name, a recorder for each of its places and a reset button.
+    private func addRow(_ action: KeyAction, to card: NSView, y: CGFloat, height: CGFloat) {
+        let name = NSTextField(labelWithString: action.displayName)
+        name.font = .systemFont(ofSize: 13)
+        name.frame = NSRect(x: 12, y: y + 6, width: 130, height: 18)
+        card.addSubview(name)
+
+        for index in action.defaultStrokes.indices {
+            let place = Place(action: action, index: index)
+            let recorder = KeyRecorderButton(place: place, target: self, action: #selector(recorderClicked(_:)))
+            recorder.onKey = { [weak self] event in
+                guard let self, self.recording == place else { return false }
+                self.record(KeyStroke(event))
+                return true
+            }
+            recorder.frame = NSRect(x: 146 + CGFloat(index) * 106, y: y + 4, width: 102, height: 22)
+            card.addSubview(recorder)
+            recorders[place] = recorder
+        }
+
+        let reset = smallButton("預設", target: self, action: #selector(resetClicked(_:)))
+        reset.tag = KeyAction.allCases.firstIndex(of: action) ?? 0
+        reset.setAccessibilityLabel("\(action.displayName)恢復預設")
+        reset.frame.origin = NSPoint(x: card.frame.width - reset.frame.width - 10, y: y + 5)
+        card.addSubview(reset)
+    }
+}
+
+/// Shows a shortcut. While it is recorded it is the first responder, and every
+/// key goes to `onKey`, before the window or an input method sees it.
+private final class KeyRecorderButton: NSButton {
+    let place: PreferencesWindowController.Place
+    var onKey: ((NSEvent) -> Bool)?
+
+    init(place: PreferencesWindowController.Place, target: AnyObject, action: Selector) {
+        self.place = place
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        bezelStyle = .rounded
+        controlSize = .small
+        font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+    }
+
+    required init?(coder: NSCoder) { fatalError("Key recorders are created in code") }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if onKey?(event) != true { super.keyDown(with: event) }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // The window offers these to every view; only the one recording takes them.
+        onKey?(event) == true || super.performKeyEquivalent(with: event)
+    }
+}
+
+// MARK: - User Words Window
+
+/// The user's words, as the daemon's `list_user_words` lists them (ime/server.py).
+struct UserWordList: Equatable {
+    struct Entry: Equatable {
+        let word: String
+        let detail: String  // its readings, or how often it was used
+    }
+
+    var custom: [Entry] = []
+    var blocked: [Entry] = []
+    var learned: [Entry] = []
+    var learnedTotal = 0
+
+    init() {}
+
+    init(_ reply: [String: Any]) {
+        custom = (reply["custom"] as? [[String: Any]] ?? []).map { entry in
+            let readings = entry["readings"] as? [String] ?? []
+            return Entry(word: entry["word"] as? String ?? "", detail: readings.joined(separator: "／"))
+        }
+        blocked = (reply["blocked"] as? [String] ?? []).map { Entry(word: $0, detail: "") }
+        learned = (reply["learned"] as? [[String: Any]] ?? []).map { entry in
+            let picks = entry["picks"] as? Int ?? 0
+            let used = "用過 \(entry["count"] as? Int ?? 0) 次"
+            return Entry(word: entry["word"] as? String ?? "", detail: picks > 0 ? "\(used)，改選 \(picks) 次" : used)
+        }
+        learnedTotal = reply["learned_total"] as? Int ?? learned.count
+    }
+}
+
+/// Floating window for the words the user adds, those never to be offered, and
+/// those learned from use. The daemon keeps them and applies a change at
+/// once; this window only asks.
+final class UserWordsWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource,
+    NSTableViewDelegate, NSSearchFieldDelegate {
+    enum Tab: Int, CaseIterable {
+        case custom, blocked, learned
+
+        var title: String {
+            switch self {
+            case .custom: return "自訂詞"
+            case .blocked: return "忽略詞"
+            case .learned: return "已學詞"
+            }
+        }
+        /// What the button of a row does.
+        var removal: (title: String, op: String) {
+            switch self {
+            case .custom: return ("刪除", "remove_custom_word")
+            case .blocked: return ("解除忽略", "unblock_word")
+            case .learned: return ("刪除", "forget_word")
+            }
+        }
+        func done(_ word: String) -> String {
+            switch self {
+            case .custom: return "已刪除自訂詞「\(word)」。"
+            case .blocked: return "「\(word)」會再出現在候選字裡。"
+            case .learned: return "已忘記「\(word)」的使用紀錄。"
+            }
+        }
+    }
+
+    private(set) var words = UserWordList()
+    private(set) var statusText = ""
+    private(set) var tab: Tab = .custom
+    var entries: [UserWordList.Entry] {
+        switch tab {
+        case .custom: return words.custom
+        case .blocked: return words.blocked
+        case .learned: return words.learned
+        }
+    }
+
+    // Two clients of the engine: the client skips a request once the same one
+    // has made a newer, which may happen to a list but never to a change.
+    private let listClient = EngineClient.shared.allocateClientId()
+    private let changeClient = EngineClient.shared.allocateClientId()
+    private var changing = false {
+        didSet { [addButton, blockButton].forEach { $0.isEnabled = !changing } }
+    }
+
+    let wordField = NSTextField()
+    let readingField = NSTextField()
+    let searchField = NSSearchField()
+    private let readingEditor = ZhuyinFieldEditor()
+    private lazy var addButton = smallButton("加入", target: self, action: #selector(addClicked(_:)))
+    private lazy var blockButton = smallButton("忽略這個詞", target: self, action: #selector(blockClicked(_:)))
+    private let tabControl = NSSegmentedControl(
+        labels: Tab.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    private let table = NSTableView()
+    private let statusLabel = hintLabel()
+
+    private static let size = NSSize(width: 460, height: 500)
+    private static let margin: CGFloat = 18
+    private static let learnedLimit = 200  // more is found by searching
+
+    init() {
+        let win = SettingsPanel(title: "知音 — 自訂詞庫", size: Self.size)
+        super.init(window: win)
+        win.delegate = self
+        buildUI(in: win)
+        showWordsOfTab()
+    }
+
+    required init?(coder: NSCoder) { fatalError("UserWordsWindowController is created in code") }
+
+    deinit {
+        EngineClient.shared.releaseClientId(listClient)
+        EngineClient.shared.releaseClientId(changeClient)
+    }
+
+    func showWords() {
+        (window as? SettingsPanel)?.present()
+        window?.makeFirstResponder(wordField)
+        setStatus("")
+        refresh()
+    }
+
+    func choose(_ tab: Tab) {
+        self.tab = tab
+        showWordsOfTab()
+        setStatus(noteOnList)
+    }
+
+    // MARK: Requests
+
+    /// Asks the daemon for the words again, those with the searched text.
+    func refresh() {
+        let mine = EngineClient.shared.nextGeneration(for: listClient)
+        let request = ["op": "list_user_words"].merging(listFields()) { a, _ in a }
+        EngineClient.shared.request(request, generation: mine, clientId: listClient) { [weak self] reply in
+            guard let self else { return }
+            // Without a reply a newer search took its place, or the daemon is not there.
+            if let reply, reply["ok"] as? Bool == true {
+                self.show(UserWordList(reply))
+                if !self.changing { self.setStatus(self.noteOnList) }
+            } else if self.words == UserWordList() {
+                self.setStatus("引擎還沒準備好，請稍後再開一次這個視窗。")
+            }
+        }
+    }
+
+    /// Adds the word in the fields, read as given or else as usual.
+    func addWord() {
+        let word = text(of: wordField)
+        guard !word.isEmpty else { return setStatus("請先輸入要加入的詞。") }
+        change("add_custom_word", word: word, reading: text(of: readingField), typed: true, thenShow: .custom,
+               done: "已加入「\(word)」，下一次選字就會生效。", already: "「\(word)」已經加入過了。")
+    }
+
+    /// Has the word in the field never offered.
+    func blockWord() {
+        let word = text(of: wordField)
+        guard !word.isEmpty else { return setStatus("請先輸入要忽略的詞。") }
+        change("block_word", word: word, typed: true, thenShow: .blocked,
+               done: "「\(word)」不會再出現在候選字裡。", already: "「\(word)」已經忽略了。")
+    }
+
+    /// Takes the entry in this row of the current tab out.
+    func removeEntry(at row: Int) {
+        guard entries.indices.contains(row) else { return }
+        let word = entries[row].word
+        change(tab.removal.op, word: word, typed: false, thenShow: tab, done: tab.done(word), already: "「\(word)」已經不在清單裡。")
+    }
+
+    /// Asks for one change and tells how it went. `typed`: the word came from
+    /// the fields, which are emptied once it is done.
+    private func change(
+        _ op: String, word: String, reading: String = "", typed: Bool, thenShow nextTab: Tab,
+        done: String, already: String
+    ) {
+        guard !changing else { return }
+        changing = true
+        setStatus("套用中…")
+        let request = ["op": op, "word": word, "reading": reading].merging(listFields()) { a, _ in a }
+        let mine = EngineClient.shared.nextGeneration(for: changeClient)
+        EngineClient.shared.request(request, generation: mine, clientId: changeClient) { [weak self] reply in
+            guard let self else { return }
+            self.changing = false
+            guard let reply else { return self.setStatus("引擎沒有回應，無法確認是否已套用，請重開這個視窗查看。") }
+            guard reply["ok"] as? Bool == true else {
+                return self.setStatus(Self.explanation(of: reply["reason"] as? String))
+            }
+            if typed {
+                self.wordField.stringValue = ""
+                self.readingField.stringValue = ""
+            }
+            self.tab = nextTab
+            self.show(UserWordList(reply))
+            self.setStatus(reply["changed"] as? Bool == true ? done : already)
+        }
+    }
+
+    private func listFields() -> [String: Any] {
+        ["query": text(of: searchField), "limit": Self.learnedLimit]
+    }
+
+    private static func explanation(of reason: String?) -> String {
+        switch reason {
+        case "word": return "自訂詞要是 2 到 20 個中文字。"
+        case "reading": return "注音和這個詞的字數或讀音對不起來，請檢查後再試。"
+        case "unknown_reading": return "有字查不到讀音，請自己填注音。"
+        default: return "這個版本的引擎還不支援，請重新啟動輸入法。"
+        }
+    }
+
+    private func text(of field: NSTextField) -> String {
+        field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: Display
+
+    private func show(_ list: UserWordList) {
+        words = list
+        showWordsOfTab()
+    }
+
+    private func showWordsOfTab() {
+        tabControl.selectedSegment = tab.rawValue
+        for (tab, count) in [(Tab.custom, words.custom.count), (.blocked, words.blocked.count), (.learned, words.learnedTotal)] {
+            tabControl.setLabel("\(tab.title) \(count)", forSegment: tab.rawValue)
+        }
+        table.reloadData()
+    }
+
+    /// What to know about the list shown: that it is not all of it.
+    private var noteOnList: String {
+        guard tab == .learned, words.learnedTotal > words.learned.count else { return "" }
+        return "只列出最常用的 \(words.learned.count) 個，其他的請用搜尋。"
+    }
+
+    private func setStatus(_ text: String) {
+        statusText = text
+        statusLabel.stringValue = text
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let entry = entries[row]
+        let width = tableView.bounds.width
+        let cell = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: tableView.rowHeight))
+
+        let button = smallButton(tab.removal.title, target: self, action: #selector(removeClicked(_:)))
+        button.tag = row
+        button.setAccessibilityLabel("\(tab.removal.title)「\(entry.word)」")
+        button.frame.origin = NSPoint(x: width - button.frame.width - 8, y: 4)
+        cell.addSubview(button)
+
+        let word = NSTextField(labelWithString: entry.word)
+        word.font = .systemFont(ofSize: 13, weight: .medium)
+        word.lineBreakMode = .byTruncatingTail
+        word.frame = NSRect(x: 8, y: 6, width: entry.detail.isEmpty ? button.frame.minX - 16 : 130, height: 18)
+        cell.addSubview(word)
+
+        let detail = NSTextField(labelWithString: entry.detail)
+        detail.font = .systemFont(ofSize: 11)
+        detail.textColor = .secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingTail
+        detail.toolTip = entry.detail
+        detail.frame = NSRect(x: 144, y: 8, width: button.frame.minX - 152, height: 15)
+        cell.addSubview(detail)
+        return cell
+    }
+
+    // MARK: Actions
+
+    @objc private func addClicked(_ sender: Any?) { addWord() }
+
+    @objc private func blockClicked(_ sender: Any?) { blockWord() }
+
+    @objc private func removeClicked(_ sender: NSButton) { removeEntry(at: sender.tag) }
+
+    @objc private func tabChosen(_ sender: NSSegmentedControl) {
+        choose(Tab(rawValue: sender.selectedSegment) ?? .custom)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        if notification.object as? NSSearchField === searchField { refresh() }
+    }
+
+    /// Typing in the reading field gives Zhuyin, whatever the input source.
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        client as? NSTextField === readingField ? readingEditor : nil
+    }
+
+    // MARK: Layout
+
+    private func buildUI(in win: NSWindow) {
+        let root = FlippedView(frame: NSRect(origin: .zero, size: Self.size))
+        win.contentView = root
+        let right = Self.size.width - Self.margin
+        let width = right - Self.margin
+        func add(_ view: NSView, x: CGFloat = Self.margin, y: CGFloat, width: CGFloat, height: CGFloat) {
+            view.frame = NSRect(x: x, y: y, width: width, height: height)
+            root.addSubview(view)
+        }
+
+        add(sectionTitle("加入或忽略一個詞"), y: 14, width: width, height: 16)
+        wordField.placeholderString = "詞，例如 知音"
+        add(wordField, y: 36, width: 150, height: 22)
+        readingField.placeholderString = "注音（可以不填）"
+        add(readingField, x: Self.margin + 158, y: 36, width: width - 158, height: 22)
+        for field in [wordField, readingField] {
+            field.target = self
+            field.action = #selector(addClicked(_:))
+            field.cell?.sendsActionOnEndEditing = false  // Enter only, not leaving the field
+        }
+        add(hintLabel("在注音欄直接按注音鍵即可，空白鍵是一聲。不填就用每個字常用的讀音。"), y: 64, width: width, height: 16)
+        blockButton.frame.origin = NSPoint(x: right - blockButton.frame.width, y: 86)
+        addButton.frame.origin = NSPoint(x: blockButton.frame.minX - addButton.frame.width - 8, y: 86)
+        root.addSubview(blockButton)
+        root.addSubview(addButton)
+
+        tabControl.target = self
+        tabControl.action = #selector(tabChosen(_:))
+        tabControl.segmentDistribution = .fillEqually
+        add(tabControl, y: 122, width: 270, height: 24)
+        searchField.placeholderString = "搜尋"
+        searchField.delegate = self
+        add(searchField, x: Self.margin + 280, y: 123, width: width - 280, height: 22)
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("word"))
+        column.width = width - 20
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.style = .plain
+        table.rowHeight = 30
+        table.intercellSpacing = .zero
+        table.selectionHighlightStyle = .none
+        table.usesAlternatingRowBackgroundColors = true
+        table.dataSource = self
+        table.delegate = self
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .lineBorder
+        scroll.documentView = table
+        add(scroll, y: 154, width: width, height: Self.size.height - 154 - 44)
+        add(statusLabel, y: Self.size.height - 36, width: width, height: 30)
+    }
+}
+
+/// The editor of a field for Zhuyin: the keys of the Dachen layout type their
+/// symbols here themselves. They never reach the input method, which would
+/// offer characters for them.
+final class ZhuyinFieldEditor: NSTextView {
+    convenience init() {
+        self.init(frame: .zero)
+        isFieldEditor = true
+        isRichText = false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let plain = event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift, .numericPad])
+        if plain, let symbol = dachen[event.charactersIgnoringModifiers?.lowercased() ?? ""] {
+            let place = selectedRange()
+            let before = (string as NSString).substring(to: place.location).suffix(1)
+            // A space after a tone separates the syllables; else it is the first tone.
+            let separates = symbol == "ˉ" && tones.contains(String(before))
+            insertText(separates ? " " : symbol, replacementRange: place)
+        } else {
+            super.keyDown(with: event)
+        }
     }
 }
 
@@ -1099,19 +1761,7 @@ final class DomainPacksWindowController: NSWindowController {
     private static let margin: CGFloat = 18
 
     init() {
-        let win = NSPanel(
-            contentRect: NSRect(origin: .zero, size: Self.size),
-            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        win.title = "知音 — 領域詞包"
-        win.level = .floating
-        win.hidesOnDeactivate = false
-        win.isFloatingPanel = true
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        win.isReleasedWhenClosed = false
-        win.center()
+        let win = SettingsPanel(title: "知音 — 領域詞包", size: Self.size)
         super.init(window: win)
         buildUI(in: win)
     }
@@ -1123,8 +1773,7 @@ final class DomainPacksWindowController: NSWindowController {
     }
 
     func showPacks() {
-        window?.orderFrontRegardless()
-        window?.makeKey()
+        (window as? SettingsPanel)?.present()
         refresh()
     }
 
@@ -1317,19 +1966,7 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         self.config = initialTheme == .custom ? initialConfig : CustomThemeConfig.fromPreset(initialTheme)
         self.onSelectTheme = onSelectTheme
 
-        let win = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 452, height: 642),
-            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        win.title = "知音 — 候選視窗風格"
-        win.level = .floating
-        win.hidesOnDeactivate = false
-        win.isFloatingPanel = true
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        win.isReleasedWhenClosed = false
-        win.center()
+        let win = SettingsPanel(title: "知音 — 候選視窗風格", size: NSSize(width: 452, height: 642))
 
         super.init(window: win)
         win.delegate = self
