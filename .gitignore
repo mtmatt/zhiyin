@@ -21,8 +21,10 @@ results/
 .venv/
 __pycache__/
 # Builds and their downloads: build/macos/ (ime/macos/build.sh),
-# build/dist/ and build/cache/ (release/build_app.sh)
+# build/dist/ and build/cache/ (release/build_app.sh), Rust cargo targets
 build/
+rust/target/
+rust/**/target/
 # Where builds went before build/
 .progress/
 ime/macos/build/
