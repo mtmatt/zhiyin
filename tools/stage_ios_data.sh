@@ -15,28 +15,39 @@
 # keyboard ranks without it.
 #
 # Usage:
-#   tools/stage_ios_data.sh [--allow-missing]
+#   tools/stage_ios_data.sh [--allow-missing] [output-dir]
 #
 # Environment (paths, for files kept elsewhere):
+#   ZHIYIN_NATIVE_MODELS_DIR (default build/native_models)
 #   ZHIYIN_LEXICON, ZHIYIN_NGRAM, ZHIYIN_GGUF, ZHIYIN_PLE, ZHIYIN_TOKENIZER
 #
-# When an env var is unset, discovery checks build/native_models/ first
+# When an env var is unset, discovery checks ZHIYIN_NATIVE_MODELS_DIR first
 # ({lexicon.zylx,char3.zyng,tone-30m-q8_0.gguf,tone-30m.zyple,tone-30m-tokenizer.json}),
 # then falls back to the standard paths under data/.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/ios/ZhiyinData"
-NATIVE="$ROOT/build/native_models"
+NATIVE="${ZHIYIN_NATIVE_MODELS_DIR:-$ROOT/build/native_models}"
 MODEL="zhiyin-2.1-tone-30m"
 
 ALLOW_MISSING=0
-case "${1:-}" in
-  "") ;;
-  --allow-missing) ALLOW_MISSING=1 ;;
-  -h | --help) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
-  *) echo "error: unknown argument '$1' (try --help)" >&2; exit 1 ;;
-esac
+OUT_SET=0
+for arg in "$@"; do
+  case "$arg" in
+    --allow-missing) ALLOW_MISSING=1 ;;
+    -h | --help) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
+    -*) echo "error: unknown argument '$arg' (try --help)" >&2; exit 1 ;;
+    *)
+      if [ "$OUT_SET" = 1 ]; then
+        echo "error: unexpected extra argument '$arg' (try --help)" >&2
+        exit 1
+      fi
+      OUT="$arg"
+      OUT_SET=1
+      ;;
+  esac
+done
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

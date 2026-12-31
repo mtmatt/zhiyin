@@ -19,15 +19,18 @@
 #   tools/build_ios_xcframework.sh [--allow-missing-symbols]
 #
 # Environment:
-#   IOS_DEPLOYMENT_TARGET  default 16.0
-#   JOBS                   parallel jobs for llama.cpp and for each cargo build
+#   IOS_DEPLOYMENT_TARGET    default 16.0
+#   JOBS                     parallel jobs for llama.cpp and for each cargo build
+#   ZHIYIN_LLAMA_STATIC_ROOT directory with <slice>/lib*.a (default build/llama-static)
+#   ZHIYIN_XCFRAMEWORK_OUT   output XCFramework path (default build/ios/ZhiyinCore.xcframework)
+#   ZHIYIN_REBUILD_LLAMA     set to 1 to force rebuilding llama.cpp even if cached
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INCLUDE_DIR="$ROOT/rust/zhiyin-core/include"
-LLAMA_DIR="$ROOT/build/llama-static"
+LLAMA_DIR="${ZHIYIN_LLAMA_STATIC_ROOT:-$ROOT/build/llama-static}"
 WORK_DIR="$ROOT/build/cache/ios-xcframework"
-OUT="$ROOT/build/ios/ZhiyinCore.xcframework"
+OUT="${ZHIYIN_XCFRAMEWORK_OUT:-$ROOT/build/ios/ZhiyinCore.xcframework}"
 export IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-16.0}"
 
 # "<llama.cpp target>:<Rust target>"
@@ -130,9 +133,30 @@ check() {
   return 1
 }
 
+has_cached_llama() {
+  local slice llama_target lib
+  for slice in "${SLICES[@]}"; do
+    llama_target="${slice%%:*}"
+    for lib in libllama.a libggml.a libggml-base.a libggml-cpu.a; do
+      [ -f "$LLAMA_DIR/$llama_target/$lib" ] || return 1
+    done
+    # Refuse cached slices that accidentally contain Metal or BLAS archives.
+    [ ! -f "$LLAMA_DIR/$llama_target/libggml-metal.a" ] || return 1
+    [ ! -f "$LLAMA_DIR/$llama_target/libggml-blas.a" ] || return 1
+  done
+  return 0
+}
+
 ensure_rust_targets
-log "Building llama.cpp (CPU only)"
-"$ROOT/tools/build_llama_static.sh" ios-arm64 ios-sim-arm64
+if [ "${ZHIYIN_REBUILD_LLAMA:-0}" != "1" ] && has_cached_llama; then
+  log "Reusing cached CPU-only llama.cpp archives from $LLAMA_DIR"
+else
+  if [ "$LLAMA_DIR" != "$ROOT/build/llama-static" ]; then
+    die "ZHIYIN_LLAMA_STATIC_ROOT=$LLAMA_DIR does not contain complete CPU-only ios-arm64 and ios-sim-arm64 archives"
+  fi
+  log "Building llama.cpp (CPU only)"
+  "$ROOT/tools/build_llama_static.sh" ios-arm64 ios-sim-arm64
+fi
 
 log "Building zhiyin-core for both slices"
 mkdir -p "$WORK_DIR"
