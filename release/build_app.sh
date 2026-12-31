@@ -26,14 +26,26 @@
 #
 # Usage: release/build_app.sh [VERSION]   (default: release/VERSION)
 # Needs: Xcode swiftc, cargo (Rust), static llama.cpp archives
-#        (tools/build_llama_static.sh macos-metal), and exported native assets.
+#        (tools/build_llama_static.sh macos-metal), and exported native assets
+#        in data/ (release/README.md) or, as tools/stage_ios_data.sh lists
+#        them, in build/native_models/.
+#
+# Environment (for a git worktree, whose data/ and build/ are not the main
+# checkout's):
+#   ZHIYIN_DATA_SRC          the data folder (default: data/)
+#   ZHIYIN_NATIVE_MODELS     short-named exports (default: build/native_models/)
+#   ZHIYIN_LLAMA_STATIC_DIR  static llama.cpp (default: build/llama-static/macos-metal)
+#   ZHIYIN_CORE_LIB          a libzhiyin_core.a already built
+#   ZHIYIN_DIST_DIR          where Zhiyin.app goes (default: build/dist/)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 VERSION="${1:-$(tr -d '[:space:]' < "$HERE/VERSION")}"
 MIN_MACOS="${MIN_MACOS:-14.0}"
-DIST="$ROOT/build/dist"
+DIST="${ZHIYIN_DIST_DIR:-$ROOT/build/dist}"
+DATA_SRC="${ZHIYIN_DATA_SRC:-$ROOT/data}"
+NATIVE="${ZHIYIN_NATIVE_MODELS:-$ROOT/build/native_models}"
 APP="$DIST/Zhiyin.app"
 RES="$APP/Contents/Resources"
 RUST_MANIFEST="$ROOT/rust/Cargo.toml"
@@ -65,6 +77,33 @@ find_first_file() {
     fi
   done
   return 1
+}
+
+# The name a model file has in the app. build/native_models/ leaves out the
+# "zhiyin-2.1-" that EngineClient.swift looks for.
+bundled_name() {
+  case "$1" in
+    motif-* | tone-*) printf 'zhiyin-2.1-%s\n' "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# A model file by its bundled name, from data/models/ or build/native_models/.
+find_model() {
+  find_first_file "$DATA_SRC/models/$1" "$NATIVE/${1#zhiyin-2.1-}"
+}
+
+strip_quant() {
+  printf '%s\n' "$1" | sed -E 's/-(q8_0|q4_0|q4_k_m|f16|bf16)$//'
+}
+
+# The PLE sidecar named after a GGUF file, in the same folder.
+find_ple() {
+  local stem="${1%.gguf}"
+  local base_stem
+  base_stem="$(strip_quant "$stem")"
+  find_first_file "$stem.ple_layer0.zyple" "$stem.zyple" \
+    "$base_stem.ple_layer0.zyple" "$base_stem.zyple"
 }
 
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || die "version '$VERSION' is not like 1.2 or 1.2.3"
@@ -99,44 +138,51 @@ fi
 # --- Locate native binary data assets --------------------------------------
 LEXICON_MMAP="$(find_first_file \
   "${ZHIYIN_LEXICON_MMAP:-}" \
-  "$ROOT/data/lexicon.zylx" \
-  "$ROOT/data/mcbopomofo/lexicon.zylx" \
-  "$ROOT/data/lexicon.bin")" \
-  || die "ZYLX0001 mmap lexicon not found (expected data/lexicon.zylx)"
+  "$DATA_SRC/lexicon.zylx" \
+  "$DATA_SRC/mcbopomofo/lexicon.zylx" \
+  "$DATA_SRC/lexicon.bin" \
+  "$NATIVE/lexicon.zylx")" \
+  || die "ZYLX0001 mmap lexicon not found (expected $DATA_SRC/lexicon.zylx or $NATIVE/lexicon.zylx)"
 check_magic "$LEXICON_MMAP" "ZYLX0001"
 
 NGRAM_MMAP="$(find_first_file \
   "${ZHIYIN_NGRAM_MMAP:-}" \
-  "$ROOT/data/corpora/ptt/char3.zyng" \
-  "$ROOT/data/ngram.zyng" \
-  "$ROOT/data/corpora/ptt/ngram.zyng")" \
-  || die "ZYNG0001 mmap n-gram not found (expected data/corpora/ptt/char3.zyng)"
+  "$DATA_SRC/corpora/ptt/char3.zyng" \
+  "$DATA_SRC/ngram.zyng" \
+  "$DATA_SRC/corpora/ptt/ngram.zyng" \
+  "$NATIVE/char3.zyng")" \
+  || die "ZYNG0001 mmap n-gram not found (expected $DATA_SRC/corpora/ptt/char3.zyng or $NATIVE/char3.zyng)"
 check_magic "$NGRAM_MMAP" "ZYNG0001"
 
-GGUF_SRC="${ZHIYIN_GGUF:-$ROOT/data/models/$GGUF_MODEL_NAME}"
-[ -f "$GGUF_SRC" ] || die "GGUF model not found at $GGUF_SRC"
+if [ -n "${ZHIYIN_GGUF:-}" ]; then
+  GGUF_SRC="$ZHIYIN_GGUF"
+  [ -f "$GGUF_SRC" ] || die "GGUF model not found at $GGUF_SRC"
+else
+  GGUF_SRC="$(find_model "$GGUF_MODEL_NAME")" \
+    || die "GGUF model $GGUF_MODEL_NAME not found in $DATA_SRC/models or $NATIVE"
+fi
 check_magic "$GGUF_SRC" "GGUF"
-GGUF_BASE="$(basename "$GGUF_SRC")"
+GGUF_BASE="$(bundled_name "$(basename "$GGUF_SRC")")"
 GGUF_STEM="${GGUF_BASE%.gguf}"
-GGUF_NOQUANT="$(printf '%s' "$GGUF_STEM" | sed -E 's/-(q8_0|q4_0|q4_k_m|f16|bf16)$//')"
 
-PLE_SRC="$(find_first_file \
-  "${ZHIYIN_PLE:-}" \
-  "$ROOT/data/models/$GGUF_STEM.ple_layer0.zyple" \
-  "$ROOT/data/models/$GGUF_STEM.zyple" \
-  "$ROOT/data/models/$GGUF_NOQUANT.ple_layer0.zyple" \
-  "$ROOT/data/models/$GGUF_NOQUANT.zyple" \
-  "$ROOT/data/models/ple_layer0.zyple")" \
-  || die "ZYPLE001 PLE sidecar not found for $GGUF_BASE"
+# The runtime cannot tell another model's PLE table from the right one, so only
+# files beside the GGUF count, unless ZHIYIN_PLE names one.
+PLE_SRC="${ZHIYIN_PLE:-}"
+[ -n "$PLE_SRC" ] \
+  || PLE_SRC="$(find_ple "$GGUF_SRC" || find_first_file "$(dirname "$GGUF_SRC")/ple_layer0.zyple")" \
+  || die "no ZYPLE001 PLE sidecar beside $GGUF_SRC (or set ZHIYIN_PLE)"
 check_magic "$PLE_SRC" "ZYPLE001"
 
+GGUF_SRC_STEM="${GGUF_SRC%.gguf}"
+GGUF_SRC_NOQUANT="$(strip_quant "$GGUF_SRC_STEM")"
 TOKENIZER_SRC="$(find_first_file \
   "${ZHIYIN_TOKENIZER:-}" \
-  "$ROOT/data/models/$GGUF_STEM.tokenizer.json" \
-  "$ROOT/data/models/$GGUF_NOQUANT.tokenizer.json" \
-  "$ROOT/data/models/tokenizer.json" \
-  "$ROOT/data/models/zhiyin-2.1-motif-0.1b-mlx-8bit/tokenizer.json" \
-  "$ROOT/data/models/zhiyin-2.1-tone-30m-mlx-8bit/tokenizer.json")" \
+  "$GGUF_SRC_STEM.tokenizer.json" \
+  "$GGUF_SRC_NOQUANT.tokenizer.json" \
+  "$GGUF_SRC_NOQUANT-tokenizer.json" \
+  "$DATA_SRC/models/tokenizer.json" \
+  "$DATA_SRC/models/zhiyin-2.1-motif-0.1b-mlx-8bit/tokenizer.json" \
+  "$DATA_SRC/models/zhiyin-2.1-tone-30m-mlx-8bit/tokenizer.json")" \
   || die "tokenizer.json not found for $GGUF_BASE"
 
 V03_FILES=(
@@ -144,10 +190,10 @@ V03_FILES=(
   models/v03/a0572_dirichlet_channel.npz
 )
 for f in "${V03_FILES[@]}"; do
-  [ -f "$ROOT/data/$f" ] || die "data/$f is missing"
+  [ -f "$DATA_SRC/$f" ] || die "$DATA_SRC/$f is missing"
 done
-[ -f "$ROOT/data/mcbopomofo/LICENSE.txt" ] \
-  || die "data/mcbopomofo/LICENSE.txt is missing (the lexicon's MIT license must ship with it): run tools/fetch_data.sh"
+[ -f "$DATA_SRC/mcbopomofo/LICENSE.txt" ] \
+  || die "$DATA_SRC/mcbopomofo/LICENSE.txt is missing (the lexicon's MIT license must ship with it): run tools/fetch_data.sh"
 
 echo "== 知音 $VERSION (v1.0 native, zero Python) for macOS $MIN_MACOS+ (arm64) -> $APP"
 rm -rf "$APP"
@@ -164,7 +210,8 @@ fi
 if [ -f "$LLAMA_DIR/libggml-blas.a" ]; then
   LLAMA_LINK_FLAGS+=(-lggml-blas -framework Accelerate)
 fi
-LLAMA_LINK_FLAGS+=(-lggml-base -lc++)
+# -dead_strip leaves out what nothing calls, such as the sockets of Rust's std.
+LLAMA_LINK_FLAGS+=(-lggml-base -lc++ -Xlinker -dead_strip)
 
 swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
   -import-objc-header "$MAC/ZhiyinCoreBridge.h" \
@@ -216,31 +263,28 @@ mkdir -p "$RES/data/corpora/ptt" "$RES/data/models/v03" "$RES/data/mcbopomofo"
 install -m 0644 "$LEXICON_MMAP" "$RES/data/lexicon.zylx"
 install -m 0644 "$NGRAM_MMAP" "$RES/data/corpora/ptt/char3.zyng"
 for f in "${V03_FILES[@]}"; do
-  install -m 0644 "$ROOT/data/$f" "$RES/data/$f"
+  install -m 0644 "$DATA_SRC/$f" "$RES/data/$f"
 done
 
 install -m 0644 "$GGUF_SRC" "$RES/data/models/$GGUF_BASE"
 install -m 0644 "$PLE_SRC" "$RES/data/models/$GGUF_STEM.ple_layer0.zyple"
 install -m 0644 "$TOKENIZER_SRC" "$RES/data/models/tokenizer.json"
 
-if [ "$INCLUDE_TONE_MODEL" = "1" ] && [ -f "$ROOT/data/models/$TONE_GGUF_NAME" ]; then
-  TONE_STEM="${TONE_GGUF_NAME%.gguf}"
-  TONE_NOQUANT="$(printf '%s' "$TONE_STEM" | sed -E 's/-(q8_0|q4_0|q4_k_m|f16|bf16)$//')"
-  TONE_PLE="$(find_first_file \
-    "$ROOT/data/models/$TONE_STEM.ple_layer0.zyple" \
-    "$ROOT/data/models/$TONE_STEM.zyple" \
-    "$ROOT/data/models/$TONE_NOQUANT.ple_layer0.zyple" \
-    "$ROOT/data/models/$TONE_NOQUANT.zyple")" \
-    || die "INCLUDE_TONE_MODEL=1 set, but ZYPLE001 sidecar missing for $TONE_GGUF_NAME"
-  check_magic "$ROOT/data/models/$TONE_GGUF_NAME" "GGUF"
+TONE_GGUF_BASE="$(bundled_name "$TONE_GGUF_NAME")"
+if [ "$INCLUDE_TONE_MODEL" = "1" ] && [ "$GGUF_BASE" != "$TONE_GGUF_BASE" ]; then
+  TONE_GGUF="$(find_model "$TONE_GGUF_BASE")" \
+    || die "INCLUDE_TONE_MODEL=1 set, but $TONE_GGUF_BASE not found in $DATA_SRC/models or $NATIVE"
+  TONE_PLE="$(find_ple "$TONE_GGUF")" \
+    || die "INCLUDE_TONE_MODEL=1 set, but no ZYPLE001 sidecar beside $TONE_GGUF"
+  check_magic "$TONE_GGUF" "GGUF"
   check_magic "$TONE_PLE" "ZYPLE001"
-  install -m 0644 "$ROOT/data/models/$TONE_GGUF_NAME" "$RES/data/models/$TONE_GGUF_NAME"
-  install -m 0644 "$TONE_PLE" "$RES/data/models/$TONE_STEM.ple_layer0.zyple"
+  install -m 0644 "$TONE_GGUF" "$RES/data/models/$TONE_GGUF_BASE"
+  install -m 0644 "$TONE_PLE" "$RES/data/models/${TONE_GGUF_BASE%.gguf}.ple_layer0.zyple"
 fi
 
 # Model and lexicon licenses.
 install -m 0644 "$HERE/MODEL_LICENSE.txt" "$RES/data/models/LICENSE"
-install -m 0644 "$ROOT/data/mcbopomofo/LICENSE.txt" "$RES/data/mcbopomofo/LICENSE.txt"
+install -m 0644 "$DATA_SRC/mcbopomofo/LICENSE.txt" "$RES/data/mcbopomofo/LICENSE.txt"
 
 # --- Licenses and uninstaller ----------------------------------------------
 cp "$ROOT/LICENSE" "$RES/LICENSE"
@@ -261,10 +305,17 @@ check_magic "$RES/data/models/$GGUF_BASE" "GGUF"
 check_magic "$RES/data/models/$GGUF_STEM.ple_layer0.zyple" "ZYPLE001"
 
 # 3. Nothing personal: no file of data/personal/, by name or content hash.
-if [ -d "$ROOT/data/personal" ]; then
-  find -H "$ROOT/data/personal" -type f -size +64c -exec shasum -a 256 {} + | awk '{print $1}' | sort -u > "$WORK/personal.sha"
+: > "$WORK/personal.sha"
+for personal in "$ROOT/data/personal" "$DATA_SRC/personal"; do
+  [ -d "$personal" ] || continue
+  find -H "$personal" -type f -size +64c -exec shasum -a 256 {} + | awk '{print $1}' >> "$WORK/personal.sha"
+done
+if [ -s "$WORK/personal.sha" ]; then
+  sort -u -o "$WORK/personal.sha" "$WORK/personal.sha"
   find "$APP" -type f -exec shasum -a 256 {} + | awk '{print $1}' | sort -u > "$WORK/app.sha"
   [ -z "$(comm -12 "$WORK/personal.sha" "$WORK/app.sha")" ] || die "a file of data/personal/ is inside the app"
+else
+  echo "build_app.sh: warning: no data/personal/ here to compare the app with by content" >&2
 fi
 personal_files="$(find "$APP" \( -name 'model*.json' -path '*/Resources/data/*' \) \
   -o -name 'ime_log*.jsonl' -o -name 'messages.jsonl')"
@@ -284,7 +335,8 @@ done < <(find "$APP" -type f -print0)
 # 5. Native smoke test in an empty home directory (no Python, no network).
 SMOKE_HOME="$WORK/home"
 mkdir -p "$SMOKE_HOME"
-env -i HOME="$SMOKE_HOME" "$APP/Contents/MacOS/Zhiyin" --status \
+# NSHomeDirectory() ignores HOME; CFFIXED_USER_HOME is what moves it.
+env -i HOME="$SMOKE_HOME" CFFIXED_USER_HOME="$SMOKE_HOME" "$APP/Contents/MacOS/Zhiyin" --status \
   || die "native smoke test (Zhiyin --status) failed"
 
 xattr -cr "$APP"

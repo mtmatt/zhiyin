@@ -148,6 +148,19 @@ let resolvedExplicit = NativeEnginePaths.resolve(
 precondition(resolvedExplicit.personalPathExplicit, "ZHIYIN_PERSONAL_DIR must mark personalPathExplicit=true")
 precondition(resolvedExplicit.personalPath == "\(fakeHome)/my-personal/model.json", "unexpected personalPath: \(resolvedExplicit.personalPath)")
 
+// A .gguf without a PLE sidecar is not a Zhiyin model; one with it is.
+let modelsDir = "\(tildeData)/models"
+try! FileManager.default.createDirectory(atPath: modelsDir, withIntermediateDirectories: true)
+func resolvedGGUF() -> String? {
+    NativeEnginePaths.resolve(environment: ["ZHIYIN_DATA": tildeData], homeDirectory: fakeHome).ggufPath
+}
+for name in ["qwen3-0.6b-base-f16.gguf", "tuned-q8_0.gguf"] {
+    precondition(FileManager.default.createFile(atPath: "\(modelsDir)/\(name)", contents: nil))
+}
+precondition(resolvedGGUF() == nil, "a model without a PLE sidecar was chosen: \(String(describing: resolvedGGUF()))")
+precondition(FileManager.default.createFile(atPath: "\(modelsDir)/tuned.zyple", contents: nil))
+precondition(resolvedGGUF() == "\(modelsDir)/tuned-q8_0.gguf", "unexpected model: \(String(describing: resolvedGGUF()))")
+
 // MARK: - 4. Real C-ABI in-process lifecycle tests (C5, H2, H3, H7, M1)
 
 func readStubStats() -> [String: Any] {

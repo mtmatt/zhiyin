@@ -12,6 +12,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 VERSION="${1:-$(tr -d '[:space:]' < "$HERE/VERSION")}"
 PKG="$ROOT/build/dist/Zhiyin-$VERSION.pkg"
 
+unset ZHIYIN_DIST_DIR  # the steps after build_app.sh take the app from build/dist/
 "$HERE/build_app.sh" "$VERSION"
 "$HERE/sign.sh" "$ROOT/build/dist/Zhiyin.app"
 "$HERE/pkg.sh" "$ROOT/build/dist/Zhiyin.app"

@@ -9,6 +9,8 @@
 #   ZHIYIN_CORE_LIB        Explicit path to libzhiyin_core.a or libzhiyin_core.dylib
 #   ZHIYIN_LLAMA_STATIC_DIR Path to static llama.cpp archives (default:
 #                          build/llama-static/macos-metal, fallback macos-cpu)
+#   ZHIYIN_DATA_SRC        Data folder the app reads (default: data/), for a git
+#                          worktree without its own
 #   SKIP_CARGO_BUILD=1     Skip running `cargo build` when ZHIYIN_CORE_LIB is built
 set -euo pipefail
 
@@ -22,6 +24,12 @@ RUST_MANIFEST="$ROOT/rust/Cargo.toml"
 INCLUDE_DIR="$ROOT/rust/zhiyin-core/include"
 
 die() { echo "build.sh: $*" >&2; exit 1; }
+
+DATA_SRC="$ROOT/data"
+if [ -n "${ZHIYIN_DATA_SRC:-}" ]; then
+  # Absolute: the app reads it from Info.plist, in another working directory.
+  DATA_SRC="$(cd "$ZHIYIN_DATA_SRC" && pwd)" || die "no data folder $ZHIYIN_DATA_SRC"
+fi
 
 if [ -n "${ZHIYIN_CORE_LIB:-}" ]; then
   case "$ZHIYIN_CORE_LIB" in
@@ -96,7 +104,7 @@ else
   if [ -f "$LLAMA_DIR/libggml-blas.a" ]; then
     LINK_ARGS+=(-lggml-blas -framework Accelerate)
   fi
-  LINK_ARGS+=(-lggml-base -lc++)
+  LINK_ARGS+=(-lggml-base -lc++ -Xlinker -dead_strip)
 fi
 
 # The same sources and frameworks as release/build_app.sh.
@@ -113,7 +121,7 @@ swiftc -O -swift-version 5 -target "arm64-apple-macos$MIN_MACOS" \
 
 PLIST="$APP/Contents/Info.plist"
 cp "$HERE/Info.plist" "$PLIST"
-plutil -replace ZhiyinDataDir -string "$ROOT/data" "$PLIST"
+plutil -replace ZhiyinDataDir -string "$DATA_SRC" "$PLIST"
 plutil -replace ZhiyinPacksDir -string "$ROOT/packs" "$PLIST"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
 plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$PLIST"
@@ -133,6 +141,10 @@ CFBundleDisplayName = "知音";
 STRINGS
 done
 codesign --force --sign - "$APP"
+for asset in lexicon.zylx corpora/ptt/char3.zyng 'models/zhiyin-*.gguf'; do
+  compgen -G "$DATA_SRC/$asset" >/dev/null \
+    || echo "warning: no $DATA_SRC/$asset: 知音 will start slower or rank worse (see release/README.md)" >&2
+done
 echo "built $APP (native in-process, link_mode=$LINK_MODE)"
 if [ -d "/Library/Input Methods/Zhiyin.app" ]; then
   echo "warning: an installed 知音 package is in /Library/Input Methods/; remove it" \

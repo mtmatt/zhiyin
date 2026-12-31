@@ -257,10 +257,13 @@ struct NativeEnginePaths {
             let candidate = (modelsDir as NSString).appendingPathComponent(name)
             if fm.fileExists(atPath: candidate) { return candidate }
         }
-        if let entries = try? fm.contentsOfDirectory(atPath: modelsDir) {
-            if let fallback = entries.sorted().first(where: { $0.hasSuffix(".gguf") }) {
-                return (modelsDir as NSString).appendingPathComponent(fallback)
-            }
+        // Any other Zhiyin model: one with its own PLE sidecar. Without one it is
+        // some other model (a development data/ also holds Qwen3's), which must
+        // not be run with Zhiyin's tokenizer.
+        guard let entries = try? fm.contentsOfDirectory(atPath: modelsDir) else { return nil }
+        for name in entries.sorted() where name.hasSuffix(".gguf") {
+            let candidate = (modelsDir as NSString).appendingPathComponent(name)
+            if firstExistingFile(pleSidecars(ofGGUF: candidate), fm: fm) != nil { return candidate }
         }
         return nil
     }
@@ -272,19 +275,21 @@ struct NativeEnginePaths {
         home: String,
         fm: FileManager
     ) -> String? {
+        let explicit = nonEmpty(environment["ZHIYIN_PLE"]).map { expandTilde($0, home: home) }
+        let shared = (modelsDir as NSString).appendingPathComponent("ple_layer0.zyple")
+        return firstExistingFile([explicit] + pleSidecars(ofGGUF: ggufPath) + [shared], fm: fm)
+    }
+
+    /// Where the PLE sidecar named after a model file may be.
+    private static func pleSidecars(ofGGUF ggufPath: String) -> [String?] {
         let stem = (ggufPath as NSString).deletingPathExtension
         let baseStem = stripQuantSuffix(stem)
-        return firstExistingFile(
-            [
-                nonEmpty(environment["ZHIYIN_PLE"]).map { expandTilde($0, home: home) },
-                "\(stem).ple_layer0.zyple",
-                "\(stem).zyple",
-                "\(baseStem).ple_layer0.zyple",
-                "\(baseStem).zyple",
-                (modelsDir as NSString).appendingPathComponent("ple_layer0.zyple"),
-            ],
-            fm: fm
-        )
+        return [
+            "\(stem).ple_layer0.zyple",
+            "\(stem).zyple",
+            "\(baseStem).ple_layer0.zyple",
+            "\(baseStem).zyple",
+        ]
     }
 
     private static func resolveTokenizer(
@@ -421,8 +426,9 @@ struct NativeEnginePaths {
 ///   so the first keystroke gets lexicon-frequency candidates immediately.
 /// - Phase 2 loads n-gram (`zy_ngram_open`) and LM (`zy_lm_create`) off-queue on
 ///   a background loader `DispatchQueue` (never blocking keystrokes during cold
-///   Metal shader compilation), then hands ownership to `zy_engine_set_ngram` /
-///   `zy_engine_set_lm` on the serial queue in <0.1 ms, defaulting to
+///   Metal shader compilation), then hands ownership to `zy_engine_set_ngram`
+///   (about 0.05 s) / `zy_engine_set_lm` (about 0.2 s) on the serial queue,
+///   where each indexes the lexicon for the new part, defaulting to
 ///   `ZY_BACKEND_METAL` for Motif-0.1B and `ZY_BACKEND_CPU` for Tone-30M /
 ///   low-memory mode.
 /// - Generation-based cancellation, `waitOrRequestSync` handoff, bounded
@@ -819,7 +825,9 @@ final class EngineClient {
     /// Phase 2 (RFC Section 7.4): load n-gram (`zy_ngram_open`) and LM
     /// (`zy_lm_create`) on a dedicated background loader queue so cold Metal
     /// shader compilation never stalls keystrokes on `queue`, then hand off
-    /// ownership via `zy_engine_set_ngram` / `zy_engine_set_lm` in <0.1 ms.
+    /// ownership via `zy_engine_set_ngram` / `zy_engine_set_lm`. The hand-off
+    /// runs on `queue` and indexes the lexicon for the new part (about 0.05 s
+    /// for the n-gram, 0.2 s for the LM), so a key typed then waits for it.
     private func scheduleDeferredAttachment() {
         guard !deferredAttachScheduled, !isShutDown, let paths = paths else { return }
         deferredAttachScheduled = true
