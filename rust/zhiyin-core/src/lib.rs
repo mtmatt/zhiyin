@@ -1,212 +1,62 @@
-//! Zero-dependency pure-`std` Rust CPU hot-path core for Zhiyin IME.
+//! Native Rust IME engine core for Zhiyin v1.0 (C-ABI).
 //!
-//! Exposes a minimal C-ABI usable from Python (`ctypes`), Swift (macOS
-//! InputMethodKit), C++ (Windows TSF / Linux Fcitx5) with ~150-300 KB footprint:
-//!   1. `zy_lgbm_*`: LightGBM v4 text tree evaluator (A0829 monotonic ranker).
-//!   2. `zy_segmentations`: Exact Dachen Zhuyin syllable segmentation (`zhuyin.py`).
-//!   3. `zy_cjk_copy_spans`: Fast CJK span extraction (2..6 chars) for A0615.
+//! Modules:
+//!   - `tuning`: exact ranking & engine tuning constants (`zhiyin/engine/tuning.py`)
+//!   - `zhuyin`: Dachen layout, syllable normalization, and `segmentations` with `valid_groups`
+//!   - `lgbm`: strict, bounds-checked LightGBM v4 text tree evaluator
+
+pub mod lgbm;
+pub mod tuning;
+pub mod zhuyin;
 
 use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::CStr;
-use std::fs;
 use std::os::raw::c_char;
+use std::panic::AssertUnwindSafe;
 use std::slice;
 
-// ============================================================================
-// 1. A0829 Pure-std LightGBM v4 Text Tree Evaluator
-// ============================================================================
-
-struct Tree {
-    split_feature: Vec<i32>,
-    threshold: Vec<f64>,
-    left_child: Vec<i32>,
-    right_child: Vec<i32>,
-    default_left: Vec<bool>,
-    leaf_value: Vec<f64>,
-}
-
-pub struct LgbmModel {
-    trees: Vec<Tree>,
-    base_bias: f64,
-    num_features: usize,
-}
-
-fn parse_i32_list(s: &str) -> Vec<i32> {
-    s.split_whitespace()
-        .filter_map(|tok| tok.parse::<i32>().ok())
-        .collect()
-}
-
-fn parse_f64_list(s: &str) -> Vec<f64> {
-    s.split_whitespace()
-        .filter_map(|tok| tok.parse::<f64>().ok())
-        .collect()
-}
-
-impl LgbmModel {
-    pub fn from_file(path: &str) -> Result<Self, String> {
-        let content = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        let mut trees = Vec::new();
-        let mut base_bias = 0.0_f64;
-        let mut max_feat: i32 = -1;
-
-        let mut in_tree = false;
-        let mut num_leaves: usize = 1;
-        let mut sf: Vec<i32> = Vec::new();
-        let mut th: Vec<f64> = Vec::new();
-        let mut lc: Vec<i32> = Vec::new();
-        let mut rc: Vec<i32> = Vec::new();
-        let mut dt: Vec<i32> = Vec::new();
-        let mut lv: Vec<f64> = Vec::new();
-
-        let flush = |trees: &mut Vec<Tree>,
-                     base_bias: &mut f64,
-                     num_leaves: usize,
-                     sf: &mut Vec<i32>,
-                     th: &mut Vec<f64>,
-                     lc: &mut Vec<i32>,
-                     rc: &mut Vec<i32>,
-                     dt: &mut Vec<i32>,
-                     lv: &mut Vec<f64>| {
-            if num_leaves <= 1 || sf.is_empty() {
-                if let Some(&v) = lv.first() {
-                    *base_bias += v;
-                }
-            } else {
-                let dl = dt.iter().map(|&x| (x & 2) != 0).collect();
-                trees.push(Tree {
-                    split_feature: std::mem::take(sf),
-                    threshold: std::mem::take(th),
-                    left_child: std::mem::take(lc),
-                    right_child: std::mem::take(rc),
-                    default_left: dl,
-                    leaf_value: std::mem::take(lv),
-                });
-            }
-            sf.clear();
-            th.clear();
-            lc.clear();
-            rc.clear();
-            dt.clear();
-            lv.clear();
-        };
-
-        for raw in content.lines() {
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("max_feature_idx=") {
-                if let Ok(v) = rest.parse::<i32>() {
-                    max_feat = v;
-                }
-            } else if line.starts_with("Tree=") {
-                if in_tree {
-                    flush(
-                        &mut trees, &mut base_bias, num_leaves, &mut sf, &mut th, &mut lc, &mut rc,
-                        &mut dt, &mut lv,
-                    );
-                }
-                in_tree = true;
-                num_leaves = 1;
-            } else if in_tree {
-                if let Some((k, v)) = line.split_once('=') {
-                    match k {
-                        "num_leaves" => num_leaves = v.parse().unwrap_or(1),
-                        "split_feature" => sf = parse_i32_list(v),
-                        "threshold" => th = parse_f64_list(v),
-                        "left_child" => lc = parse_i32_list(v),
-                        "right_child" => rc = parse_i32_list(v),
-                        "decision_type" => dt = parse_i32_list(v),
-                        "leaf_value" => lv = parse_f64_list(v),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if in_tree {
-            flush(
-                &mut trees, &mut base_bias, num_leaves, &mut sf, &mut th, &mut lc, &mut rc,
-                &mut dt, &mut lv,
-            );
-        }
-
-        let num_features = if max_feat >= 0 {
-            (max_feat as usize) + 1
-        } else {
-            0
-        };
-        Ok(Self {
-            trees,
-            base_bias,
-            num_features,
-        })
-    }
-
-    #[inline]
-    pub fn predict_row(&self, row: &[f32]) -> f32 {
-        let mut sum = self.base_bias;
-        for t in &self.trees {
-            let mut node: i32 = 0;
-            while node >= 0 {
-                let idx = node as usize;
-                let feat = t.split_feature[idx] as usize;
-                let val = row[feat] as f64;
-                let go_left = if val.is_nan() {
-                    t.default_left[idx]
-                } else {
-                    val <= t.threshold[idx]
-                };
-                node = if go_left {
-                    t.left_child[idx]
-                } else {
-                    t.right_child[idx]
-                };
-            }
-            let leaf_idx = (!node) as usize;
-            sum += t.leaf_value[leaf_idx];
-        }
-        sum as f32
-    }
-
-    pub fn predict_batch(&self, x: &[f32], n_rows: usize, n_cols: usize, out: &mut [f32]) {
-        for r in 0..n_rows {
-            let row = &x[r * n_cols..(r + 1) * n_cols];
-            out[r] = self.predict_row(row);
-        }
-    }
-}
+pub use lgbm::LgbmModel;
+pub use zhuyin::{category as zhuyin_category, segmentations as segmentations_with_valid};
 
 #[no_mangle]
 pub unsafe extern "C" fn zy_lgbm_load(path_ptr: *const c_char) -> *mut LgbmModel {
-    if path_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(path) = CStr::from_ptr(path_ptr).to_str() else {
-        return std::ptr::null_mut();
-    };
-    match LgbmModel::from_file(path) {
-        Ok(m) => Box::into_raw(Box::new(m)),
-        Err(_) => std::ptr::null_mut(),
-    }
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if path_ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(path) = CStr::from_ptr(path_ptr).to_str() else {
+            return std::ptr::null_mut();
+        };
+        match LgbmModel::from_file(path) {
+            Ok(m) => Box::into_raw(Box::new(m)),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn zy_lgbm_num_trees(model: *const LgbmModel) -> i32 {
-    if model.is_null() {
-        return 0;
-    }
-    (*model).trees.len() as i32
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null() {
+            return 0;
+        }
+        (*model).num_trees() as i32
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn zy_lgbm_num_features(model: *const LgbmModel) -> i32 {
-    if model.is_null() {
-        return 0;
-    }
-    (*model).num_features as i32
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null() {
+            return 0;
+        }
+        (*model).num_features() as i32
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -217,109 +67,36 @@ pub unsafe extern "C" fn zy_lgbm_predict(
     n_cols: i32,
     out_ptr: *mut f32,
 ) -> i32 {
-    if model.is_null() || x_ptr.is_null() || out_ptr.is_null() || n_rows <= 0 || n_cols <= 0 {
-        return -1;
-    }
-    let nr = n_rows as usize;
-    let nc = n_cols as usize;
-    let x = slice::from_raw_parts(x_ptr, nr * nc);
-    let out = slice::from_raw_parts_mut(out_ptr, nr);
-    (*model).predict_batch(x, nr, nc, out);
-    0
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null() || x_ptr.is_null() || out_ptr.is_null() || n_rows <= 0 || n_cols <= 0 {
+            return -1;
+        }
+        let nr = n_rows as usize;
+        let nc = n_cols as usize;
+        let Some(total) = nr.checked_mul(nc) else {
+            return -1;
+        };
+        let x = slice::from_raw_parts(x_ptr, total);
+        let out = slice::from_raw_parts_mut(out_ptr, nr);
+        match (*model).predict_batch(x, nr, nc, out) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-3)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn zy_lgbm_free(model: *mut LgbmModel) {
-    if !model.is_null() {
-        drop(Box::from_raw(model));
-    }
-}
-
-// ============================================================================
-// 2. Exact Zhuyin Syllable Segmentations (bit-for-bit parity with zhuyin.py)
-// ============================================================================
-
-#[inline]
-pub fn zhuyin_category(ch: char) -> u8 {
-    match ch {
-        'ㄅ' | 'ㄆ' | 'ㄇ' | 'ㄈ' | 'ㄉ' | 'ㄊ' | 'ㄋ' | 'ㄌ' | 'ㄍ' | 'ㄎ' | 'ㄏ'
-        | 'ㄐ' | 'ㄑ' | 'ㄒ' | 'ㄓ' | 'ㄔ' | 'ㄕ' | 'ㄖ' | 'ㄗ' | 'ㄘ' | 'ㄙ' => 0,
-        'ㄧ' | 'ㄨ' | 'ㄩ' => 1,
-        'ˊ' | 'ˇ' | 'ˋ' | '˙' | 'ˉ' => 3,
-        _ => 2,
-    }
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if !model.is_null() {
+            drop(Box::from_raw(model));
+        }
+    }));
 }
 
 pub fn segmentations(symbols: &[char], limit: usize) -> Vec<(Vec<String>, i32)> {
-    let mut out: Vec<(Vec<String>, i32)> = Vec::new();
-    if symbols.is_empty() {
-        out.push((Vec::new(), 0));
-        return out;
-    }
-    if zhuyin_category(symbols[0]) == 3 {
-        return out;
-    }
-    for w in symbols.windows(2) {
-        if zhuyin_category(w[0]) == 3 && zhuyin_category(w[1]) == 3 {
-            return out;
-        }
-    }
-    let spelled_out = symbols.iter().any(|&c| zhuyin_category(c) == 3);
-
-    fn walk(
-        symbols: &[char],
-        i: usize,
-        groups: &mut Vec<String>,
-        cost: i32,
-        spelled_out: bool,
-        limit: usize,
-        out: &mut Vec<(Vec<String>, i32)>,
-    ) {
-        if out.len() >= limit {
-            return;
-        }
-        if i == symbols.len() {
-            out.push((groups.clone(), cost));
-            return;
-        }
-        let sym = symbols[i];
-        let cat = zhuyin_category(sym);
-        let can_join = groups
-            .last()
-            .and_then(|g| g.chars().last())
-            .map(|last| cat > zhuyin_category(last))
-            .unwrap_or(false);
-        if can_join {
-            if let Some(last_g) = groups.last_mut() {
-                last_g.push(sym);
-            }
-            walk(symbols, i + 1, groups, cost, spelled_out, limit, out);
-            if let Some(last_g) = groups.last_mut() {
-                last_g.pop();
-            }
-        }
-        if cat != 3 {
-            let mut s = String::with_capacity(4);
-            s.push(sym);
-            groups.push(s);
-            let add_cost = if can_join && spelled_out { 1 } else { 0 };
-            walk(
-                symbols,
-                i + 1,
-                groups,
-                cost + add_cost,
-                spelled_out,
-                limit,
-                out,
-            );
-            groups.pop();
-        }
-    }
-
-    let mut cur = Vec::with_capacity(symbols.len());
-    walk(symbols, 0, &mut cur, 0, spelled_out, limit, &mut out);
-    out.sort_by_key(|(g, cost)| (*cost, g.len()));
-    out
+    zhuyin::segmentations(symbols, limit, None)
 }
 
 /// Serialize segmentations into caller-provided UTF-8 buffer:
@@ -332,32 +109,35 @@ pub unsafe extern "C" fn zy_segmentations(
     out_buf: *mut u8,
     out_cap: i32,
 ) -> i32 {
-    if symbols_utf8.is_null() || out_buf.is_null() || out_cap <= 0 || limit <= 0 {
-        return -1;
-    }
-    let Ok(s) = CStr::from_ptr(symbols_utf8).to_str() else {
-        return -1;
-    };
-    let chars: Vec<char> = s.chars().collect();
-    let segs = segmentations(&chars, limit as usize);
-    let mut text = String::with_capacity(segs.len() * 24);
-    for (groups, cost) in &segs {
-        text.push_str(&cost.to_string());
-        text.push('\t');
-        for (idx, g) in groups.iter().enumerate() {
-            if idx > 0 {
-                text.push('\x1f');
-            }
-            text.push_str(g);
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if symbols_utf8.is_null() || out_buf.is_null() || out_cap <= 0 || limit <= 0 {
+            return -1;
         }
-        text.push('\n');
-    }
-    let bytes = text.as_bytes();
-    if bytes.len() > out_cap as usize {
-        return -(bytes.len() as i32);
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
-    bytes.len() as i32
+        let Ok(s) = CStr::from_ptr(symbols_utf8).to_str() else {
+            return -1;
+        };
+        let chars: Vec<char> = s.chars().collect();
+        let segs = zhuyin::segmentations(&chars, limit as usize, None);
+        let mut text = String::with_capacity(segs.len() * 24);
+        for (groups, cost) in &segs {
+            text.push_str(&cost.to_string());
+            text.push('\t');
+            for (idx, g) in groups.iter().enumerate() {
+                if idx > 0 {
+                    text.push('\x1f');
+                }
+                text.push_str(g);
+            }
+            text.push('\n');
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() > out_cap as usize {
+            return -(bytes.len() as i32);
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+        bytes.len() as i32
+    }))
+    .unwrap_or(-1)
 }
 
 // ============================================================================

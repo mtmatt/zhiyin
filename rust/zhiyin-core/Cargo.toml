@@ -1,19 +1,15 @@
 [package]
 name = "zhiyin-core"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2021"
-description = "Zero-dependency pure-std Rust CPU hot-path core for Zhiyin IME (C-ABI)"
+description = "Native Rust IME engine core for Zhiyin v1.0 (zero Python, C-ABI)"
 
 [lib]
 name = "zhiyin_core"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-# Intentionally ZERO external crates to keep binary size ~150-300 KB and build < 1s.
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zhiyin-lm = { path = "../zhiyin-lm" }
