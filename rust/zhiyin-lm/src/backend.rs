@@ -165,11 +165,11 @@ impl Drop for LlamaBackend {
 
 impl LlamaBackend {
     pub fn open(cfg: BackendConfig) -> Result<Self, String> {
-        // Prevent ggml-metal initialization in CPU-only mode so clean mmap processes
-        // never incur the ~40-70 MiB Metal driver residency footprint.
-        if cfg.mode == BackendMode::Cpu && std::env::var_os("GGML_METAL_DEVICES").is_none() {
-            std::env::set_var("GGML_METAL_DEVICES", "none");
-        }
+        // NOTE: Never call `std::env::set_var` here (multi-threaded POSIX `environ`
+        // data race in a single-process IME, and would poison subsequent Metal loads).
+        // CPU-only confinement is handled strictly via `mparams` (`n_gpu_layers = 0`,
+        // `use_extra_bufts = false`, empty `devices` list) and `cparams` (`offload_kqv = false`,
+        // `op_offload = false`), and CPU-only builds omit `libggml-metal.a` completely.
 
         let api = LlamaApi::load(cfg.llama_lib_path.as_deref())?;
 

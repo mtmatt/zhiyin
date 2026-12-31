@@ -237,17 +237,18 @@ pub fn strip_trailing_space_delimiter(
         while n >= 2 && symbols[n - 1] == TONE1 && category(symbols[n - 2]) == 3 {
             n -= 1;
         }
+        let out_syms = symbols[..n].to_vec();
+        let out_raw = raw_keys.map(|rk| {
+            let chars: Vec<char> = rk.chars().collect();
+            if chars.len() >= n {
+                chars[..n].iter().collect()
+            } else {
+                rk.to_string()
+            }
+        });
+        return (out_syms, out_raw);
     }
-    let out_syms = symbols[..n].to_vec();
-    let out_raw = raw_keys.map(|rk| {
-        let chars: Vec<char> = rk.chars().collect();
-        if chars.len() >= n {
-            chars[..n].iter().collect()
-        } else {
-            rk.to_string()
-        }
-    });
-    (out_syms, out_raw)
+    (symbols.to_vec(), raw_keys.map(|rk| rk.to_string()))
 }
 
 /// Build the set of legal toneless syllable subsequences from a collection of normalized syllables.
@@ -257,6 +258,9 @@ pub fn build_valid_groups<'a>(syllables: impl IntoIterator<Item = &'a str>) -> H
     for syl in syllables {
         let body: Vec<char> = strip_tone(syl).chars().collect();
         let n = body.len();
+        if n == 0 || n > 4 {
+            continue;
+        }
         for mask in 1usize..(1usize << n) {
             let mut s = String::new();
             for (i, &c) in body.iter().enumerate() {

@@ -131,6 +131,9 @@ impl LgbmModel {
                         }
                     }
                 }
+                if dt.iter().any(|&x| (x & 1) != 0) {
+                    return Err("categorical LightGBM splits are not supported".to_string());
+                }
                 let dl = dt.iter().map(|&x| (x & 2) != 0).collect();
                 trees.push(Tree {
                     split_feature,
@@ -161,6 +164,22 @@ impl LgbmModel {
                     .map_err(|e| format!("invalid max_feature_idx={rest:?}: {e}"))?;
                 if v > max_feat {
                     max_feat = v;
+                }
+            } else if line == "end of trees" {
+                if in_tree {
+                    flush(
+                        &mut trees,
+                        &mut base_bias,
+                        &mut max_feat,
+                        num_leaves,
+                        &mut sf,
+                        &mut th,
+                        &mut lc,
+                        &mut rc,
+                        &mut dt,
+                        &mut lv,
+                    )?;
+                    in_tree = false;
                 }
             } else if line.starts_with("Tree=") {
                 saw_tree = true;
@@ -194,6 +213,9 @@ impl LgbmModel {
                         "right_child" => rc = parse_i32_list(v, "right_child")?,
                         "decision_type" => dt = parse_i32_list(v, "decision_type")?,
                         "leaf_value" => lv = parse_f64_list(v, "leaf_value")?,
+                        "is_linear" if v != "0" => {
+                            return Err(format!("linear LightGBM trees are not supported: {v:?}"));
+                        }
                         _ => {}
                     }
                 }

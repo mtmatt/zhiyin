@@ -474,17 +474,26 @@ pub fn atomic_write_json(
     data: &Value,
     private_mode: bool,
 ) -> Result<(), PersonalError> {
-    if let Some(parent) = path.parent() {
+    let target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = tmp_path_for(path);
+    let tmp = tmp_path_for(&target);
+    let _ = fs::remove_file(&tmp);
     let payload = serde_json::to_string(data)?;
 
     let mut file = {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         if private_mode {
             opts.mode(0o600);
@@ -500,14 +509,18 @@ pub fn atomic_write_json(
     file.sync_all()?;
     drop(file);
 
-    fs::rename(&tmp, path)?;
+    fs::rename(&tmp, &target)?;
     Ok(())
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.json");
+    let pid = std::process::id();
+    parent.join(format!(".{name}.tmp.{pid}"))
 }
 
 /// Exact port of `config.adopt_old_support()`.
@@ -564,12 +577,20 @@ pub fn fetch_from_icloud_with_timeout(path: &Path, wait: bool, max_wait: Duratio
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("brctl")
+        if let Ok(mut child) = Command::new("brctl")
             .arg("download")
             .arg(path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            // Reap `brctl` off-thread so the long-lived IME process never leaks `<defunct>` zombies.
+            let _ = thread::Builder::new()
+                .name("zy-brctl-reap".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
         if !wait {
             return false;
         }
@@ -899,7 +920,7 @@ pub fn resolve_storage(
         }),
         Some(shared) => {
             let ident = machine_id_in(support)?;
-            let shared_path = PathBuf::from(&shared);
+            let shared_path = expand_tilde(&shared);
             Ok(Storage {
                 path: shared_path.join(format!("model-{ident}.json")),
                 shared_dir: Some(shared_path),
@@ -1201,7 +1222,19 @@ pub fn is_printable_word(word: &str) -> bool {
             if c.is_whitespace() && c != ' ' {
                 return false;
             }
-            true
+            let cp = c as u32;
+            // Reject Unicode Format (Cf) and Private Use (Co) characters, matching Python str.isprintable().
+            let is_format = cp == 0x00AD
+                || (0x0600..=0x0605).contains(&cp)
+                || cp == 0x180E
+                || (0x200B..=0x200F).contains(&cp)
+                || (0x202A..=0x202E).contains(&cp)
+                || (0x2060..=0x206F).contains(&cp)
+                || cp == 0xFEFF
+                || (0xFFF9..=0xFFFB).contains(&cp)
+                || (0xE0000..=0xE007F).contains(&cp);
+            let is_pua = (0xE000..=0xF8FF).contains(&cp) || (0xF0000..=0x10FFFF).contains(&cp);
+            !is_format && !is_pua
         })
 }
 
@@ -2686,6 +2719,9 @@ impl PersonalModel {
     /// Returns `Err(PersonalError::CorruptFileProtected)` without touching disk
     /// if the model was loaded from a corrupt file.
     pub fn save(&mut self) -> Result<bool, PersonalError> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(false);
+        }
         let snapshot = self.snapshot_for_save()?;
         let scan = Self::write_and_scan(&snapshot, false)?;
         Ok(self.apply_others(scan))

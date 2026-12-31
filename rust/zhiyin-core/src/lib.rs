@@ -84,6 +84,14 @@ pub unsafe extern "C" fn zy_lgbm_predict(
         let Some(total) = nr.checked_mul(nc) else {
             return -1;
         };
+        // Guard against Rust `&`/`&mut` aliasing UB if caller passes overlapping input/output buffers.
+        let x_start = x_ptr as usize;
+        let x_end = x_start.saturating_add(total.saturating_mul(std::mem::size_of::<f32>()));
+        let out_start = out_ptr as usize;
+        let out_end = out_start.saturating_add(nr.saturating_mul(std::mem::size_of::<f32>()));
+        if x_start < out_end && out_start < x_end {
+            return -1;
+        }
         let x = slice::from_raw_parts(x_ptr, total);
         let out = slice::from_raw_parts_mut(out_ptr, nr);
         match (*model).predict_batch(x, nr, nc, out) {
@@ -140,7 +148,7 @@ pub unsafe extern "C" fn zy_segmentations(
         }
         let bytes = text.as_bytes();
         if bytes.len() > out_cap as usize {
-            return -(bytes.len() as i32);
+            return i32::try_from(bytes.len()).map(|n| -n).unwrap_or(-1);
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
         bytes.len() as i32

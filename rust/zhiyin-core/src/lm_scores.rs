@@ -361,20 +361,33 @@ impl LmScores {
                         }
                     }
                 }
-                let _ = lm.eval_prefixes(&prefs, EvalBase::Current);
-                for (w, s) in &cur_ids {
-                    let start = s.len().saturating_sub(tail_len);
-                    let mut sum = 0.0;
-                    for d in start..s.len() {
-                        if d == 0 {
-                            if let Some(lp0) = lm.last_lp() {
-                                sum += (lp0[s[0] as usize] as f64) - lm.space_logz();
+                if lm.eval_prefixes(&prefs, EvalBase::Current).is_ok() {
+                    for (w, s) in &cur_ids {
+                        let start = s.len().saturating_sub(tail_len);
+                        let mut sum = 0.0;
+                        let mut ok = true;
+                        for d in start..s.len() {
+                            let step_lp = if d == 0 {
+                                lm.last_lp()
+                                    .and_then(|a| a.get(s[0] as usize))
+                                    .map(|&v| (v as f64) - lm.space_logz())
+                            } else {
+                                lm.prefix_lp_get(&s[..d], EvalBase::Current)
+                                    .and_then(|dist| dist.get(s[d] as usize))
+                                    .map(|&v| v as f64)
+                            };
+                            match step_lp {
+                                Some(v) => sum += v,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
                             }
-                        } else if let Some(dist) = lm.prefix_lp_get(&s[..d], EvalBase::Current) {
-                            sum += dist[s[d] as usize] as f64;
+                        }
+                        if ok {
+                            self.right.insert((w.clone(), right.to_string()), sum);
                         }
                     }
-                    self.right.insert((w.clone(), right.to_string()), sum);
                 }
             }
             if !prev_ids.is_empty() {
@@ -391,20 +404,33 @@ impl LmScores {
                         }
                     }
                 }
-                let _ = lm.eval_prefixes(&prefs, EvalBase::Prev);
-                for (w, s) in &prev_ids {
-                    let start = s.len().saturating_sub(tail_len);
-                    let mut sum = 0.0;
-                    for d in start..s.len() {
-                        if d == 0 {
-                            if let Some(lp0) = lm.prev_last_lp() {
-                                sum += lp0[s[0] as usize] as f64;
+                if lm.eval_prefixes(&prefs, EvalBase::Prev).is_ok() {
+                    for (w, s) in &prev_ids {
+                        let start = s.len().saturating_sub(tail_len);
+                        let mut sum = 0.0;
+                        let mut ok = true;
+                        for d in start..s.len() {
+                            let step_lp = if d == 0 {
+                                lm.prev_last_lp()
+                                    .and_then(|a| a.get(s[0] as usize))
+                                    .map(|&v| v as f64)
+                            } else {
+                                lm.prefix_lp_get(&s[..d], EvalBase::Prev)
+                                    .and_then(|dist| dist.get(s[d] as usize))
+                                    .map(|&v| v as f64)
+                            };
+                            match step_lp {
+                                Some(v) => sum += v,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
                             }
-                        } else if let Some(dist) = lm.prefix_lp_get(&s[..d], EvalBase::Prev) {
-                            sum += dist[s[d] as usize] as f64;
+                        }
+                        if ok {
+                            self.right.insert((w.clone(), right.to_string()), sum);
                         }
                     }
-                    self.right.insert((w.clone(), right.to_string()), sum);
                 }
             }
         } else if !new_words.is_empty() {
@@ -467,18 +493,24 @@ impl LmScores {
                         seqs.push(s.clone());
                     }
                 }
-                if !seqs.is_empty() {
-                    let _ = lm.eval_prefixes(&seqs, EvalBase::Current);
-                }
-                for (w, seq) in &cur_ids {
-                    let v = if seq.is_empty() {
-                        lm.last_lp().map(|a| a[cid as usize] as f64).unwrap_or(0.0)
-                    } else {
-                        lm.prefix_lp_get(seq, EvalBase::Current)
-                            .map(|a| a[cid as usize] as f64)
-                            .unwrap_or(0.0)
-                    };
-                    self.commit.insert(w.clone(), v);
+                let eval_ok = if !seqs.is_empty() {
+                    lm.eval_prefixes(&seqs, EvalBase::Current).is_ok()
+                } else {
+                    true
+                };
+                if eval_ok {
+                    for (w, seq) in &cur_ids {
+                        let v = if seq.is_empty() {
+                            lm.last_lp().and_then(|a| a.get(cid as usize)).copied()
+                        } else {
+                            lm.prefix_lp_get(seq, EvalBase::Current)
+                                .and_then(|a| a.get(cid as usize))
+                                .copied()
+                        };
+                        if let Some(val) = v {
+                            self.commit.insert(w.clone(), val as f64);
+                        }
+                    }
                 }
             }
             if !prev_ids.is_empty() {
@@ -489,20 +521,26 @@ impl LmScores {
                         seqs.push(s.clone());
                     }
                 }
-                if !seqs.is_empty() {
-                    let _ = lm.eval_prefixes(&seqs, EvalBase::Prev);
-                }
-                for (w, seq) in &prev_ids {
-                    let v = if seq.is_empty() {
-                        lm.prev_last_lp()
-                            .map(|a| a[cid as usize] as f64)
-                            .unwrap_or(0.0)
-                    } else {
-                        lm.prefix_lp_get(seq, EvalBase::Prev)
-                            .map(|a| a[cid as usize] as f64)
-                            .unwrap_or(0.0)
-                    };
-                    self.commit.insert(w.clone(), v);
+                let eval_ok = if !seqs.is_empty() {
+                    lm.eval_prefixes(&seqs, EvalBase::Prev).is_ok()
+                } else {
+                    true
+                };
+                if eval_ok {
+                    for (w, seq) in &prev_ids {
+                        let v = if seq.is_empty() {
+                            lm.prev_last_lp()
+                                .and_then(|a| a.get(cid as usize))
+                                .copied()
+                        } else {
+                            lm.prefix_lp_get(seq, EvalBase::Prev)
+                                .and_then(|a| a.get(cid as usize))
+                                .copied()
+                        };
+                        if let Some(val) = v {
+                            self.commit.insert(w.clone(), val as f64);
+                        }
+                    }
                 }
             }
         } else if !new_words.is_empty() {
