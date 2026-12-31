@@ -46,10 +46,11 @@ def _find_data_dir() -> Path | None:
 
 def _find_rust_lib() -> Path | None:
     ext = "dylib" if sys.platform == "darwin" else "so"
-    for profile in ("release", "debug"):
-        p = ROOT / "rust" / "zhiyin-lm" / "target" / profile / f"libzhiyin_lm.{ext}"
-        if p.is_file():
-            return p
+    for base in (ROOT / "rust" / "target", ROOT / "rust" / "zhiyin-lm" / "target"):
+        for profile in ("release", "debug"):
+            p = base / profile / f"libzhiyin_lm.{ext}"
+            if p.is_file():
+                return p
     return None
 
 
@@ -339,22 +340,71 @@ class TestNativePleExporterSynthetic(unittest.TestCase):
                 cdll.zy_ple_free(ev)
 
 
+def _find_native_models_dir(data_dir: Path | None) -> Path | None:
+    env = os.environ.get("ZHIYIN_NATIVE_MODELS")
+    if env:
+        p = Path(env)
+        if p.is_dir():
+            return p
+    for cand in (
+        ROOT / "build" / "native_models",
+        data_dir.parent / "build" / "native_models" if data_dir else None,
+    ):
+        if cand is not None and cand.is_dir():
+            return cand
+    return None
+
+
+def _first_existing(*paths: Path | None) -> Path | None:
+    for p in paths:
+        if p is not None and p.is_file():
+            return p
+    return None
+
+
 _DATA_DIR = _find_data_dir()
-_TONE_TOK = (
-    _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-mlx-8bit" / "tokenizer.json"
-    if _DATA_DIR
-    else None
+_NATIVE_DIR = _find_native_models_dir(_DATA_DIR)
+_TONE_TOK = _first_existing(
+    _NATIVE_DIR / "tone-30m-tokenizer.json" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-mlx-8bit" / "tokenizer.json" if _DATA_DIR else None,
 )
-_TONE_GGUF = _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-q8_0.gguf" if _DATA_DIR else None
-_TONE_NPZ = _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-q8_0.ple_layer0.npz" if _DATA_DIR else None
-_MOTIF_GGUF = _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b-q8_0.gguf" if _DATA_DIR else None
-_MOTIF_NPZ = _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b-q8_0.ple_layer0.npz" if _DATA_DIR else None
+_MOTIF_TOK = _first_existing(
+    _NATIVE_DIR / "motif-0.1b-tokenizer.json" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b-mlx-8bit" / "tokenizer.json" if _DATA_DIR else None,
+    _TONE_TOK,
+)
+_TONE_GGUF = _first_existing(
+    _NATIVE_DIR / "tone-30m-q8_0.gguf" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-q8_0.gguf" if _DATA_DIR else None,
+)
+_TONE_NPZ = _first_existing(
+    _NATIVE_DIR / "tone-30m-q8_0.ple_layer0.npz" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-q8_0.ple_layer0.npz" if _DATA_DIR else None,
+)
+_TONE_ZYPLE = _first_existing(
+    _NATIVE_DIR / "tone-30m.zyple" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-tone-30m.zyple" if _DATA_DIR else None,
+)
+_MOTIF_GGUF = _first_existing(
+    _NATIVE_DIR / "motif-0.1b-q8_0.gguf" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b-q8_0.gguf" if _DATA_DIR else None,
+)
+_MOTIF_NPZ = _first_existing(
+    _NATIVE_DIR / "motif-0.1b-q8_0.ple_layer0.npz" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b-q8_0.ple_layer0.npz" if _DATA_DIR else None,
+)
+_MOTIF_ZYPLE = _first_existing(
+    _NATIVE_DIR / "motif-0.1b.zyple" if _NATIVE_DIR else None,
+    _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b.zyple" if _DATA_DIR else None,
+)
 
 
 def _has_real_models() -> bool:
     return bool(
         _TONE_TOK
         and _TONE_TOK.is_file()
+        and _MOTIF_TOK
+        and _MOTIF_TOK.is_file()
         and _TONE_GGUF
         and _TONE_GGUF.is_file()
         and _TONE_NPZ
@@ -408,7 +458,9 @@ class TestNativeTokenizerParity(unittest.TestCase):
         print(f"[PASS] Tokenizer parity: {len(sentences)}/{len(sentences)} exact matches (100.00%)")
 
 
-@unittest.skipUnless(_has_real_models(), "Zhiyin-2.1 models absent (set ZHIYIN_DATA)")
+@unittest.skipUnless(
+    _has_real_models(), "Zhiyin-2.1 models absent (set ZHIYIN_NATIVE_MODELS or ZHIYIN_DATA)"
+)
 class TestNativeLmParityRealModels(unittest.TestCase):
     """Real-model parity for Layer-0 PLE embeddings, tree-attention log-probs, and BPE_TOKEN_HEALING."""
 
@@ -418,10 +470,16 @@ class TestNativeLmParityRealModels(unittest.TestCase):
         cls.llama_lib = _find_llama_lib()
         cls.tmpdir = tempfile.TemporaryDirectory()
         tmp = Path(cls.tmpdir.name)
-        cls.tone_zyple = tmp / "tone.zyple"
-        cls.motif_zyple = tmp / "motif.zyple"
-        export_ple_native(_TONE_NPZ, cls.tone_zyple)
-        export_ple_native(_MOTIF_NPZ, cls.motif_zyple)
+        cls.tone_zyple = (
+            _TONE_ZYPLE if (_TONE_ZYPLE and _TONE_ZYPLE.is_file()) else (tmp / "tone.zyple")
+        )
+        cls.motif_zyple = (
+            _MOTIF_ZYPLE if (_MOTIF_ZYPLE and _MOTIF_ZYPLE.is_file()) else (tmp / "motif.zyple")
+        )
+        if not cls.tone_zyple.is_file():
+            export_ple_native(_TONE_NPZ, cls.tone_zyple)
+        if not cls.motif_zyple.is_file():
+            export_ple_native(_MOTIF_NPZ, cls.motif_zyple)
 
     @classmethod
     def tearDownClass(cls):
@@ -479,7 +537,9 @@ class TestNativeLmParityRealModels(unittest.TestCase):
         self._check_ple_embedding_parity("Tone-30M", _TONE_GGUF, _TONE_NPZ, self.tone_zyple)
         self._check_ple_embedding_parity("Motif-0.1B", _MOTIF_GGUF, _MOTIF_NPZ, self.motif_zyple)
 
-    def _check_tree_and_healing_parity(self, label: str, gguf_path: Path, zyple_path: Path):
+    def _check_tree_and_healing_parity(
+        self, label: str, gguf_path: Path, zyple_path: Path, tok_path: Path
+    ):
         import llama_lm
 
         # Compare default Metal backend (unmodified llama_lm.py gpu_layers=-1 vs Rust BackendMode::Metal)
@@ -488,7 +548,7 @@ class TestNativeLmParityRealModels(unittest.TestCase):
         rs_lm = self.cdll.zy_lm_open(
             str(gguf_path).encode(),
             str(zyple_path).encode(),
-            str(_TONE_TOK).encode(),
+            str(tok_path).encode(),
             self.llama_lib.encode() if self.llama_lib else None,
             1,  # BackendMode::Metal matching py_lm(gpu_layers=-1)
             512,
@@ -707,10 +767,10 @@ class TestNativeLmParityRealModels(unittest.TestCase):
             py_lm.close()
 
     def test_tree_attention_and_healing_tone_30m(self):
-        self._check_tree_and_healing_parity("Tone-30M", _TONE_GGUF, self.tone_zyple)
+        self._check_tree_and_healing_parity("Tone-30M", _TONE_GGUF, self.tone_zyple, _TONE_TOK)
 
     def test_tree_attention_and_healing_motif_01b(self):
-        self._check_tree_and_healing_parity("Motif-0.1B", _MOTIF_GGUF, self.motif_zyple)
+        self._check_tree_and_healing_parity("Motif-0.1B", _MOTIF_GGUF, self.motif_zyple, _MOTIF_TOK)
 
 
 if __name__ == "__main__":

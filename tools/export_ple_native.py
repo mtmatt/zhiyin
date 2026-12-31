@@ -70,6 +70,12 @@ def _load_ple_source(src: Path) -> dict[str, np.ndarray]:
     if src.is_file() and src.suffix == ".npz":
         z = np.load(src)
         return {k: z[k] for k in z.files}
+    if src.is_dir():
+        if (src / "ple_mmap" / "ple_meta.json").is_file():
+            src = src / "ple_mmap"
+        elif (src / "ple_layer0.npz").is_file():
+            z = np.load(src / "ple_layer0.npz")
+            return {k: z[k] for k in z.files}
     if src.is_dir() and (src / "ple_meta.json").is_file():
         import json
 
@@ -224,7 +230,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="Export Zhiyin-2/2.1 Layer-0 PLE sidecar to interleaved-row ZYPLE001 mmap format."
     )
-    ap.add_argument("--in", dest="in_path", type=Path, required=True, help="Input .ple_layer0.npz or ple_mmap dir")
+    ap.add_argument(
+        "--in",
+        dest="in_path",
+        type=Path,
+        required=True,
+        help="Input .ple_layer0.npz, ple_mmap dir, or MLX model dir",
+    )
     ap.add_argument("--out", dest="out_path", type=Path, required=True, help="Output .zyple binary path")
     args = ap.parse_args()
     info = export_ple_native(args.in_path, args.out_path)
