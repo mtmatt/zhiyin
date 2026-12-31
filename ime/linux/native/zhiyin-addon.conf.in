@@ -1,0 +1,14 @@
+[Addon]
+Name=Zhiyin
+Name[zh_TW]=知音
+Comment=Zhiyin zero-Python native Zhuyin input method
+Comment[zh_TW]=知音：每個字只打第一個注音，依前後文排序（原生引擎）
+Category=InputMethod
+Version=@PROJECT_VERSION@
+Library=zhiyin
+Type=SharedLibrary
+OnDemand=True
+Configurable=False
+
+[Addon/Dependencies]
+0=core

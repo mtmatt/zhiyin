@@ -1,24 +1,26 @@
-﻿# Assembles the standalone Windows x64 release archive of 知音 (Zhiyin):
+﻿# Assembles the standalone zero-Python Windows x64 native release archive of 知音 (Zhiyin):
 #   build\dist\Zhiyin-<VERSION>-windows-x64.zip
 #   build\dist\Zhiyin-<VERSION>-windows-x64.zip.sha256
 #
 # Layout inside Zhiyin-<VERSION>-windows-x64\:
-#   python\                     CPython 3.12 (python-build-standalone) + llama-cpp-python
-#   engine\zhiyin\              engine\, lm.py, llama_lm.py, collision_stats.py,
-#                               char_ngram.py, platforms.py
-#   engine\ime\                 server.py, sync.py, settings.py,
-#                               windows\pime\{zhiyin_pime.py,ime.json,zhiyin.ico}
-#   engine\BUNDLED              marks a bundled run (user data -> %LOCALAPPDATA%\Zhiyin)
-#   data\                       McBopomofo lexicon, PTT n-gram table, Qwen3-0.6B GGUF
-#   install.bat / install.ps1   double-click installer (installs to C:\Program Files\Zhiyin)
+#   bin\zhiyin_tsf.dll          Native C++ Windows TSF COM text service (zero Python, zero PIME)
+#   bin\zhiyin_core.dll         Native Rust engine C-ABI library
+#   bin\zhiyin.ico              Input method profile icon
+#   BUNDLED                     Marks a bundled run (user data -> %LOCALAPPDATA%\Zhiyin)
+#   packs\                      Optional domain packs (acg, medical, taiwan_local)
+#   data\                       Native mmap data (ZYLX0001 / ZYNG0001 when present,
+#                               lexicon fallback files), GGUF, ZYPLE001, v03 ranker
+#   install.bat / install.ps1   Double-click installer (C:\Program Files\Zhiyin + regsvr32)
 #   uninstall.bat / uninstall.ps1
 #   LICENSE, THIRD_PARTY_NOTICES.md
 #
+# Zero Python, zero PIME, and zero background daemon are bundled or required at runtime.
+#
 # Usage:
-#   pwsh -File release\build_windows.ps1 [-Version 0.1.10] [-WheelDir C:\wheels]
+#   pwsh -File release\build_windows.ps1 [-Version 1.0.0] [-StaticLlamaDir C:\llama-static]
 param(
     [string]$Version = "",
-    [string]$WheelDir = ""
+    [string]$StaticLlamaDir = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -32,152 +34,153 @@ if ($Version -notmatch '^[0-9]+(\.[0-9]+){1,2}$') {
 }
 
 $Dist = Join-Path $Root "build\dist"
-$Cache = Join-Path $Root "build\cache"
 $StageName = "Zhiyin-$Version-windows-x64"
 $Stage = Join-Path $Dist $StageName
 $ZipPath = Join-Path $Dist "$StageName.zip"
 
-# CPython 3.12.16 from python-build-standalone (matches release/build_app.sh).
-$PythonUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
-$PythonSha256 = "82436afd216d3c0b6475bca0a89303805e1f06078403daee00704f702759c7d8"
-$GgufName = "zhiyin-2.1-motif-0.1b-q8_0.gguf"
-$PleName = ($GgufName -replace '\.gguf$', '.ple_layer0.npz')
+$GgufName = if ($env:GGUF_NAME) { $env:GGUF_NAME } else { "zhiyin-2.1-motif-0.1b-q8_0.gguf" }
+$ZypleName = if ($env:ZYPLE_NAME) { $env:ZYPLE_NAME } else { ($GgufName -replace '\.gguf$', '.ple_layer0.zyple') }
 
-$DataFiles = @(
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "cargo (Rust toolchain) is required to build zhiyin-core"
+}
+if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+    throw "cmake is required to build ime\windows\native\zhiyin_tsf.dll"
+}
+
+# --- Validate runtime data -------------------------------------------------
+if (-not (Test-Path (Join-Path $Root "data\models\$GgufName"))) {
+    throw "data\models\$GgufName is missing: export it with tools/export_zhiyin2_gguf.py"
+}
+if (-not (Test-Path (Join-Path $Root "data\models\$ZypleName"))) {
+    throw "data\models\$ZypleName (ZYPLE001) is missing: export it with tools/export_ple_native.py"
+}
+if (-not (Test-Path (Join-Path $Root "data\models\v03\a0829_monotone_lgbm.txt"))) {
+    throw "data\models\v03\a0829_monotone_lgbm.txt is missing"
+}
+
+$HasZylx = Test-Path (Join-Path $Root "data\lexicon.zylx")
+$TextLexiconFiles = @(
     "mcbopomofo\BPMFBase.txt",
     "mcbopomofo\BPMFMappings.txt",
     "mcbopomofo\phrase.occ",
     "corpora\ptt\lexicon.txt",
     "corpora\ptt\counts.occ",
-    "corpora\ptt\char3.pkl",
     "corpora\domain\lexicon.txt",
-    "corpora\domain\counts.occ",
-    "models\v03\a0829_monotone_lgbm.txt",
-    "models\v03\a0572_dirichlet_channel.npz"
+    "corpora\domain\counts.occ"
 )
-foreach ($f in $DataFiles) {
-    if (-not (Test-Path (Join-Path $Root "data\$f"))) {
-        throw "data\$f is missing: run tools/fetch_data.sh"
+if (-not $HasZylx) {
+    foreach ($f in $TextLexiconFiles) {
+        if (-not (Test-Path (Join-Path $Root "data\$f"))) {
+            throw "data\lexicon.zylx not found and fallback data\$f is missing"
+        }
     }
 }
-if (-not (Test-Path (Join-Path $Root "data\mcbopomofo\LICENSE.txt"))) {
-    throw "data\mcbopomofo\LICENSE.txt is missing"
-}
-if (-not (Test-Path (Join-Path $Root "data\models\$GgufName"))) {
-    throw "data\models\$GgufName is missing"
-}
 
-Write-Output "== 知音 $Version for Windows x64 -> $ZipPath"
-New-Item -ItemType Directory -Force -Path $Dist, $Cache | Out-Null
+Write-Output "== 知音 $Version (Native v1.0, zero Python) for Windows x64 -> $ZipPath"
+New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 if (Test-Path "$ZipPath.sha256") { Remove-Item -Force "$ZipPath.sha256" }
-New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+New-Item -ItemType Directory -Force -Path `
+    (Join-Path $Stage "bin"), `
+    (Join-Path $Stage "packs"), `
+    (Join-Path $Stage "data\models\v03") | Out-Null
 
-# --- Python ----------------------------------------------------------------
-$TarballName = "cpython-3.12.16+20261208-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
-$Tarball = Join-Path $Cache $TarballName
-if (-not (Test-Path $Tarball)) {
-    Write-Output "downloading $PythonUrl"
-    Invoke-WebRequest -Uri $PythonUrl -OutFile "$Tarball.part"
-    Move-Item -Force "$Tarball.part" $Tarball
-}
-$ActualHash = (Get-FileHash -Algorithm SHA256 -Path $Tarball).Hash.ToLowerInvariant()
-if ($ActualHash -ne $PythonSha256) {
-    throw "$Tarball SHA-256 mismatch ($ActualHash != $PythonSha256)"
-}
-
-$Work = Join-Path ([System.IO.Path]::GetTempPath()) ("zhiyin-build-" + [System.Guid]::NewGuid().ToString("N"))
+$Work = Join-Path ([System.IO.Path]::GetTempPath()) ("zhiyin-win-build-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
+
 try {
-    tar -xzf $Tarball -C $Work
-    $ExtractedPy = Join-Path $Work "python"
-    if (-not (Test-Path (Join-Path $ExtractedPy "python.exe"))) {
-        throw "the tarball holds no python\python.exe"
+    # --- Build Rust zhiyin-core (zhiyin_core.dll + zhiyin_core.dll.lib) ----
+    Write-Output "== Building rust\zhiyin-core (release)"
+    $CargoArgs = @("build", "--manifest-path", (Join-Path $Root "rust\Cargo.toml"), "--release", "-p", "zhiyin-core")
+    if ($StaticLlamaDir) {
+        $env:ZHIYIN_LLAMA_STATIC_DIR = $StaticLlamaDir
+        $CargoArgs += @("--features", "zhiyin-lm/static-llama")
     }
-    Move-Item $ExtractedPy (Join-Path $Stage "python")
-    $Py = Join-Path $Stage "python\python.exe"
-    $Stdlib = Join-Path $Stage "python\Lib"
-    $Site = Join-Path $Stdlib "site-packages"
+    & cargo @CargoArgs
+    if ($LASTEXITCODE -ne 0) { throw "cargo build zhiyin-core failed" }
 
-    $ReqFile = Join-Path $Here "requirements-llama.txt"
-    if ($WheelDir -and (Test-Path $WheelDir)) {
-        & $Py -I -m pip install --no-cache-dir --find-links $WheelDir -r $ReqFile
+    $RustRelease = Join-Path $Root "rust\target\release"
+    $CoreDll = Join-Path $RustRelease "zhiyin_core.dll"
+    if (-not (Test-Path $CoreDll)) {
+        throw "expected $CoreDll after cargo build"
+    }
+    Copy-Item -Force $CoreDll (Join-Path $Stage "bin\zhiyin_core.dll")
+
+    # --- Build Native C++ Windows TSF DLL (zhiyin_tsf.dll) -----------------
+    Write-Output "== Building ime\windows\native (zhiyin_tsf.dll)"
+    $TsfSrc = Join-Path $Root "ime\windows\native"
+    $TsfBuild = Join-Path $Work "tsf-build"
+    & cmake -S $TsfSrc -B $TsfBuild `
+        -A x64 `
+        "-DZHIYIN_CORE_INCLUDE_DIR=$(Join-Path $Root 'rust\zhiyin-core\include')" `
+        "-DZHIYIN_CORE_LIB_DIR=$RustRelease"
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure for zhiyin_tsf failed" }
+    & cmake --build $TsfBuild --config Release
+    if ($LASTEXITCODE -ne 0) { throw "cmake build for zhiyin_tsf failed" }
+
+    $TsfDll = Get-ChildItem -Path $TsfBuild -Recurse -Filter "zhiyin_tsf.dll" | Select-Object -First 1
+    if (-not $TsfDll) {
+        throw "expected zhiyin_tsf.dll under $TsfBuild"
+    }
+    Copy-Item -Force $TsfDll.FullName (Join-Path $Stage "bin\zhiyin_tsf.dll")
+    Copy-Item -Force (Join-Path $Root "ime\windows\pime\zhiyin.ico") (Join-Path $Stage "bin\zhiyin.ico")
+    Set-Content -Path (Join-Path $Stage "BUNDLED") -Value "Zhiyin $Version" -Encoding UTF8 -NoNewline
+
+    # --- Domain Packs, Native mmap Data, GGUF, ZYPLE001, v03 ---------------
+    foreach ($packDir in (Get-ChildItem -Path (Join-Path $Root "packs") -Directory)) {
+        $dstPack = Join-Path $Stage ("packs\" + $packDir.Name)
+        New-Item -ItemType Directory -Force -Path $dstPack | Out-Null
+        foreach ($pf in @("pack.json", "lexicon.txt", "counts.occ")) {
+            Copy-Item -Force (Join-Path $packDir.FullName $pf) (Join-Path $dstPack $pf)
+        }
+    }
+
+    if ($HasZylx) {
+        Copy-Item -Force (Join-Path $Root "data\lexicon.zylx") (Join-Path $Stage "data\lexicon.zylx")
     } else {
-        & $Py -I -m pip install --no-cache-dir -r $ReqFile
+        foreach ($f in $TextLexiconFiles) {
+            $dst = Join-Path $Stage "data\$f"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+            Copy-Item -Force (Join-Path $Root "data\$f") $dst
+        }
     }
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-    & $Py -I -m pip check
-    if ($LASTEXITCODE -ne 0) { throw "pip check failed" }
 
-    # Prune unneeded stdlib/build files.
-    foreach ($dir in @("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "pydoc_data")) {
-        $p = Join-Path $Stdlib $dir
-        if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+    if (Test-Path (Join-Path $Root "data\corpora\ptt\char3.zyng")) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\corpora\ptt") | Out-Null
+        Copy-Item -Force (Join-Path $Root "data\corpora\ptt\char3.zyng") (Join-Path $Stage "data\corpora\ptt\char3.zyng")
+    } elseif (Test-Path (Join-Path $Root "data\ngram.zyng")) {
+        Copy-Item -Force (Join-Path $Root "data\ngram.zyng") (Join-Path $Stage "data\ngram.zyng")
     }
-    foreach ($p in @(
-        (Join-Path $Site "pip"),
-        (Join-Path $Stage "python\include"),
-        (Join-Path $Stage "python\tcl"),
-        (Join-Path $Stage "python\Scripts")
-    )) {
-        if (Test-Path $p) { Remove-Item -Recurse -Force $p }
-    }
-    Get-ChildItem -Path $Site -Filter "pip-*.dist-info" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-    Get-ChildItem -Path (Join-Path $Stage "python") -Recurse -Include "__pycache__" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-    # The daemon runs as a copy of pythonw.exe named zhiyind.exe, so Task
-    # Manager's Details tab names it instead of showing another pythonw.exe
-    # (the Processes tab shows the file's description, still "Python").
-    Copy-Item -Force (Join-Path $Stage "python\pythonw.exe") (Join-Path $Stage "python\zhiyind.exe")
 
-    # --- Engine ------------------------------------------------------------
-    $Engine = Join-Path $Stage "engine"
-    New-Item -ItemType Directory -Force -Path `
-        (Join-Path $Engine "zhiyin\engine"), `
-        (Join-Path $Engine "ime\windows\pime") | Out-Null
+    Copy-Item -Force (Join-Path $Root "data\models\$GgufName") (Join-Path $Stage "data\models\$GgufName")
+    Copy-Item -Force (Join-Path $Root "data\models\$ZypleName") (Join-Path $Stage "data\models\$ZypleName")
+    if (Test-Path (Join-Path $Root "data\models\tokenizer.json")) {
+        Copy-Item -Force (Join-Path $Root "data\models\tokenizer.json") (Join-Path $Stage "data\models\tokenizer.json")
+    }
+    foreach ($v03f in (Get-ChildItem -Path (Join-Path $Root "data\models\v03") -File)) {
+        Copy-Item -Force $v03f.FullName (Join-Path $Stage ("data\models\v03\" + $v03f.Name))
+    }
 
-    foreach ($f in @("lm.py", "llama_lm.py", "collision_stats.py", "char_ngram.py", "platforms.py")) {
-        Copy-Item (Join-Path $Root "zhiyin\$f") (Join-Path $Engine "zhiyin\$f")
+    # Licenses
+    Copy-Item -Force (Join-Path $Here "MODEL_LICENSE.txt") (Join-Path $Stage "data\models\LICENSE")
+    Copy-Item -Force (Join-Path $Root "LICENSE") (Join-Path $Stage "LICENSE")
+    Copy-Item -Force (Join-Path $Here "THIRD_PARTY_NOTICES.md") (Join-Path $Stage "THIRD_PARTY_NOTICES.md")
+    if (Test-Path (Join-Path $Root "data\mcbopomofo\LICENSE.txt")) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\mcbopomofo") | Out-Null
+        Copy-Item -Force (Join-Path $Root "data\mcbopomofo\LICENSE.txt") (Join-Path $Stage "data\mcbopomofo\LICENSE.txt")
     }
-    Copy-Item (Join-Path $Root "zhiyin\engine\*.py") (Join-Path $Engine "zhiyin\engine")
-    foreach ($f in @("server.py", "sync.py", "settings.py")) {
-        Copy-Item (Join-Path $Root "ime\$f") (Join-Path $Engine "ime\$f")
-    }
-    foreach ($f in @("zhiyin_pime.py", "ime.json", "zhiyin.ico")) {
-        Copy-Item (Join-Path $Root "ime\windows\pime\$f") (Join-Path $Engine "ime\windows\pime\$f")
-    }
-    Set-Content -Path (Join-Path $Engine "BUNDLED") -Value "Zhiyin $Version" -Encoding UTF8 -NoNewline
 
-    & $Py -I -m compileall -q --invalidation-mode unchecked-hash $Engine
-    if ($LASTEXITCODE -ne 0) { throw "engine compileall failed" }
-
-    # --- Data & Licenses ---------------------------------------------------
-    foreach ($f in $DataFiles) {
-        $dst = Join-Path $Stage "data\$f"
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
-        Copy-Item (Join-Path $Root "data\$f") $dst
-    }
-    New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\models") | Out-Null
-    Copy-Item (Join-Path $Root "data\models\$GgufName") (Join-Path $Stage "data\models\$GgufName")
-    if (Test-Path (Join-Path $Root "data\models\$PleName")) {
-        Copy-Item (Join-Path $Root "data\models\$PleName") (Join-Path $Stage "data\models\$PleName")
-    }
-    # The model's license, always from the repository (not a copy in data\).
-    Copy-Item (Join-Path $Here "MODEL_LICENSE.txt") (Join-Path $Stage "data\models\LICENSE")
-    Copy-Item (Join-Path $Root "LICENSE") (Join-Path $Stage "LICENSE")
-    Copy-Item (Join-Path $Here "THIRD_PARTY_NOTICES.md") (Join-Path $Stage "THIRD_PARTY_NOTICES.md")
-    Copy-Item (Join-Path $Root "data\mcbopomofo\LICENSE.txt") (Join-Path $Stage "data\mcbopomofo\LICENSE.txt")
-
-    # --- One-click installer & uninstaller ---------------------------------
+    # --- One-click native TSF installer & uninstaller (zero Python/PIME) ---
     $InstallPs1 = @'
-# Install 知音 (Zhiyin) standalone bundle for Windows (PIME / TSF).
+# Install 知音 (Zhiyin v1.0) native TSF text service for Windows x64 (zero Python).
 # Run via install.bat (double-click) or Administrator PowerShell.
 param(
     [string]$InstallDir = "C:\Program Files\Zhiyin"
 )
 $ErrorActionPreference = "Stop"
 
-# Auto-elevate if not running as Administrator (needed for Program Files & PIME).
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Start-Process powershell -Verb RunAs -ArgumentList @(
@@ -187,67 +190,46 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
-$pimeRoots = @("C:\Program Files (x86)\PIME", "C:\Program Files\PIME")
-$pime = $pimeRoots | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $pime) {
-    Write-Warning "尚未偵測到 PIME 輸入法框架。"
-    Write-Output "請先安裝 PIME：https://github.com/EasyIME/PIME/releases"
-    Write-Output "安裝完 PIME 後再重新執行 install.bat 即可。"
-    Read-Host "按 Enter 結束"
-    exit 1
+
+# Clean up any legacy 0.7.x Python daemon autorun entry or old TSF registration.
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ZhiyinEngine" -ErrorAction SilentlyContinue
+$oldTsf = Join-Path $InstallDir "bin\zhiyin_tsf.dll"
+if (Test-Path $oldTsf) {
+    Start-Process -FilePath "regsvr32.exe" -ArgumentList "/u", "/s", "`"$oldTsf`"" -Wait -NoNewWindow
 }
 
-# Stop an existing daemon cleanly if installed.
-$oldPy = Join-Path $InstallDir "python\python.exe"
-$oldZhiyin = Join-Path $InstallDir "engine\zhiyin"
-if ((Test-Path $oldPy) -and (Test-Path $oldZhiyin)) {
-    & $oldPy -I -B -c "import sys; sys.path.insert(0, sys.argv[1]); import platforms
-try: platforms.request({'op': 'shutdown'}, timeout=2)
-except Exception: pass" $oldZhiyin 2>$null
-    Start-Sleep -Milliseconds 400
-}
-
-Write-Output "== 安裝檔案至 $InstallDir"
+Write-Output "== 安裝原生知音檔案至 $InstallDir"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-foreach ($sub in @("python", "engine", "data")) {
+foreach ($legacy in @("python", "engine")) {
+    $lp = Join-Path $InstallDir $legacy
+    if (Test-Path $lp) { Remove-Item -Recurse -Force $lp }
+}
+foreach ($sub in @("bin", "data", "packs")) {
     $dst = Join-Path $InstallDir $sub
     if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
     Copy-Item -Recurse -Force (Join-Path $src $sub) $dst
 }
-foreach ($f in @("LICENSE", "THIRD_PARTY_NOTICES.md", "uninstall.ps1", "uninstall.bat")) {
+foreach ($f in @("BUNDLED", "LICENSE", "THIRD_PARTY_NOTICES.md", "uninstall.ps1", "uninstall.bat")) {
     Copy-Item -Force (Join-Path $src $f) (Join-Path $InstallDir $f)
 }
 
-Write-Output "== 註冊知音至 PIME ($pime)"
-$pimeDest = Join-Path $pime "python\input_methods\zhiyin"
-New-Item -ItemType Directory -Force -Path $pimeDest | Out-Null
-Copy-Item -Force (Join-Path $InstallDir "engine\ime\windows\pime\ime.json") $pimeDest
-Copy-Item -Force (Join-Path $InstallDir "engine\ime\windows\pime\zhiyin_pime.py") $pimeDest
-Copy-Item -Force (Join-Path $InstallDir "engine\ime\windows\pime\zhiyin.ico") $pimeDest
-[System.IO.File]::WriteAllText((Join-Path $pimeDest "repo_path.txt"), (Join-Path $InstallDir "engine"), (New-Object System.Text.UTF8Encoding($false)))
-foreach ($arch in @("x64", "x86")) {
-    $dll = Join-Path $pime "$arch\PIMETextService.dll"
-    if (Test-Path $dll) {
-        Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$dll`"" -Wait -NoNewWindow
-    }
+Write-Output "== 註冊原生 Windows TSF 輸入法服務 (zhiyin_tsf.dll)"
+$tsfDll = Join-Path $InstallDir "bin\zhiyin_tsf.dll"
+$proc = Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$tsfDll`"" -Wait -PassThru -NoNewWindow
+if ($proc.ExitCode -ne 0) {
+    throw "regsvr32 failed for $tsfDll (exit code $($proc.ExitCode))"
 }
 
-Write-Output "== 設定登入自動啟動並啟動背景排序引擎"
-$zhiyind = Join-Path $InstallDir "python\zhiyind.exe"
-$server = Join-Path $InstallDir "engine\ime\server.py"
-$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-Set-ItemProperty -Path $runKey -Name "ZhiyinEngine" -Value "`"$zhiyind`" -I -B -X utf8 `"$server`" --redirect-output"
-Start-Process -FilePath $zhiyind -ArgumentList "-I", "-B", "-X", "utf8", "`"$server`"", "--redirect-output" -WindowStyle Hidden
-
 Write-Output ""
-Write-Output "安裝完成！請重新啟動 PIME（或重新登入 Windows），再到 Windows 語言設定加入「知音 (Zhiyin)」。"
+Write-Output "安裝完成！（純原生 TSF 零 Python 版本，無需 PIME 或背景服務）"
+Write-Output "請到 Windows 語言設定 → 中文(繁體，台灣) → 鍵盤加入「知音 (Zhiyin)」。"
 Write-Output "如需移除：執行 $InstallDir\uninstall.bat。"
 Read-Host "按 Enter 結束"
 '@
     Set-Content -Path (Join-Path $Stage "install.ps1") -Value $InstallPs1 -Encoding utf8BOM
 
     $UninstallPs1 = @'
-# Uninstall 知音 (Zhiyin) standalone bundle for Windows.
+# Uninstall 知音 (Zhiyin v1.0) native TSF text service for Windows.
 param(
     [string]$InstallDir = "C:\Program Files\Zhiyin",
     [switch]$Purge
@@ -264,21 +246,10 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ZhiyinEngine" -ErrorAction SilentlyContinue
 
-$py = Join-Path $InstallDir "python\python.exe"
-$zhiyin = Join-Path $InstallDir "engine\zhiyin"
-if ((Test-Path $py) -and (Test-Path $zhiyin)) {
-    & $py -I -B -c "import sys; sys.path.insert(0, sys.argv[1]); import platforms
-try: platforms.request({'op': 'shutdown'}, timeout=2)
-except Exception: pass" $zhiyin 2>$null
-    Start-Sleep -Milliseconds 400
-}
-
-foreach ($pime in @("C:\Program Files (x86)\PIME", "C:\Program Files\PIME")) {
-    $pimeDest = Join-Path $pime "python\input_methods\zhiyin"
-    if (Test-Path $pimeDest) {
-        Remove-Item -Recurse -Force $pimeDest
-        Write-Output "已移除 PIME 模組：$pimeDest"
-    }
+$tsfDll = Join-Path $InstallDir "bin\zhiyin_tsf.dll"
+if (Test-Path $tsfDll) {
+    Start-Process -FilePath "regsvr32.exe" -ArgumentList "/u", "/s", "`"$tsfDll`"" -Wait -NoNewWindow
+    Write-Output "已取消註冊 TSF 服務：$tsfDll"
 }
 
 if (Test-Path $InstallDir) {
@@ -300,7 +271,7 @@ Read-Host "按 Enter 結束"
     Set-Content -Path (Join-Path $Stage "install.bat") -Value "@echo off`r`npowershell -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`n" -Encoding ASCII
     Set-Content -Path (Join-Path $Stage "uninstall.bat") -Value "@echo off`r`npowershell -ExecutionPolicy Bypass -File `"%~dp0uninstall.ps1`" %*`r`n" -Encoding ASCII
 
-    # --- Privacy & Smoke Checks --------------------------------------------
+    # --- Privacy & Zero-Python Checks --------------------------------------
     $BadFiles = Get-ChildItem -Path (Join-Path $Stage "data") -Recurse -File | Where-Object {
         $_.Name -like "model*.json" -or $_.Name -like "ime_log*.jsonl" -or $_.Name -eq "messages.jsonl"
     }
@@ -308,40 +279,18 @@ Read-Host "按 Enter 結束"
         throw "Personal files found inside bundle: $($BadFiles.FullName -join ', ')"
     }
 
-    $SmokeLocal = Join-Path $Work "localappdata"
-    New-Item -ItemType Directory -Force -Path $SmokeLocal | Out-Null
-    $OldLocal = $env:LOCALAPPDATA
-    try {
-        $env:LOCALAPPDATA = $SmokeLocal
-        $SmokeCode = @"
-import os, sys
-sys.path.insert(0, r'$Engine\zhiyin')
-import engine, llama_lm, llama_cpp
-assert engine.BUNDLED and os.path.samefile(engine.DATA, r'$Stage\data'), engine.DATA
-assert engine.PERSONAL.startswith(r'$SmokeLocal'), engine.PERSONAL
-assert os.path.isfile(engine.GGUF_MODEL) and os.path.isfile(engine.NGRAM)
-from engine.v03_ranker import PureNumpyLGBM
-assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0829_monotone_lgbm.txt'))
-assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0572_dirichlet_channel.npz'))
-assert PureNumpyLGBM(os.path.join(engine.V03_MODELS, 'a0829_monotone_lgbm.txt')).num_features == 20
-assert hasattr(llama_cpp.llama_context_default_params(), 'kv_unified')
-print('smoke test OK:', engine.DATA, '| llama-cpp-python', llama_cpp.__version__)
-"@
-        & $Py -I -B -X utf8 -c $SmokeCode
-        if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
-        foreach ($f in @("server.py", "sync.py", "settings.py")) {
-            & $Py -I -B -X utf8 (Join-Path $Engine "ime\$f") --help | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "bundled ime\$f failed --help" }
-        }
-    } finally {
-        $env:LOCALAPPDATA = $OldLocal
+    $PythonFiles = Get-ChildItem -Path $Stage -Recurse -File | Where-Object {
+        $_.Extension -in @(".py", ".pyc", ".pyo") -or $_.Name -like "python*.exe" -or $_.Name -like "python*.dll"
+    }
+    if ($PythonFiles) {
+        throw "Python runtime files must NOT be bundled in v1.0: $($PythonFiles.FullName -join ', ')"
     }
 
     # --- Zip Archive -------------------------------------------------------
     Compress-Archive -Path $Stage -DestinationPath $ZipPath -CompressionLevel Optimal
     $ZipHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
     Set-Content -Path "$ZipPath.sha256" -Value "$ZipHash  $(Split-Path -Leaf $ZipPath)" -Encoding ASCII
-    Write-Output "built $ZipPath (SHA-256: $ZipHash)"
+    Write-Output "built $ZipPath (zero Python, SHA-256: $ZipHash)"
 } finally {
     if (Test-Path $Work) { Remove-Item -Recurse -Force $Work }
 }

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+    <name>org.freedesktop.IBus.Zhiyin</name>
+    <description>知音 (Zhiyin Native)</description>
+    <exec>@LIBEXECDIR@/ibus-engine-zhiyin --ibus</exec>
+    <version>@VERSION@</version>
+    <author>zhiyin</author>
+    <license>MIT</license>
+    <homepage>https://github.com/mtmatt/zhiyin</homepage>
+    <textdomain>zhiyin</textdomain>
+    <engines>
+        <engine>
+            <name>zhiyin</name>
+            <language>zh_TW</language>
+            <license>MIT</license>
+            <author>zhiyin</author>
+            <layout>us</layout>
+            <longname>知音</longname>
+            <description>知音：每個字只打第一個注音，依前後文排序（原生引擎）</description>
+            <rank>0</rank>
+            <symbol>知</symbol>
+            <icon>@DATADIR@/zhiyin.png</icon>
+        </engine>
+    </engines>
+</component>

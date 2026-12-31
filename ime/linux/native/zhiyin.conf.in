@@ -1,0 +1,8 @@
+[InputMethod]
+Name=Zhiyin
+Name[zh_TW]=知音
+Icon=zhiyin
+Label=知
+LangCode=zh_TW
+Addon=zhiyin
+Configurable=False
