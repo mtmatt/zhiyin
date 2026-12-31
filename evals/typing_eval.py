@@ -65,11 +65,23 @@ does not (Linux with an NVIDIA GPU, with a CUDA build of llama-cpp-python).
 Each output records its LM, and --compare refuses runs whose LMs differ
 unless --mixed-lm: a different backend or quantization alone moves ranks.
 
+--rust adds the configuration rust: the Rust engine (evals/rust_engine.py)
+with every default, as new is Python's. Python's configurations then run on
+llama.cpp with the same GGUF file unless --backend or --gguf say otherwise.
+Of what the Rust engine loaded only its LM can be checked. The personal set
+needs a core with the debug_set_prev request (see rust_engine.py).
+
+The report's edits/100 is how many characters per 100 of the targets must be
+changed, added or removed in the first candidate, variant spellings counted as
+right, as in evals/ux_metrics.py.
+
 Usage: .venv/bin/python evals/typing_eval.py [--sets ptt,gsd,personal]
            [--styles full,first,lastfull,mixedT,butlast,tones]
            [--configs base,lexicon,whole,new] [--cases 200] [--seed 0] [--examples 5]
            [--override '{"const": {"NGRAM_NBEST": 20}, "engine": {"top_k": 80}}']
            [--backend mlx|llama] [--gguf FILE.gguf] [--edit]
+       .venv/bin/python evals/typing_eval.py --rust [--rust-gguf FILE.gguf] [--rust-ple FILE.zyple]
+           [--rust-backend cpu|metal|auto] [--configs new] ...    # Python's new against rust
        .venv/bin/python evals/typing_eval.py --worker CONFIG --out FILE.json [--sets ...]
            [--styles ...] [--cases ...] [--seed ...] [--override ...] [--backend ...] [--gguf ...]
            [--edit]
@@ -103,6 +115,7 @@ import collision_stats as cs  # noqa: E402
 import context_eval as ce  # noqa: E402
 import engine as eg  # noqa: E402
 import modern_corpus as mc  # noqa: E402
+import rust_engine  # noqa: E402
 from lm import make_segmenter, read_messages  # noqa: E402
 from char_ngram import toneless  # noqa: E402
 from progress import ProgressFile  # noqa: E402
@@ -111,7 +124,7 @@ from progress import ProgressFile  # noqa: E402
 # lexicon), Engine's ngram_fusion (PTT character n-grams with the LM), and
 # engine/tuning.py constants it sets (as --override does, whose own win). whole:
 # the n-gram as first built (d74c314), its lattice reading whole syllables
-# only; new: every default.
+# only; new: every default; rust: the same in the Rust engine (--rust).
 WHOLE_SYLLABLES_ONLY = {
     "PREFIX_LATTICE": False, "LATTICE_STANDALONE_READINGS": False, "TYPED_BUT_LAST": 0.0,
     "BUT_LAST_NBEST": 0, "LM_BEAM_ABBREVIATED": None, "LM_KEEP_ABBREVIATED": None,
@@ -121,7 +134,10 @@ CONFIGS = {
     "lexicon": {"modern_weight": 1.0, "ngram_fusion": False},
     "whole": {"modern_weight": 1.0, "ngram_fusion": True, "const": WHOLE_SYLLABLES_ONLY},
     "new": {"modern_weight": 1.0, "ngram_fusion": True},
+    "rust": {"modern_weight": 1.0, "ngram_fusion": True},
 }
+RUST_CONFIG = "rust"
+PYTHON_CONFIGS = [name for name in CONFIGS if name != RUST_CONFIG]
 SETS = ("ptt", "gsd", "personal")
 QUOTABLE_SETS = {"ptt", "gsd"}  # public text; the personal set is the user's own
 PTT_FROM_YEAR = 2016  # older posts are written unlike today's
@@ -594,13 +610,24 @@ def start_typing(engine, context, prev, after=""):
     engine.prev = prev
 
 
+def count_edits(target, typed):
+    """How many characters to change, add or remove to make `typed` the
+    `target`, variant spellings being the same (as evals/ux_metrics.py)."""
+    import sentence_eval as se  # here: it imports this module
+
+    return se.levenshtein(se.fold_variants(target), se.fold_variants(typed))
+
+
 def type_cases(engine, cases, styles, quotable, progress, done):
     """Type every case in every style, ranking each keystroke. Returns, per
-    style, the target's rank after the last key (None: not a candidate) and
-    each keystroke's latency in ms; with `quotable`, also the keys typed and
+    style, the target's rank after the last key (None: not a candidate), the
+    edits its first candidate needs (count_edits) out of `chars` characters,
+    and each keystroke's latency in ms; with `quotable`, also the keys typed and
     the first three candidates. `done`: cases typed before, for `progress`."""
-    fields = ("rank", "ms", "keys", "top") if quotable else ("rank", "ms")
+    fields = ("rank", "edits", "ms", "keys", "top") if quotable else ("rank", "edits", "ms")
     out = {style: {field: [] for field in fields} for style in styles}
+    for style in styles:
+        out[style]["chars"] = sum(len(case.target) for case in cases)
     for i, case in enumerate(cases):
         for style in styles:
             start_typing(engine, case.context, case.prev, case.after)
@@ -612,6 +639,7 @@ def type_cases(engine, cases, styles, quotable, progress, done):
                 ranked, timing = engine.rank(keys[:k])
                 out[style]["ms"].append(timing["total"])
             out[style]["rank"].append(ranked.index(case.target) if case.target in ranked else None)
+            out[style]["edits"].append(count_edits(case.target, ranked[0] if ranked else ""))
             if quotable:
                 out[style]["keys"].append("".join(keys))
                 out[style]["top"].append(ranked[:3])
@@ -795,6 +823,12 @@ def check_in_effect(name, engine, lexicon, overrides):
     return described + (f"; overrides {json.dumps(overrides, ensure_ascii=False)}" if overrides else "")
 
 
+def make_rust_engine(args, settings, personal, english):
+    """The Rust engine with the settings (settings_of) of its configuration."""
+    overrides = {"const": settings["const"], "engine": args.override.get("engine", {})}
+    return rust_engine.engine_from_arguments(args, overrides, personal=personal, english=english)
+
+
 def run_config(name, args, out_path):
     """Rank every set's cases with configuration `name` and args.override
     (in this process) and write the results to `out_path` as JSON."""
@@ -810,11 +844,13 @@ def run_config(name, args, out_path):
     for const, value in settings["const"].items():
         setattr(eg.tuning, const, value)
     kwargs = {"ngram_fusion": settings["ngram_fusion"], **overrides.get("engine", {})}
-    backend = eg.lm_backend()
-    if backend == "llama" and kwargs.get("use_lm", True) and not os.path.exists(eg.gguf_model()):
-        sys.exit(f"{eg.gguf_model()} missing: the llama backend needs the GGUF model "
+    is_rust = name == RUST_CONFIG
+    backend = "llama" if is_rust else eg.lm_backend()
+    gguf = args.rust_gguf if is_rust and args.rust_gguf else eg.gguf_model()
+    if backend == "llama" and kwargs.get("use_lm", True) and not os.path.exists(gguf):
+        sys.exit(f"{gguf} missing: the llama backend needs the GGUF model "
                  f"(tools/quantize_gguf.py; or set ZHIYIN_GGUF, --gguf)")
-    lm = lm_label(backend, overrides, eg.gguf_model()) if kwargs.get("use_lm", True) else "none"
+    lm = lm_label(backend, overrides, gguf) if kwargs.get("use_lm", True) else "none"
     print(f"   LM: {lm}", flush=True)
     right = right_context_parts(settings, kwargs.get("use_lm", True))
     if args.edit:
@@ -852,10 +888,14 @@ def run_config(name, args, out_path):
                   f"only those are drawn", flush=True)
         cases = sample(candidates, args.cases, args.seed, lexicon, args.edit)
         quotable = set_name in QUOTABLE_SETS
-        engine = eg.Engine(personal, **kwargs)
-        loaded = check_in_effect(name, engine, lexicon, overrides)
+        if is_rust:
+            engine = make_rust_engine(args, settings, personal, english)
+            loaded = "not known but for the LM"
+        else:
+            engine = eg.Engine(personal, **kwargs)
+            loaded = check_in_effect(name, engine, lexicon, overrides)
+            engine.english = english
         print(f"   {name} {set_name}: typing {len(cases)} cases; loaded: {loaded}", flush=True)
-        engine.english = english
         typed = type_cases(engine, cases, args.styles, quotable, progress, set_index * args.cases)
         del engine  # its LM, before the next set's loads
         results[set_name] = {"digest": cases_digest(cases), "styles": typed,
@@ -886,6 +926,12 @@ def sign_test(fixed, broken):
     return min(1.0, 2 * tail)
 
 
+def edits_per_100(run):
+    """A style's edits per 100 characters, as text; - for an output from
+    before they were counted."""
+    return f"{100 * sum(run['edits']) / run['chars']:.2f}" if "edits" in run else "-"
+
+
 def report(set_name, results, configs, styles, seed, examples):
     """Print one set's table, and for a quotable set a few failures.
     `results`: configuration (or run) name -> a worker's output; `seed`,
@@ -904,7 +950,7 @@ def report(set_name, results, configs, styles, seed, examples):
         return
     width = max(9, *map(len, configs))
     compare = f"vs {first}: fixed"
-    print(f"{'style':9} {'config':{width}} {'top-1':>7} {'top-4':>7} {'missing':>8} "
+    print(f"{'style':9} {'config':{width}} {'top-1':>7} {'top-4':>7} {'missing':>8} {'edits/100':>9} "
           f"{'key ms p50':>11} {'p95':>6}   {compare} broken {'p':>6}")
     for style in styles:
         first_ranks = results[first][set_name]["styles"][style]["rank"]
@@ -913,7 +959,7 @@ def report(set_name, results, configs, styles, seed, examples):
             ranks, ms = run["rank"], run["ms"]
             line = (f"{style:9} {config:{width}} {sum(r == 0 for r in ranks) / n:7.1%} "
                     f"{sum(r is not None and r < PAGE for r in ranks) / n:7.1%} "
-                    f"{sum(r is None for r in ranks) / n:8.1%} "
+                    f"{sum(r is None for r in ranks) / n:8.1%} {edits_per_100(run):>9} "
                     f"{statistics.median(ms):11.0f} {p95(ms):6.0f}")
             if config != first:
                 fixed = sum(r == 0 and b != 0 for r, b in zip(ranks, first_ranks))
@@ -993,8 +1039,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--sets", help=f"default: {','.join(SETS)}")
     ap.add_argument("--styles", help=f"default: {','.join(STYLES)}")
-    ap.add_argument("--configs", default=",".join(CONFIGS),
-                    help="the first is the one the others are compared with")
+    ap.add_argument("--configs", help=f"the first is the one the others are compared with; default: "
+                    f"{','.join(PYTHON_CONFIGS)}, with --rust new,{RUST_CONFIG}")
     ap.add_argument("--cases", type=int, default=200, help="cases per set")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--examples", type=int, default=5, help="failures shown per style and config (ptt, gsd)")
@@ -1017,7 +1063,15 @@ def main():
                          "MLX on a Mac that has it, else llama.cpp)")
     ap.add_argument("--gguf", metavar="FILE",
                     help=f"the llama backend's model (sets ZHIYIN_GGUF; default: {eg.GGUF_MODEL})")
+    rust_engine.add_arguments(ap, f"add the configuration {RUST_CONFIG}, the Rust engine")
     args = ap.parse_args()
+    if args.worker == RUST_CONFIG:
+        args.rust = True
+    rust_engine.check_arguments(ap, args)
+    if args.rust and not (args.worker or args.compare):
+        # The same LM for both engines, unless asked otherwise.
+        args.backend = args.backend or "llama"
+        args.gguf = args.gguf or args.rust_gguf
     # In the environment, so the workers have them too.
     if args.backend:
         os.environ["ZHIYIN_LM_BACKEND"] = args.backend
@@ -1034,6 +1088,12 @@ def main():
         if unknown:
             ap.error(f"unknown {option}: {', '.join(unknown)} (known: {', '.join(known)})")
         setattr(args, option, names)
+    if args.configs is None:
+        args.configs = ["new"] if args.rust else list(PYTHON_CONFIGS)
+    if args.rust and RUST_CONFIG not in args.configs:
+        args.configs.append(RUST_CONFIG)
+    if RUST_CONFIG in args.configs and not args.rust:
+        ap.error(f"the configuration {RUST_CONFIG} needs --rust")
 
     if args.compare:
         if len(args.compare) < 2:
@@ -1065,7 +1125,8 @@ def main():
                 "--sets", ",".join(args.sets), "--styles", ",".join(args.styles),
                 "--cases", str(args.cases), "--seed", str(args.seed),
                 "--override", json.dumps(args.override, ensure_ascii=False),
-            ] + (["--edit"] if args.edit else []))
+            ] + (["--edit"] if args.edit else [])
+              + (["--rust", *rust_engine.given_arguments(args)] if config == RUST_CONFIG else []))
             if worker.returncode:
                 sys.exit(worker.returncode)  # it has said why
             with open(out, encoding="utf-8") as f:

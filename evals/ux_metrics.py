@@ -28,11 +28,19 @@
 用法：.venv/bin/python evals/ux_metrics.py [--set blind360|pub480|檔案.jsonl] [--styles tones,full,butlast,first]
           [--conditions with_ctx,no_ctx] [--limit 題數] [--model MLX模型資料夾] [--out 結果.json]
       .venv/bin/python evals/ux_metrics.py --set blind360 --save-cases 題目.jsonl   # 只存題目，之後重跑較快
+
+--rust 改量 Rust 引擎（evals/rust_engine.py）。--compare-to 和之前用 --out 存的結果比每 100 字修正次數，
+任何一種打法相差超過 0.1 就以結束碼 1 結束。比較 Python 和 Rust 時，兩邊要用同一個 GGUF 檔：
+
+  export ZHIYIN_LM_BACKEND=llama ZHIYIN_GGUF=模型.gguf
+  .venv/bin/python evals/ux_metrics.py --set blind360 --out python.json
+  .venv/bin/python evals/ux_metrics.py --set blind360 --rust --compare-to python.json
 """
 
 import argparse
 import collections
 import dataclasses
+import hashlib
 import json
 import operator
 import os
@@ -46,6 +54,7 @@ sys.path.insert(0, HERE)
 
 import engine as eg  # noqa: E402
 import engine.core as engine_core  # noqa: E402
+import rust_engine  # noqa: E402
 import sentence_eval as se  # noqa: E402
 import typing_eval as te  # noqa: E402
 
@@ -62,6 +71,7 @@ PUB480_CASES_PER_SET = 240
 BLIND360_CASES_PER_DOMAIN = 90
 BUILT_IN_SEED = 0
 REPORTED_EDITS = 5  # 報告裡每種打法列幾個最常見的錯字
+MAX_EDITS_DELTA = 0.1  # --compare-to：每 100 字修正次數最多可以差多少（docs/native_v1_rfc.md 的 M2 驗收）
 
 # 名稱 -> 這一類的字。目標字和打出的字都在同一類裡，就算這一類的錯。
 CONFUSIONS = {
@@ -190,11 +200,19 @@ def is_toned_syllable(syllable):
     )
 
 
+def jsonl_row(case):
+    row = {"target": case.target, "context": case.context, "reading": list(case.reading)}
+    return json.dumps(row, ensure_ascii=False) + "\n"
+
+
 def write_jsonl_cases(cases, path):
     with open(path, "w", encoding="utf-8") as f:
-        for case in cases:
-            row = {"target": case.target, "context": case.context, "reading": list(case.reading)}
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.writelines(map(jsonl_row, cases))
+
+
+def cases_digest(cases):
+    """題目的雜湊，用來確認兩次評測打的是同一批題目。"""
+    return hashlib.sha256("".join(map(jsonl_row, cases)).encode()).hexdigest()[:16]
 
 
 # ------------------------------------------------------------ 計分
@@ -316,6 +334,14 @@ def make_clean_engine(model=None):
         engine_core.MESSAGES = messages
 
 
+def lm_label(args):
+    """這次用的語言模型。Python 和 Rust 用同一個 GGUF 檔時，兩邊的名稱相同。"""
+    if args.rust:
+        return te.lm_label("llama", {}, rust_engine.chosen_gguf(args))
+    overrides = {"engine": {"model_id": os.path.abspath(args.model)}} if args.model else {}
+    return te.lm_label(eg.lm_backend(), overrides, eg.gguf_model())
+
+
 def type_cases(engine, cases, style, with_context):
     """每題用 `style` 一次打完、排序一次，回傳各題的 CaseResult。"""
     results = []
@@ -362,6 +388,51 @@ def render_report(set_name, summaries):
     return "\n".join(lines)
 
 
+def edits_deltas(baseline, summaries):
+    """兩份 summaries 都有的打法：[(前文條件, 打法, baseline 的每 100 字修正次數, summaries 的)]。"""
+    return [
+        (condition, style, baseline[condition][style]["edits_per_100_chars"], s["edits_per_100_chars"])
+        for condition, by_style in summaries.items()
+        for style, s in by_style.items()
+        if style in baseline.get(condition, {})
+    ]
+
+
+def is_within_delta(before, after):
+    return abs(after - before) <= MAX_EDITS_DELTA + 1e-9  # 加一點點，剛好差 0.1 時才不會被浮點誤差判成超過
+
+
+def render_comparison(baseline, current):
+    """--compare-to 的報告（Markdown）。兩個參數都是 --out 存的內容。"""
+    lines = [
+        "## 每 100 字修正次數的差距",
+        "",
+        f"- 之前：{baseline['engine']}，{baseline['lm']}",
+        f"- 這次：{current['engine']}，{current['lm']}",
+    ]
+    if baseline["lm"] != current["lm"]:
+        lines.append("- 注意：兩次的語言模型不同，差距不全是引擎造成的")
+    lines += ["", f"| 前文 | 打法 | 之前 | 這次 | 差距 | {MAX_EDITS_DELTA} 以內 |", "| --- | --- | ---: | ---: | ---: | --- |"]
+    for condition, style, before, after in edits_deltas(baseline["summaries"], current["summaries"]):
+        verdict = "是" if is_within_delta(before, after) else "**否**"
+        lines.append(f"| {CONDITIONS[condition]} | {STYLE_NAMES[style]}（`{style}`） | {before:.2f} | {after:.2f} "
+                     f"| {after - before:+.2f} | {verdict} |")
+    return "\n".join(lines)
+
+
+def load_baseline(path, digest, conditions, styles):
+    """--compare-to 的檔案。題目不同，或少了這次要打的打法，就不能比。"""
+    with open(path, encoding="utf-8") as f:
+        baseline = json.load(f)
+    if baseline.get("cases_digest") != digest:
+        sys.exit(f"{path} 打的不是同一批題目（或是舊版存的，沒有記錄題目），請用同樣的 --set 和 --limit 重跑")
+    missing = [f"{condition}/{style}" for condition in conditions for style in styles
+               if style not in baseline["summaries"].get(condition, {})]
+    if missing:
+        sys.exit(f"{path} 沒有 {'、'.join(missing)} 的結果")
+    return baseline
+
+
 def describe_edit(edit):
     """summarize() 的 common_edits 裡的一項，例如「再→在 3 次」。"""
     return f"{edit['target'] or '（多字）'}→{edit['typed'] or '（漏字）'} {edit['count']} 次"
@@ -396,7 +467,12 @@ def parse_args():
     ap.add_argument("--model", help="MLX 模型資料夾（預設：引擎的預設模型）")
     ap.add_argument("--out", help="把所有數字存成 JSON")
     ap.add_argument("--save-cases", help="把題目存成 JSONL 就結束，不載入引擎")
+    ap.add_argument("--compare-to", type=rust_engine.existing_file, metavar="JSON", help="和之前 --out 存的結果比每 100 字修正次數")
+    rust_engine.add_arguments(ap, "量 Rust 引擎，不量 Python 引擎")
     args = ap.parse_args()
+    rust_engine.check_arguments(ap, args)
+    if args.model and args.rust:
+        ap.error("--model 是 MLX 模型；Rust 引擎請用 --rust-gguf")
     if args.model and not os.path.isdir(args.model):
         ap.error(f"沒有模型資料夾 {args.model}")
     if args.model and eg.lm_backend() != "mlx":
@@ -418,7 +494,9 @@ def main():
         write_jsonl_cases(cases, args.save_cases)
         print(f"{len(cases)} 題存到 {args.save_cases}")
         return
-    engine = make_clean_engine(args.model)
+    digest = cases_digest(cases)
+    baseline = load_baseline(args.compare_to, digest, args.conditions, args.styles) if args.compare_to else None
+    engine = rust_engine.engine_from_arguments(args) if args.rust else make_clean_engine(args.model)
     summaries = {}
     for condition in args.conditions:
         summaries[condition] = {}
@@ -427,10 +505,17 @@ def main():
             results = type_cases(engine, cases, style, with_context=condition == "with_ctx")
             summaries[condition][style] = summarize(results)
     set_name = os.path.basename(args.set)
+    output = {"set": set_name, "engine": "rust" if args.rust else "python", "lm": lm_label(args),
+              "cases_digest": digest, "summaries": summaries}
     print(render_report(set_name, summaries))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
-            json.dump({"set": set_name, "summaries": summaries}, f, ensure_ascii=False, indent=2)
+            json.dump(output, f, ensure_ascii=False, indent=2)
+    if baseline:
+        print("\n" + render_comparison(baseline, output))
+        deltas = edits_deltas(baseline["summaries"], summaries)
+        if not all(is_within_delta(before, after) for _, _, before, after in deltas):
+            sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -979,7 +979,7 @@ def main():
     p_w = sub.add_parser("worker", help="Run a single engine configuration in an isolated process")
     add_sampling_args(p_w)
     p_w.add_argument("--label", help="Display label for this run")
-    p_w.add_argument("--config", choices=tuple(te.CONFIGS), default="new")
+    p_w.add_argument("--config", choices=tuple(te.PYTHON_CONFIGS), default="new")
     p_w.add_argument("--model", help="Local MLX folder or HF model ID")
     p_w.add_argument("--override", help="JSON dict of {'const': {...}, 'engine': {...}}")
     p_w.add_argument("--cap-symbols", type=int, default=0, help="Simulate frontend symbol cap (e.g. 40 for Zhiyin v0.1.9)")

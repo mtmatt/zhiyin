@@ -22,6 +22,7 @@
 | `evals/context_eval.py`、`personal_eval.py`、`english_eval.py` | 前文、個人詞頻、英文術語的評測                                                                             |
 | `evals/engine_trace.py`                                        | 記錄一段固定打字的每次排序，確認重構沒有改變任何結果                                                       |
 | `evals/ux_metrics.py`                                          | 使用者體感評測：每打 100 字要修正幾次、省下多少按鍵                                                        |
+| `evals/rust_engine.py`                                         | 讓 `typing_eval`、`engine_trace`、`ux_metrics` 改用 Rust 引擎（`--rust`）；只在開發時使用                  |
 | `evals/speed_eval.py`                                          | 排序延遲、第一頁是否與全部精算一致、按反兩鍵的容錯                                                         |
 | `tools/fetch_data.sh`                                          | 下載詞庫、評測語料和 PTT 文章，建現代詞庫和字 n-gram 表                                                    |
 | `tools/modern_corpus.py`                                       | 從 PTT 文章建現代詞庫（新詞與詞頻）和字 n-gram 表                                                          |
