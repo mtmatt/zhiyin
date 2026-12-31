@@ -170,7 +170,7 @@ fn pairwise_sum<T: Copy + Default + Add<Output = T>>(values: &[T]) -> T {
 
 /// The sum as CPython's `sum()` computes it for floats since 3.12 (Neumaier's
 /// compensated summation).
-fn python_sum(values: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn python_sum(values: impl Iterator<Item = f64>) -> f64 {
     let (mut sum, mut compensation) = (0.0_f64, 0.0_f64);
     for v in values {
         let next = sum + v;

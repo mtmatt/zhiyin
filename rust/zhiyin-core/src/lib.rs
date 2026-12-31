@@ -24,6 +24,7 @@ pub mod mixed;
 pub mod ngram;
 pub mod packs;
 pub mod personal;
+pub mod ranking;
 pub mod reorder;
 pub mod session;
 #[cfg(test)]
