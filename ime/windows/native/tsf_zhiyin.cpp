@@ -34,7 +34,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,23 +68,48 @@ std::atomic<LONG> g_dllRefCount{0};
 
 std::wstring utf8ToWide(const std::string &utf8) {
     if (utf8.empty()) return {};
-    int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
-    return out;
+    std::u16string u16 = zhiyin::utf8_to_utf16(utf8);
+    return std::wstring(reinterpret_cast<const wchar_t *>(u16.data()), u16.size());
 }
 
 std::string wideToUtf8(const wchar_t *wstr, int len = -1) {
     if (!wstr || len == 0) return {};
-    int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, len, nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wstr, len, out.data(), needed, nullptr, nullptr);
-    if (len < 0 && !out.empty() && out.back() == '\0') {
-        out.pop_back();
+    size_t ulen = (len < 0) ? wcslen(wstr) : static_cast<size_t>(len);
+    return zhiyin::utf16_to_utf8(reinterpret_cast<const char16_t *>(wstr), ulen);
+}
+
+struct WinSettings {
+    bool english_until_enter = false;
+    bool shift_toggles = false;
+};
+
+WinSettings loadWindowsSettings() {
+    WinSettings s;
+    wchar_t localAppData[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
+        return s;
     }
-    return out;
+    std::wstring path = std::wstring(localAppData) + L"\\Zhiyin\\settings.json";
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return s;
+    }
+    char buf[4096] = {};
+    DWORD readBytes = 0;
+    BOOL ok = ReadFile(hFile, buf, static_cast<DWORD>(sizeof(buf) - 1), &readBytes, nullptr);
+    CloseHandle(hFile);
+    if (!ok || readBytes == 0) return s;
+
+    std::string content(buf, readBytes);
+    bool val = false;
+    if (zhiyin::parse_json_bool_field(content, "english_until_enter", val)) {
+        s.english_until_enter = val;
+    }
+    if (zhiyin::parse_json_bool_field(content, "shift_toggles", val)) {
+        s.shift_toggles = val;
+    }
+    return s;
 }
 
 bool fileExistsW(const std::wstring &p) {
@@ -142,16 +169,21 @@ zhiyin::BridgeConfig resolveWindowsConfig() {
         if (fileExistsW(gguf)) {
             cfg.gguf_path = wideToUtf8(gguf.c_str());
             if (gguf.size() > 5) {
-                std::wstring ple = gguf.substr(0, gguf.size() - 5) + L".ple_layer0.zyple";
+                std::wstring stem = gguf.substr(0, gguf.size() - 5);
+                std::wstring ple = stem + L".ple_layer0.zyple";
                 if (fileExistsW(ple)) {
                     cfg.ple_path = wideToUtf8(ple.c_str());
+                }
+                std::wstring tokStem = stem + L".tokenizer.json";
+                if (fileExistsW(tokStem)) {
+                    cfg.tokenizer_path = wideToUtf8(tokStem.c_str());
                 }
             }
             break;
         }
     }
 
-    if (fileExistsW(dataDir + L"\\models\\tokenizer.json")) {
+    if (cfg.tokenizer_path.empty() && fileExistsW(dataDir + L"\\models\\tokenizer.json")) {
         cfg.tokenizer_path = wideToUtf8((dataDir + L"\\models\\tokenizer.json").c_str());
     }
     if (dirExistsW(rootDir + L"\\packs")) {
@@ -162,7 +194,8 @@ zhiyin::BridgeConfig resolveWindowsConfig() {
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
         std::wstring userDir = std::wstring(localAppData) + L"\\Zhiyin";
         CreateDirectoryW(userDir.c_str(), nullptr);
-        cfg.personal_path = wideToUtf8((userDir + L"\\model.json").c_str());
+        /* Leave cfg.personal_path empty by default so zy_engine_create honors
+         * config.json's sync_dir (H2). */
         cfg.config_path = wideToUtf8((userDir + L"\\config.json").c_str());
         cfg.user_packs_dir = wideToUtf8((userDir + L"\\packs").c_str());
     }
@@ -421,6 +454,42 @@ private:
     int32_t deleted_;
 };
 
+/* Edit session: unconditionally end any active composition on its owning context. */
+class EndCompositionSession final : public ITfEditSession {
+public:
+    EndCompositionSession(ZhiyinTextService *svc, ITfContext *ctx)
+        : svc_(svc), ctx_(ctx) {
+        if (ctx_) ctx_->AddRef();
+    }
+    ~EndCompositionSession() {
+        if (ctx_) ctx_->Release();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void **ppvObj) override {
+        if (!ppvObj) return E_INVALIDARG;
+        *ppvObj = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession)) {
+            *ppvObj = static_cast<ITfEditSession *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(++ref_); }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = static_cast<ULONG>(--ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override;
+
+private:
+    std::atomic<LONG> ref_{1};
+    ZhiyinTextService *svc_;
+    ITfContext *ctx_;
+};
+
 class ZhiyinTextService final
     : public ITfTextInputProcessorEx,
       public ITfThreadMgrEventSink,
@@ -429,6 +498,7 @@ class ZhiyinTextService final
 public:
     ZhiyinTextService() { ++g_dllRefCount; }
     ~ZhiyinTextService() {
+        releaseCompositionHandles();
         candWnd_.destroy();
         bridge_.shutdown();
         --g_dllRefCount;
@@ -472,6 +542,10 @@ public:
         if (threadMgr_) threadMgr_->AddRef();
         clientId_ = tid;
 
+        settings_ = loadWindowsSettings();
+        if (!settings_.shift_toggles) {
+            bypassEnglish_ = false;
+        }
         bridge_.init(resolveWindowsConfig());
         candWnd_.create();
 
@@ -489,12 +563,10 @@ public:
     }
 
     STDMETHODIMP Deactivate() override {
-        candWnd_.hide();
-        bridge_.trimAndSave(ZY_TRIM_AGGRESSIVE);
-        if (composition_) {
-            composition_->Release();
-            composition_ = nullptr;
-        }
+        /* Commit/end any active composition on its owning ITfContext before
+         * tearing down sinks and shutting down worker threads outside Loader Lock (H4). */
+        endActiveComposition(nullptr);
+
         if (threadMgr_) {
             ITfKeystrokeMgr *km = nullptr;
             if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void **>(&km)))) {
@@ -512,7 +584,11 @@ public:
             threadMgr_->Release();
             threadMgr_ = nullptr;
         }
+
+        releaseCompositionHandles();
         comp_.clear();
+        candWnd_.destroy();
+        bridge_.shutdown();
         return S_OK;
     }
 
@@ -521,23 +597,25 @@ public:
     STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr *) override { return S_OK; }
     STDMETHODIMP OnPushContext(ITfContext *) override { return S_OK; }
     STDMETHODIMP OnPopContext(ITfContext *) override { return S_OK; }
-    STDMETHODIMP OnSetFocus(ITfDocumentMgr *pdimFocus, ITfDocumentMgr *) override {
-        if (!pdimFocus) {
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr *pdimFocus, ITfDocumentMgr *pdimPrevFocus) override {
+        if (!pdimFocus || pdimFocus != pdimPrevFocus) {
+            endActiveComposition(nullptr);
             candWnd_.hide();
-            comp_.clear();
-            bridge_.trimAndSave(ZY_TRIM_AGGRESSIVE);
-        } else {
-            bridge_.precomputeAfterContext();
+            bridge_.saveIfDirty();
+        }
+        if (pdimFocus) {
+            settings_ = loadWindowsSettings();
+            if (!settings_.shift_toggles) {
+                bypassEnglish_ = false;
+            }
         }
         return S_OK;
     }
 
     /* ITfCompositionSink */
     STDMETHODIMP OnCompositionTerminated(TfEditCookie, ITfComposition *) override {
-        if (composition_) {
-            composition_->Release();
-            composition_ = nullptr;
-        }
+        releaseCompositionHandles();
+        bridge_.cancelPendingRanks();
         comp_.clear();
         candWnd_.hide();
         return S_OK;
@@ -546,8 +624,9 @@ public:
     /* ITfKeyEventSink */
     STDMETHODIMP OnSetFocus(BOOL fForeground) override {
         if (!fForeground) {
+            endActiveComposition(nullptr);
             candWnd_.hide();
-            bridge_.trimAndSave(ZY_TRIM_AGGRESSIVE);
+            bridge_.saveIfDirty();
         }
         return S_OK;
     }
@@ -558,7 +637,7 @@ public:
     }
 
     STDMETHODIMP OnTestKeyUp(ITfContext *, WPARAM wParam, LPARAM, BOOL *pfEaten) override {
-        if (wParam == VK_SHIFT && shiftAlone_) {
+        if (settings_.shift_toggles && wParam == VK_SHIFT && shiftAlone_) {
             auto elapsed = std::chrono::steady_clock::now() - shiftDownAt_;
             if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() < 350) {
                 *pfEaten = TRUE;
@@ -571,12 +650,12 @@ public:
 
     STDMETHODIMP OnKeyUp(ITfContext *pic, WPARAM wParam, LPARAM, BOOL *pfEaten) override {
         *pfEaten = FALSE;
-        if (wParam == VK_SHIFT && shiftAlone_) {
+        if (settings_.shift_toggles && wParam == VK_SHIFT && shiftAlone_) {
             shiftAlone_ = false;
             auto elapsed = std::chrono::steady_clock::now() - shiftDownAt_;
             if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() < 350) {
                 if (comp_.isComposing()) {
-                    commitSelected(pic, "");
+                    commitSelected(pic, "", -1, false);
                 }
                 bypassEnglish_ = !bypassEnglish_;
                 *pfEaten = TRUE;
@@ -597,6 +676,23 @@ public:
 
     /* Helpers invoked by edit sessions */
     ITfComposition *&compositionRef() { return composition_; }
+    ITfContext *compositionContext() const { return compositionCtx_; }
+    void setCompositionContext(ITfContext *ctx) {
+        if (compositionCtx_ == ctx) return;
+        if (compositionCtx_) compositionCtx_->Release();
+        compositionCtx_ = ctx;
+        if (compositionCtx_) compositionCtx_->AddRef();
+    }
+    void releaseCompositionHandles() {
+        if (composition_) {
+            composition_->Release();
+            composition_ = nullptr;
+        }
+        if (compositionCtx_) {
+            compositionCtx_->Release();
+            compositionCtx_ = nullptr;
+        }
+    }
     zhiyin::ZhiyinEngineBridge &bridge() { return bridge_; }
     void updateCaretRect(const RECT &rc) { lastCaretRect_ = rc; }
 
@@ -609,19 +705,46 @@ public:
     }
 
 private:
-    char translateAsciiChar(WPARAM vk) const {
-        BYTE kb[256] = {};
-        if (!GetKeyboardState(kb)) return '\0';
-        wchar_t out[4] = {};
-        int n = ToUnicode(static_cast<UINT>(vk), MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC),
-                          kb, out, 4, 0);
-        if (n == 1 && out[0] >= 0x20 && out[0] <= 0x7E) {
-            return static_cast<char>(out[0]);
+    /* Side-effect-free ASCII translation (never calls ToUnicode, so kernel
+     * dead-key state is never mutated during OnTestKeyDown). */
+    static char translateAsciiCharPure(WPARAM vk, bool shift) noexcept {
+        if (vk >= 'A' && vk <= 'Z') {
+            return shift ? static_cast<char>(vk) : static_cast<char>(vk - 'A' + 'a');
+        }
+        if (vk >= '0' && vk <= '9') {
+            static const char kShiftedDigits[] = ")!@#$%^&*(";
+            return shift ? kShiftedDigits[vk - '0'] : static_cast<char>(vk);
+        }
+        switch (vk) {
+            case VK_SPACE:      return ' ';
+            case VK_OEM_1:      return shift ? ':' : ';';
+            case VK_OEM_PLUS:   return shift ? '+' : '=';
+            case VK_OEM_COMMA:  return shift ? '<' : ',';
+            case VK_OEM_MINUS:  return shift ? '_' : '-';
+            case VK_OEM_PERIOD: return shift ? '>' : '.';
+            case VK_OEM_2:      return shift ? '?' : '/';
+            case VK_OEM_3:      return shift ? '~' : '`';
+            case VK_OEM_4:      return shift ? '{' : '[';
+            case VK_OEM_5:      return shift ? '|' : '\\';
+            case VK_OEM_6:      return shift ? '}' : ']';
+            case VK_OEM_7:      return shift ? '"' : '\'';
+            default:            break;
+        }
+        UINT mapped = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_CHAR);
+        if ((mapped & 0x80000000u) == 0) {
+            wchar_t ch = static_cast<wchar_t>(mapped & 0xFFFFu);
+            if (ch >= 0x20 && ch <= 0x7E) {
+                if (!shift && ch >= 'A' && ch <= 'Z') {
+                    return static_cast<char>(ch - 'A' + 'a');
+                }
+                return static_cast<char>(ch);
+            }
         }
         return '\0';
     }
 
-    bool shouldEatKeyDown(WPARAM vk) {
+    /* Strictly const and side-effect-free (M2): never mutates state or calls ToUnicode. */
+    bool shouldEatKeyDown(WPARAM vk) const {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -631,19 +754,16 @@ private:
         }
         if (ctrl || alt) return false;
         if (vk == VK_SHIFT) {
-            shiftAlone_ = true;
-            shiftDownAt_ = std::chrono::steady_clock::now();
-            return false;
+            /* Only inspect VK_SHIFT in OnKeyDown when shift_toggles is explicitly enabled. */
+            return settings_.shift_toggles;
         }
-        shiftAlone_ = false;
         if ((GetKeyState(VK_CAPITAL) & 0x0001) != 0 || bypassEnglish_) {
-            if (vk == VK_BACK || vk == VK_DELETE) deletedSinceInsert_++;
             return false;
         }
         if (comp_.isComposing()) {
             return true;
         }
-        char ch = translateAsciiChar(vk);
+        char ch = translateAsciiCharPure(vk, shift);
         if (shift && ch && std::isalpha(static_cast<unsigned char>(ch))) {
             return true; /* Shift+letter starts English word */
         }
@@ -653,22 +773,48 @@ private:
         if (!shift && ch && zhiyin::dachen_symbol(ch) != nullptr) {
             return !zhiyin::is_tone_key(ch);
         }
-        if (vk == VK_BACK || vk == VK_DELETE) deletedSinceInsert_++;
         return false;
     }
 
     void requestCompositionEdit(ITfContext *pic, const std::string &utf8, bool commit) {
-        if (!pic) return;
+        ITfContext *target = pic ? pic : compositionCtx_;
+        if (!target) return;
         HRESULT hrSession = S_OK;
-        auto *session = new UpdateCompositionSession(this, pic, utf8ToWide(utf8), commit);
-        pic->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+        auto *session = new UpdateCompositionSession(this, target, utf8ToWide(utf8), commit);
+        target->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
         session->Release();
+    }
+
+    void endActiveComposition(ITfContext *pic) {
+        ITfContext *target = pic ? pic : compositionCtx_;
+        if (comp_.isComposing() && target) {
+            commitSelected(target, "", -1, false);
+        }
+        if (composition_ && compositionCtx_) {
+            HRESULT hrSession = S_OK;
+            auto *session = new EndCompositionSession(this, compositionCtx_);
+            HRESULT hr = compositionCtx_->RequestEditSession(
+                clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+            session->Release();
+            if (FAILED(hr) || FAILED(hrSession)) {
+                releaseCompositionHandles();
+            }
+        } else if (composition_ || compositionCtx_) {
+            releaseCompositionHandles();
+        }
+        if (comp_.isComposing()) {
+            bridge_.cancelPendingRanks();
+            comp_.clear();
+        }
+        candWnd_.hide();
     }
 
     void requestReadContext(ITfContext *pic) {
         if (!pic) return;
         HRESULT hrSession = S_OK;
-        auto *session = new ReadContextSession(this, pic, deletedSinceInsert_);
+        /* Pass -1 (unknown deleted count) since non-eaten app backspaces are not
+         * intercepted in OnTestKeyDown. */
+        auto *session = new ReadContextSession(this, pic, -1);
         pic->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READ, &hrSession);
         session->Release();
     }
@@ -682,22 +828,23 @@ private:
         refreshCandidateWindow();
     }
 
-    void commitSelected(ITfContext *pic, const std::string &suffix, int onPage = -1) {
+    void commitSelected(ITfContext *pic, const std::string &suffix, int onPage = -1, bool strict = false) {
         if (comp_.isEnglishComposing()) {
             std::string word = comp_.compositionDisplayUtf8();
             comp_.clear();
             candWnd_.hide();
             requestCompositionEdit(pic, word + suffix, true);
-            deletedSinceInsert_ = 0;
             bridge_.commitEnglish(std::move(word));
             return;
         }
         if (!comp_.isZhuyinComposing()) {
             if (!suffix.empty()) {
                 requestCompositionEdit(pic, suffix, true);
-                deletedSinceInsert_ = 0;
             }
             return;
+        }
+        if (!comp_.hasRanking()) {
+            rankAndDisplay(pic);
         }
         auto picked = comp_.candidateAtPageIndex(onPage);
         std::string syms = comp_.symbolsUtf8();
@@ -705,13 +852,14 @@ private:
             comp_.clear();
             candWnd_.hide();
             requestCompositionEdit(pic, *picked + suffix, true);
-            deletedSinceInsert_ = 0;
             bridge_.commit(std::move(*picked), std::move(syms));
+        } else if (comp_.hasRanking() && strict) {
+            /* Keep composition open on out-of-range Shift+1..4 or empty strict commit. */
+            refreshCandidateWindow();
         } else {
             comp_.clear();
             candWnd_.hide();
             requestCompositionEdit(pic, syms + suffix, true);
-            deletedSinceInsert_ = 0;
             bridge_.commitText(std::move(syms));
         }
     }
@@ -721,18 +869,34 @@ private:
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
+        if (vk == VK_SHIFT) {
+            if (settings_.shift_toggles && !ctrl && !alt) {
+                if (!shiftAlone_) {
+                    shiftAlone_ = true;
+                    shiftDownAt_ = std::chrono::steady_clock::now();
+                }
+            }
+            return false; /* Let app still see Shift keydown. */
+        }
+        shiftAlone_ = false;
+
         if (alt && !ctrl && vk == VK_BACK && !comp_.isComposing()) {
             auto undone = bridge_.undo(zhiyin::kRankTimeoutMs);
             return undone.has_value();
         }
         if (ctrl || alt) return false;
+        if ((GetKeyState(VK_CAPITAL) & 0x0001) != 0 || bypassEnglish_) {
+            return false;
+        }
 
-        char ch = translateAsciiChar(vk);
+        char ch = translateAsciiCharPure(vk, shift);
+        bool appBehind = false;
 
         /* English mode */
         if (comp_.isEnglishComposing()) {
             if (vk == VK_BACK) {
                 if (shift || !comp_.popEnglish()) {
+                    bridge_.cancelPendingRanks();
                     comp_.clear();
                     requestCompositionEdit(pic, "", true);
                 } else {
@@ -741,7 +905,7 @@ private:
                 return true;
             }
             if (vk == VK_RETURN || vk == VK_ESCAPE) {
-                commitSelected(pic, "");
+                commitSelected(pic, "", -1, false);
                 return true;
             }
             if (vk == VK_TAB) {
@@ -749,20 +913,31 @@ private:
                 requestCompositionEdit(pic, comp_.compositionDisplayUtf8(), false);
                 return true;
             }
-            if (ch && std::isalnum(static_cast<unsigned char>(ch))) {
+            bool acceptEng = (ch && std::isalnum(static_cast<unsigned char>(ch))) ||
+                             (settings_.english_until_enter && ch >= ' ' && ch <= '~');
+            if (acceptEng) {
                 comp_.appendEnglish(ch);
                 requestCompositionEdit(pic, comp_.compositionDisplayUtf8(), false);
                 return true;
             }
-            commitSelected(pic, "");
-            return false;
+            /* Commit Shift-English and fall through so punctuation / Zhuyin / next key
+             * is processed immediately (matches macOS / IBus / Fcitx5). */
+            commitSelected(pic, "", -1, false);
+            appBehind = true;
         }
 
-        /* Shift + letter starts English mode */
+        /* Shift + letter:
+         * - Inside active Zhuyin composition, append exact Shift-cased letter to
+         *   the unified buffer for mixed code-switching (matches macOS).
+         * - Outside composition, start standalone Shift-English word mode. */
         if (shift && ch && std::isalpha(static_cast<unsigned char>(ch))) {
             if (comp_.isZhuyinComposing()) {
-                commitSelected(pic, "");
-            } else {
+                if (comp_.appendMixedChar(ch)) {
+                    rankAndDisplay(pic);
+                }
+                return true;
+            }
+            if (!appBehind) {
                 requestReadContext(pic);
             }
             comp_.startEnglish(ch);
@@ -771,13 +946,24 @@ private:
             return true;
         }
 
+        /* Technical symbols ('_', and ':' after a space in raw_keys) stay inside
+         * the unified composition buffer for mixed code-switching (matches macOS). */
+        if (comp_.isZhuyinComposing() && ch &&
+            (ch == '_' || (ch == ':' && comp_.hasSpaceInRawKeys()))) {
+            if (comp_.appendMixedChar(ch)) {
+                rankAndDisplay(pic);
+            }
+            return true;
+        }
+
         /* Active Zhuyin composition */
         if (comp_.isZhuyinComposing()) {
             if (vk == VK_RETURN) {
-                commitSelected(pic, "");
+                commitSelected(pic, "", -1, true);
                 return true;
             }
             if (vk == VK_ESCAPE) {
+                bridge_.cancelPendingRanks();
                 comp_.clear();
                 candWnd_.hide();
                 requestCompositionEdit(pic, "", true);
@@ -785,6 +971,7 @@ private:
             }
             if (vk == VK_BACK) {
                 if (shift || !comp_.popDachenKey()) {
+                    bridge_.cancelPendingRanks();
                     comp_.clear();
                     candWnd_.hide();
                     requestCompositionEdit(pic, "", true);
@@ -815,7 +1002,7 @@ private:
             }
             int sidx = ch ? zhiyin::shift_digit_index(ch) : -1;
             if (sidx >= 0) {
-                commitSelected(pic, "", sidx);
+                commitSelected(pic, "", sidx, true);
                 return true;
             }
         }
@@ -823,10 +1010,9 @@ private:
         /* Chinese punctuation */
         if (const char *punct = ch ? zhiyin::punctuation_for_char(ch) : nullptr) {
             if (comp_.isZhuyinComposing()) {
-                commitSelected(pic, punct);
+                commitSelected(pic, punct, -1, false);
             } else {
                 requestCompositionEdit(pic, punct, true);
-                deletedSinceInsert_ = 0;
             }
             bridge_.commitText(punct);
             return true;
@@ -836,7 +1022,9 @@ private:
         if (!shift && ch && zhiyin::dachen_symbol(ch) != nullptr) {
             if (!comp_.isZhuyinComposing()) {
                 if (zhiyin::is_tone_key(ch)) return false;
-                requestReadContext(pic);
+                if (!appBehind) {
+                    requestReadContext(pic);
+                }
             }
             if (comp_.appendDachenKey(ch)) {
                 rankAndDisplay(pic);
@@ -845,7 +1033,7 @@ private:
         }
 
         if (comp_.isZhuyinComposing()) {
-            commitSelected(pic, "");
+            commitSelected(pic, "", -1, false);
         }
         return false;
     }
@@ -855,22 +1043,38 @@ private:
     TfClientId clientId_ = TF_CLIENTID_NULL;
     DWORD threadMgrCookie_ = TF_INVALID_COOKIE;
     ITfComposition *composition_ = nullptr;
+    ITfContext *compositionCtx_ = nullptr;
 
     zhiyin::ZhiyinEngineBridge bridge_;
     zhiyin::CompositionState comp_;
     CandidateWindow candWnd_;
     RECT lastCaretRect_{100, 100, 102, 124};
 
-    int32_t deletedSinceInsert_ = 0;
+    WinSettings settings_{};
     bool bypassEnglish_ = false;
     bool shiftAlone_ = false;
     std::chrono::steady_clock::time_point shiftDownAt_{};
 };
 
+STDMETHODIMP EndCompositionSession::DoEditSession(TfEditCookie ec) {
+    if (!ctx_) return E_FAIL;
+    ITfComposition *&comp = svc_->compositionRef();
+    if (comp) {
+        comp->EndComposition(ec);
+    }
+    svc_->releaseCompositionHandles();
+    return S_OK;
+}
+
 STDMETHODIMP UpdateCompositionSession::DoEditSession(TfEditCookie ec) {
     if (!ctx_) return E_FAIL;
 
     ITfComposition *&comp = svc_->compositionRef();
+    if (comp && svc_->compositionContext() && svc_->compositionContext() != ctx_) {
+        /* Composition belongs to a different context: drop stale handle before starting fresh. */
+        svc_->releaseCompositionHandles();
+    }
+
     ITfRange *range = nullptr;
 
     if (comp) {
@@ -886,7 +1090,9 @@ STDMETHODIMP UpdateCompositionSession::DoEditSession(TfEditCookie ec) {
             ITfContextComposition *ctxComp = nullptr;
             if (SUCCEEDED(ctx_->QueryInterface(IID_ITfContextComposition,
                                                reinterpret_cast<void **>(&ctxComp)))) {
-                ctxComp->StartComposition(ec, range, svc_, &comp);
+                if (SUCCEEDED(ctxComp->StartComposition(ec, range, svc_, &comp)) && comp) {
+                    svc_->setCompositionContext(ctx_);
+                }
                 ctxComp->Release();
             }
         }
@@ -922,8 +1128,7 @@ STDMETHODIMP UpdateCompositionSession::DoEditSession(TfEditCookie ec) {
 
     if (commit_ && comp) {
         comp->EndComposition(ec);
-        comp->Release();
-        comp = nullptr;
+        svc_->releaseCompositionHandles();
     }
     return S_OK;
 }
@@ -934,29 +1139,37 @@ STDMETHODIMP ReadContextSession::DoEditSession(TfEditCookie ec) {
     TF_SELECTION sel{};
     ULONG fetched = 0;
     if (FAILED(ctx_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched == 0 || !sel.range) {
-        svc_->bridge().setContext("", "", deleted_, -1);
+        /* Surrounding text unavailable: return WITHOUT wiping engine context (H1). */
         return S_OK;
     }
 
     std::string beforeUtf8;
     std::string afterUtf8;
     bool truncated = false;
+    bool gotBefore = false;
 
     ITfRange *beforeRange = nullptr;
     if (SUCCEEDED(sel.range->Clone(&beforeRange))) {
         beforeRange->Collapse(ec, TF_ANCHOR_START);
         LONG shifted = 0;
-        beforeRange->ShiftStart(ec, -static_cast<LONG>(zhiyin::kContextChars + 1), &shifted, nullptr);
+        beforeRange->ShiftStart(ec, -static_cast<LONG>(zhiyin::kContextChars + 2), &shifted, nullptr);
         wchar_t buf[zhiyin::kContextChars + 4] = {};
         ULONG cch = 0;
-        if (SUCCEEDED(beforeRange->GetText(ec, 0, buf, static_cast<ULONG>(zhiyin::kContextChars + 1), &cch))) {
+        if (SUCCEEDED(beforeRange->GetText(ec, 0, buf, static_cast<ULONG>(zhiyin::kContextChars + 2), &cch))) {
+            gotBefore = true;
+            ULONG start = 0;
             if (cch > zhiyin::kContextChars) {
                 truncated = true;
-                beforeUtf8 = wideToUtf8(buf + (cch - zhiyin::kContextChars),
-                                        static_cast<int>(zhiyin::kContextChars));
-            } else {
-                beforeUtf8 = wideToUtf8(buf, static_cast<int>(cch));
+                start = cch - static_cast<ULONG>(zhiyin::kContextChars);
+                /* Avoid slicing inside a UTF-16 surrogate pair (M6). */
+                if (start < cch && buf[start] >= 0xDC00 && buf[start] <= 0xDFFF) {
+                    ++start;
+                }
             }
+            beforeUtf8 = zhiyin::utf16_to_utf8(
+                reinterpret_cast<const char16_t *>(buf + start),
+                static_cast<size_t>(cch - start)
+            );
         }
         beforeRange->Release();
     }
@@ -965,16 +1178,29 @@ STDMETHODIMP ReadContextSession::DoEditSession(TfEditCookie ec) {
     if (SUCCEEDED(sel.range->Clone(&afterRange))) {
         afterRange->Collapse(ec, TF_ANCHOR_END);
         LONG shifted = 0;
-        afterRange->ShiftEnd(ec, static_cast<LONG>(zhiyin::kContextAfterChars), &shifted, nullptr);
+        afterRange->ShiftEnd(ec, static_cast<LONG>(zhiyin::kContextAfterChars + 1), &shifted, nullptr);
         wchar_t buf[zhiyin::kContextAfterChars + 4] = {};
         ULONG cch = 0;
-        if (SUCCEEDED(afterRange->GetText(ec, 0, buf, static_cast<ULONG>(zhiyin::kContextAfterChars), &cch))) {
-            afterUtf8 = wideToUtf8(buf, static_cast<int>(cch));
+        if (SUCCEEDED(afterRange->GetText(ec, 0, buf, static_cast<ULONG>(zhiyin::kContextAfterChars + 1), &cch))) {
+            ULONG end = cch > zhiyin::kContextAfterChars
+                ? static_cast<ULONG>(zhiyin::kContextAfterChars)
+                : cch;
+            /* Avoid ending on an unpaired high surrogate when truncated (M6). */
+            if (end > 0 && end < cch && buf[end - 1] >= 0xD800 && buf[end - 1] <= 0xDBFF) {
+                --end;
+            }
+            afterUtf8 = zhiyin::utf16_to_utf8(
+                reinterpret_cast<const char16_t *>(buf),
+                static_cast<size_t>(end)
+            );
         }
         afterRange->Release();
     }
 
     sel.range->Release();
+    if (!gotBefore) {
+        return S_OK;
+    }
     svc_->bridge().setContext(std::move(beforeUtf8), std::move(afterUtf8), deleted_, truncated ? 1 : 0);
     return S_OK;
 }

@@ -14,6 +14,9 @@ set(ZHIYIN_CORE_INCLUDE_DIR
 set(ZHIYIN_CORE_LIB_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../rust/target/release"
     CACHE PATH "Directory containing libzhiyin_core.so")
+set(ZHIYIN_RUNTIME_LIBDIR
+    "/opt/zhiyin/lib"
+    CACHE PATH "Runtime directory containing libzhiyin_core.so for INSTALL_RPATH")
 
 option(BUILD_FCITX5_ADDON "Build Fcitx5 native C++ addon (zhiyin.so)" ON)
 option(BUILD_IBUS_ENGINE "Build IBus native C engine (ibus-engine-zhiyin)" OFF)
@@ -35,7 +38,7 @@ if(BUILD_FCITX5_ADDON)
         PREFIX ""
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
-        INSTALL_RPATH "$ORIGIN/..;$ORIGIN/../../lib;${CMAKE_INSTALL_FULL_LIBDIR}"
+        INSTALL_RPATH "$ORIGIN/..;$ORIGIN/../../lib;${ZHIYIN_RUNTIME_LIBDIR}"
         BUILD_WITH_INSTALL_RPATH ON
     )
     target_include_directories(zhiyin PRIVATE
@@ -46,6 +49,7 @@ if(BUILD_FCITX5_ADDON)
         Fcitx5::Core
         "${ZHIYIN_CORE_LIBRARY}"
         Threads::Threads
+        ${CMAKE_DL_LIBS}
     )
     target_compile_options(zhiyin PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -86,10 +90,11 @@ if(BUILD_IBUS_ENGINE)
         PkgConfig::IBUS
         "${ZHIYIN_CORE_LIBRARY}"
         Threads::Threads
+        ${CMAKE_DL_LIBS}
     )
     target_compile_options(ibus-engine-zhiyin PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(ibus-engine-zhiyin PROPERTIES
-        INSTALL_RPATH "$ORIGIN/../lib;${CMAKE_INSTALL_FULL_LIBDIR}"
+        INSTALL_RPATH "$ORIGIN/../lib;${ZHIYIN_RUNTIME_LIBDIR}"
         BUILD_WITH_INSTALL_RPATH ON
     )
     install(TARGETS ibus-engine-zhiyin
@@ -106,10 +111,11 @@ if(BUILD_SMOKE_TEST)
     target_link_libraries(zhiyin-smoke-test PRIVATE
         "${ZHIYIN_CORE_LIBRARY}"
         Threads::Threads
+        ${CMAKE_DL_LIBS}
     )
     target_compile_options(zhiyin-smoke-test PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(zhiyin-smoke-test PROPERTIES
-        INSTALL_RPATH "$ORIGIN/../lib;${CMAKE_INSTALL_FULL_LIBDIR}"
+        INSTALL_RPATH "$ORIGIN/../lib;${ZHIYIN_RUNTIME_LIBDIR}"
         BUILD_WITH_INSTALL_RPATH ON
     )
     install(TARGETS zhiyin-smoke-test

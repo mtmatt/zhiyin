@@ -4,12 +4,16 @@
  * Calls `zy_engine_*` directly via `zhiyin_core.h` (linked against
  * `libzhiyin_core.so`). A single dedicated serial worker thread owns the
  * `ZyEngine *` handle in accordance with RFC Section 7.3 & 7.4:
- *   - Instant startup with mmap lexicon (<100 ms first key).
- *   - Background n-gram + GGUF/ZYPLE001 LM attachment on the same thread.
- *   - Bounded wait (ZY_RANK_TIMEOUT_MS) on keystroke rank so Fcitx5 never stalls.
- *   - `zy_engine_trim(eng, ZY_TRIM_AGGRESSIVE)` + `zy_engine_save(eng)` on
- *     focus-out / deactivate.
+ *   - Instant startup with mmap lexicon (<100 ms first key) and cooldown retry.
+ *   - Off-queue background n-gram (`zy_ngram_open`) + GGUF/ZYPLE001 LM
+ *     (`zy_lm_create`) loading with ownership handoff via `zy_engine_set_*`.
+ *   - Atomic generation cancellation + bounded wait (ZY_RANK_TIMEOUT_MS) on rank.
+ *   - Dirty-flag saves on focus-out/deactivate and `ZY_TRIM_LIGHT` on idle.
  */
+
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -72,73 +76,93 @@ std::vector<std::string> englishForms(const std::string &word) {
     return forms;
 }
 
+/* RAII ownership wrappers ensuring off-queue handles are always destroyed if
+ * shutdown races or engine creation failed before handoff to `zy_engine_set_*`. */
+struct OwnedNgram {
+    ZyNgram *ptr = nullptr;
+    explicit OwnedNgram(ZyNgram *p) noexcept : ptr(p) {}
+    ~OwnedNgram() {
+        if (ptr) zy_ngram_destroy(ptr);
+    }
+    OwnedNgram(const OwnedNgram &) = delete;
+    OwnedNgram &operator=(const OwnedNgram &) = delete;
+    ZyNgram *release() noexcept {
+        ZyNgram *p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+};
+
+struct OwnedLm {
+    ZyLm *ptr = nullptr;
+    explicit OwnedLm(ZyLm *p) noexcept : ptr(p) {}
+    ~OwnedLm() {
+        if (ptr) zy_lm_destroy(ptr);
+    }
+    OwnedLm(const OwnedLm &) = delete;
+    OwnedLm &operator=(const OwnedLm &) = delete;
+    ZyLm *release() noexcept {
+        ZyLm *p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+};
+
 /* ============================================================================
  * Serial Engine Worker (RFC Section 7.3 single-thread ownership)
  * ============================================================================ */
 
 class SerialEngine {
 public:
+    static constexpr auto kCreateRetryCooldown = std::chrono::seconds(5);
+    static constexpr auto kIdleTrimInterval = std::chrono::seconds(180);
+
     SerialEngine() {
         zy_linux_resolve_paths(&paths_, nullptr);
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 2;
         n_threads_ = static_cast<int32_t>(std::min<unsigned>(hw, 4));
         worker_ = std::thread([this]() { runLoop(); });
-
-        /* Queue deferred background attachment of n-gram and GGUF/ZYPLE001 LM. */
-        post([this](ZyEngine *eng) {
-            if (!eng) return;
-            if (paths_.ngram_mmap[0]) {
-                ZyStatus st = zy_engine_attach_ngram(eng, paths_.ngram_mmap);
-                if (st != ZY_OK) {
-                    FCITX_WARN() << "zhiyin: attach_ngram failed (" << static_cast<int>(st)
-                                 << "): " << zy_engine_last_error(eng);
-                }
-            }
-            if (paths_.gguf_path[0]) {
-                ZyStatus st = zy_engine_attach_lm(
-                    eng,
-                    paths_.gguf_path,
-                    paths_.ple_path[0] ? paths_.ple_path : nullptr,
-                    paths_.tokenizer_path[0] ? paths_.tokenizer_path : nullptr,
-                    ZY_BACKEND_CPU,
-                    n_threads_,
-                    512
-                );
-                if (st != ZY_OK) {
-                    FCITX_WARN() << "zhiyin: attach_lm failed (" << static_cast<int>(st)
-                                 << "): " << zy_engine_last_error(eng);
-                }
-            }
-            has_lm_.store(zy_engine_has_lm(eng));
-            degraded_.store(zy_engine_is_degraded(eng));
-        });
     }
 
     ~SerialEngine() {
+        stopping_atomic_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(mu_);
             stopping_ = true;
-            queue_.push_back([](ZyEngine *eng) {
-                if (eng) {
-                    zy_engine_save(eng);
-                    zy_engine_destroy(eng);
-                }
-            });
         }
         cv_.notify_one();
         if (worker_.joinable()) {
             worker_.join();
+        }
+        if (loader_.joinable()) {
+            loader_.join();
         }
     }
 
     SerialEngine(const SerialEngine &) = delete;
     SerialEngine &operator=(const SerialEngine &) = delete;
 
+    void cancelPendingRanks() noexcept {
+        rank_gen_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     void setContext(std::string before, std::string after, int32_t deleted, int32_t cut) {
-        post([b = std::move(before), a = std::move(after), deleted, cut](ZyEngine *eng) {
+        post([this, b = std::move(before), a = std::move(after), deleted, cut](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_set_context(eng, b.c_str(), a.empty() ? nullptr : a.c_str(), deleted, cut);
+            if (!has_last_ctx_ || b != last_before_) {
+                (void)zy_engine_observe_context(eng, b.c_str(), cut);
+                (void)zy_engine_set_context(eng, b.c_str(), a.empty() ? nullptr : a.c_str(), deleted, cut);
+                last_before_ = b;
+                last_after_ = a;
+                has_last_ctx_ = true;
+                dirty_ = true;
+                idle_trimmed_ = false;
+            } else if (a != last_after_ || deleted > 0) {
+                (void)zy_engine_set_context(eng, b.c_str(), a.empty() ? nullptr : a.c_str(), deleted, cut);
+                last_after_ = a;
+                idle_trimmed_ = false;
+            }
         });
     }
 
@@ -147,16 +171,34 @@ public:
             std::mutex mu;
             std::condition_variable cv;
             bool done = false;
+            bool superseded = false;
             RankSnapshot snap;
         };
         auto st = std::make_shared<State>();
+        const uint64_t gen = rank_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-        post([this, st, symbols, raw_keys](ZyEngine *eng) {
+        post([this, st, symbols, raw_keys, gen](ZyEngine *eng) {
+            if (gen != rank_gen_.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> lock(st->mu);
+                    st->superseded = true;
+                    st->done = true;
+                }
+                st->cv.notify_one();
+                return;
+            }
+
             RankSnapshot out;
+            bool should_precompute_key1 = false;
             if (eng) {
                 const ZyRankResult *res = nullptr;
-                out.status = zy_engine_rank(eng, symbols.c_str(), raw_keys.c_str(), &res);
-                if (res && (out.status == ZY_OK || out.status == ZY_ERR_DEGRADED)) {
+                out.status = zy_engine_rank(
+                    eng,
+                    symbols.c_str(),
+                    raw_keys.empty() ? nullptr : raw_keys.c_str(),
+                    &res
+                );
+                if (res && res->candidates && (out.status == ZY_OK || out.status == ZY_ERR_DEGRADED)) {
                     out.candidates.reserve(res->count);
                     for (size_t i = 0; i < res->count; ++i) {
                         if (res->candidates[i]) {
@@ -170,8 +212,13 @@ public:
                     out.degraded = zy_engine_is_degraded(eng);
                 }
                 out.has_lm = zy_engine_has_lm(eng);
-                has_lm_.store(out.has_lm);
-                degraded_.store(out.degraded);
+                has_lm_.store(out.has_lm, std::memory_order_relaxed);
+                degraded_.store(out.degraded, std::memory_order_relaxed);
+                idle_trimmed_ = false;
+                should_precompute_key1 =
+                    (out.status == ZY_OK || out.status == ZY_ERR_DEGRADED) &&
+                    out.has_lm &&
+                    zy_utf8_char_count(symbols.c_str()) == 1;
             }
             {
                 std::lock_guard<std::mutex> lock(st->mu);
@@ -179,39 +226,61 @@ public:
                 st->done = true;
             }
             st->cv.notify_one();
+
+            /* Restrict CPU precompute to key-1 (ZY_PRECOMPUTE_FOR_SYMBOL) only,
+             * after notifying the UI waiter and only if still current. */
+            if (eng && should_precompute_key1 &&
+                !stopping_atomic_.load(std::memory_order_acquire) &&
+                rank_gen_.load(std::memory_order_acquire) == gen) {
+                (void)zy_engine_precompute(eng, ZY_PRECOMPUTE_FOR_SYMBOL, symbols.c_str());
+            }
         });
 
         std::unique_lock<std::mutex> lock(st->mu);
         if (!st->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]() { return st->done; })) {
             return std::nullopt;
         }
+        if (st->superseded) {
+            return std::nullopt;
+        }
         return std::move(st->snap);
     }
 
     void commit(std::string word, std::string symbols) {
-        post([w = std::move(word), s = std::move(symbols)](ZyEngine *eng) {
+        cancelPendingRanks();
+        post([this, w = std::move(word), s = std::move(symbols)](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
-            zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, nullptr);
+            (void)zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
+            has_last_ctx_ = false;
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
     void commitEnglish(std::string word) {
-        post([w = std::move(word)](ZyEngine *eng) {
+        cancelPendingRanks();
+        post([this, w = std::move(word)](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_commit_english(eng, w.c_str());
-            zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, nullptr);
+            (void)zy_engine_commit_english(eng, w.c_str());
+            has_last_ctx_ = false;
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
     void commitText(std::string text) {
-        post([t = std::move(text)](ZyEngine *eng) {
+        cancelPendingRanks();
+        post([this, t = std::move(text)](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_commit_text(eng, t.c_str());
+            (void)zy_engine_commit_text(eng, t.c_str());
+            has_last_ctx_ = false;
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
     std::optional<std::string> undo(int timeout_ms) {
+        cancelPendingRanks();
         struct State {
             std::mutex mu;
             std::condition_variable cv;
@@ -220,13 +289,16 @@ public:
         };
         auto st = std::make_shared<State>();
 
-        post([st](ZyEngine *eng) {
+        post([this, st](ZyEngine *eng) {
             std::optional<std::string> res;
             if (eng) {
                 const char *text = nullptr;
                 if (zy_engine_undo(eng, &text) == ZY_OK && text && text[0]) {
                     res = std::string(text);
                 }
+                has_last_ctx_ = false;
+                dirty_ = true;
+                idle_trimmed_ = false;
             }
             {
                 std::lock_guard<std::mutex> lock(st->mu);
@@ -243,18 +315,12 @@ public:
         return std::move(st->undone);
     }
 
-    void precomputeAfterContext() {
-        post([](ZyEngine *eng) {
-            if (!eng) return;
-            zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, nullptr);
-        });
-    }
-
-    void trimAndSave(ZyTrimLevel level) {
-        post([level](ZyEngine *eng) {
-            if (!eng) return;
-            zy_engine_trim(eng, static_cast<int32_t>(level));
-            zy_engine_save(eng);
+    void saveIfDirty() {
+        post([this](ZyEngine *eng) {
+            if (!eng || !dirty_) return;
+            if (zy_engine_save(eng) == ZY_OK) {
+                dirty_ = false;
+            }
         });
     }
 
@@ -270,54 +336,178 @@ private:
         cv_.notify_one();
     }
 
-    void runLoop() {
-        ZyEngine *eng = nullptr;
-        if (zy_api_version() != ZY_API_VERSION) {
-            FCITX_ERROR() << "zhiyin: C-ABI version mismatch (lib=" << zy_api_version()
-                          << ", header=" << ZY_API_VERSION << ")";
-        } else {
-            ZyEngineConfig cfg = zy_engine_default_config();
-            cfg.data_dir = paths_.data_dir[0] ? paths_.data_dir : nullptr;
-            cfg.lexicon_mmap = paths_.lexicon_mmap[0] ? paths_.lexicon_mmap : nullptr;
-            cfg.ngram_mmap = nullptr;
-            cfg.personal_path = paths_.personal_path[0] ? paths_.personal_path : nullptr;
-            cfg.config_path = paths_.config_path[0] ? paths_.config_path : nullptr;
-            cfg.builtin_packs_dir = paths_.builtin_packs_dir[0] ? paths_.builtin_packs_dir : nullptr;
-            cfg.user_packs_dir = paths_.user_packs_dir[0] ? paths_.user_packs_dir : nullptr;
-            cfg.v03_dir = paths_.v03_dir[0] ? paths_.v03_dir : nullptr;
-            cfg.top_k = 50;
-            cfg.max_prefix_cache = 512;
-            cfg.enable_swaps = true;
-            cfg.enable_fuzzy = true;
-            cfg.enable_ngram_fusion = true;
-            cfg.load_enabled_packs = true;
+    void maybeStartLoader() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_ || loader_started_) return;
+        loader_started_ = true;
+        loader_ = std::thread([this]() { runLoader(); });
+    }
 
-            ZyStatus st = zy_engine_create(&cfg, &eng);
-            if (st != ZY_OK || !eng) {
-                FCITX_ERROR() << "zhiyin: zy_engine_create failed (" << static_cast<int>(st) << ")";
-                eng = nullptr;
+    void runLoader() {
+        if (!stopping_atomic_.load(std::memory_order_acquire) && paths_.ngram_mmap[0]) {
+            ZyNgram *raw_ng = nullptr;
+            ZyStatus st = zy_ngram_open(paths_.ngram_mmap, &raw_ng);
+            if (st == ZY_OK && raw_ng) {
+                auto owned = std::make_shared<OwnedNgram>(raw_ng);
+                if (!stopping_atomic_.load(std::memory_order_acquire)) {
+                    post([owned](ZyEngine *eng) {
+                        if (!eng) return; /* ~OwnedNgram destroys raw_ng */
+                        ZyStatus set_st = zy_engine_set_ngram(eng, owned->release());
+                        if (set_st != ZY_OK) {
+                            FCITX_WARN() << "zhiyin: zy_engine_set_ngram failed ("
+                                         << static_cast<int>(set_st) << "): "
+                                         << zy_engine_last_error(eng);
+                        }
+                    });
+                }
             } else {
-                has_lm_.store(zy_engine_has_lm(eng));
-                degraded_.store(zy_engine_is_degraded(eng));
+                FCITX_WARN() << "zhiyin: zy_ngram_open failed (" << static_cast<int>(st)
+                             << "): " << zy_engine_last_error(nullptr);
             }
         }
 
+        if (!stopping_atomic_.load(std::memory_order_acquire) && paths_.gguf_path[0]) {
+            ZyLm *raw_lm = nullptr;
+            ZyStatus st = zy_lm_create(
+                paths_.gguf_path,
+                paths_.ple_path[0] ? paths_.ple_path : nullptr,
+                paths_.tokenizer_path[0] ? paths_.tokenizer_path : nullptr,
+                ZY_BACKEND_CPU,
+                n_threads_,
+                512,
+                &raw_lm
+            );
+            if (st == ZY_OK && raw_lm) {
+                auto owned = std::make_shared<OwnedLm>(raw_lm);
+                if (!stopping_atomic_.load(std::memory_order_acquire)) {
+                    post([this, owned](ZyEngine *eng) {
+                        if (!eng) return; /* ~OwnedLm destroys raw_lm */
+                        ZyStatus set_st = zy_engine_set_lm(eng, owned->release());
+                        if (set_st != ZY_OK) {
+                            FCITX_WARN() << "zhiyin: zy_engine_set_lm failed ("
+                                         << static_cast<int>(set_st) << "): "
+                                         << zy_engine_last_error(eng);
+                        }
+                        has_lm_.store(zy_engine_has_lm(eng), std::memory_order_relaxed);
+                        degraded_.store(zy_engine_is_degraded(eng), std::memory_order_relaxed);
+                        idle_trimmed_ = false;
+                    });
+                }
+            } else {
+                FCITX_WARN() << "zhiyin: zy_lm_create failed (" << static_cast<int>(st)
+                             << "): " << zy_engine_last_error(nullptr);
+            }
+        }
+    }
+
+    ZyEngine *ensureEngine(ZyEngine *&eng) {
+        if (eng) return eng;
+        if (stopping_atomic_.load(std::memory_order_acquire)) return nullptr;
+
+        auto now = std::chrono::steady_clock::now();
+        if (has_create_attempt_ && (now - last_create_attempt_) < kCreateRetryCooldown) {
+            return nullptr;
+        }
+        has_create_attempt_ = true;
+        last_create_attempt_ = now;
+
+        if (zy_api_version() != ZY_API_VERSION) {
+            FCITX_ERROR() << "zhiyin: C-ABI version mismatch (lib=" << zy_api_version()
+                          << ", header=" << ZY_API_VERSION << ")";
+            return nullptr;
+        }
+
+        ZyEngineConfig cfg = zy_engine_default_config();
+        cfg.data_dir = paths_.data_dir[0] ? paths_.data_dir : nullptr;
+        cfg.lexicon_mmap = paths_.lexicon_mmap[0] ? paths_.lexicon_mmap : nullptr;
+        cfg.ngram_mmap = nullptr; /* loaded off-queue via zy_ngram_open */
+        cfg.personal_path = paths_.personal_path[0] ? paths_.personal_path : nullptr;
+        cfg.config_path = paths_.config_path[0] ? paths_.config_path : nullptr;
+        cfg.builtin_packs_dir = paths_.builtin_packs_dir[0] ? paths_.builtin_packs_dir : nullptr;
+        cfg.user_packs_dir = paths_.user_packs_dir[0] ? paths_.user_packs_dir : nullptr;
+        cfg.v03_dir = paths_.v03_dir[0] ? paths_.v03_dir : nullptr;
+        cfg.top_k = 50;
+        cfg.max_prefix_cache = 512;
+        cfg.enable_swaps = true;
+        cfg.enable_fuzzy = true;
+        cfg.enable_ngram_fusion = true;
+        cfg.load_enabled_packs = true;
+
+        ZyEngine *created = nullptr;
+        ZyStatus st = zy_engine_create(&cfg, &created);
+        if ((st != ZY_OK && st != ZY_ERR_DEGRADED) || !created) {
+            FCITX_ERROR() << "zhiyin: zy_engine_create failed (" << static_cast<int>(st)
+                          << "): " << zy_engine_last_error(nullptr);
+            return nullptr;
+        }
+
+        eng = created;
+        has_lm_.store(zy_engine_has_lm(eng), std::memory_order_relaxed);
+        degraded_.store(zy_engine_is_degraded(eng), std::memory_order_relaxed);
+        maybeStartLoader();
+        return eng;
+    }
+
+    void runLoop() {
+        ZyEngine *eng = nullptr;
+        (void)ensureEngine(eng);
+
         for (;;) {
             TaskFn task;
-            bool exit_after = false;
+            bool do_idle_trim = false;
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait(lock, [&]() { return !queue_.empty(); });
-                task = std::move(queue_.front());
-                queue_.pop_front();
-                if (stopping_ && queue_.empty()) {
-                    exit_after = true;
+                if (queue_.empty() && !stopping_) {
+                    if (eng && !idle_trimmed_) {
+                        if (!cv_.wait_for(lock, kIdleTrimInterval,
+                                          [&]() { return !queue_.empty() || stopping_; })) {
+                            do_idle_trim = true;
+                        }
+                    } else {
+                        cv_.wait(lock, [&]() { return !queue_.empty() || stopping_; });
+                    }
+                }
+                if (stopping_) {
+                    /* Drain remaining tasks with nullptr engine so sync replies wake up
+                     * and any unattached OwnedLm/OwnedNgram are destroyed cleanly. */
+                    std::deque<TaskFn> remaining;
+                    remaining.swap(queue_);
+                    lock.unlock();
+                    for (auto &rem : remaining) {
+                        rem(nullptr);
+                    }
+                    if (eng) {
+                        if (dirty_) {
+                            (void)zy_engine_save(eng);
+                            dirty_ = false;
+                        }
+                        zy_engine_destroy(eng);
+                        eng = nullptr;
+                    }
+                    break;
+                }
+                if (!queue_.empty()) {
+                    task = std::move(queue_.front());
+                    queue_.pop_front();
                 }
             }
-            task(eng);
-            if (exit_after) {
-                eng = nullptr;
-                break;
+
+            if (do_idle_trim && !task) {
+                if (eng) {
+                    (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
+                    if (dirty_ && zy_engine_save(eng) == ZY_OK) {
+                        dirty_ = false;
+                    }
+                    idle_trimmed_ = true;
+                }
+                continue;
+            }
+
+            if (task) {
+                if (!eng) {
+                    (void)ensureEngine(eng);
+                }
+                task(eng);
             }
         }
     }
@@ -328,9 +518,23 @@ private:
     std::condition_variable cv_;
     std::deque<TaskFn> queue_;
     bool stopping_ = false;
+    bool loader_started_ = false;
     std::thread worker_;
+    std::thread loader_;
+
+    std::atomic<bool> stopping_atomic_{false};
+    std::atomic<uint64_t> rank_gen_{0};
     std::atomic<bool> has_lm_{false};
     std::atomic<bool> degraded_{false};
+
+    /* Worker-thread-only state */
+    bool has_create_attempt_ = false;
+    std::chrono::steady_clock::time_point last_create_attempt_{};
+    bool dirty_ = false;
+    bool idle_trimmed_ = true;
+    bool has_last_ctx_ = false;
+    std::string last_before_;
+    std::string last_after_;
 };
 
 } /* anonymous namespace */
@@ -383,6 +587,8 @@ public:
         for (char k : raw_keys) {
             if (const char *sym = zy_dachen_symbol(k)) {
                 symbols_utf8.append(sym);
+            } else if (k != '\0') {
+                symbols_utf8.push_back(k);
             }
         }
     }
@@ -399,13 +605,12 @@ public:
     void activate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
         auto *ic = event.inputContext();
         readSurroundingContext(ic);
-        engine_.precomputeAfterContext();
     }
 
     void deactivate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
         auto *ic = event.inputContext();
         finishAll(ic);
-        engine_.trimAndSave(ZY_TRIM_AGGRESSIVE);
+        engine_.saveIfDirty();
     }
 
     void reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
@@ -522,17 +727,38 @@ public:
             app_behind = true;
         }
 
-        /* Shift + ASCII letter starts an English word */
+        /* Shift + ASCII letter:
+         * - Inside active Zhuyin composition, keep exact Shift-cased letter in
+         *   the unified composition buffer for mixed code-switching (matches macOS).
+         * - Outside composition, start standalone Shift-English word mode. */
         if (shift && ch && std::isalpha(static_cast<unsigned char>(ch))) {
             if (!st->raw_keys.empty()) {
-                commitIndex(ic, st->cursor, false);
-            } else {
+                if (st->raw_keys.size() < ZY_MAX_SYMBOLS) {
+                    st->raw_keys.push_back(ch);
+                    rankAndUpdateUI(ic);
+                }
+                event.filterAndAccept();
+                return;
+            }
+            if (!app_behind) {
                 readSurroundingContext(ic);
             }
             st->in_english = true;
             st->english_word.assign(1, ch);
             st->english_case = 0;
             updateUI(ic);
+            event.filterAndAccept();
+            return;
+        }
+
+        /* Technical symbols ('_', and ':' after a space in raw_keys) stay inside
+         * the unified composition buffer for mixed code-switching (matches macOS). */
+        if (!st->raw_keys.empty() && ch &&
+            (ch == '_' || (ch == ':' && st->raw_keys.find(' ') != std::string::npos))) {
+            if (st->raw_keys.size() < ZY_MAX_SYMBOLS) {
+                st->raw_keys.push_back(ch);
+                rankAndUpdateUI(ic);
+            }
             event.filterAndAccept();
             return;
         }
@@ -644,7 +870,7 @@ private:
         int32_t deleted = st->deleted_since_insert;
         if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) ||
             !ic->surroundingText().isValid()) {
-            engine_.setContext("", "", deleted, -1);
+            /* Surrounding text unavailable: do NOT wipe engine context (H1). */
             return;
         }
 
@@ -722,6 +948,7 @@ private:
     }
 
     void clearAndUpdateUI(fcitx::InputContext *ic) {
+        engine_.cancelPendingRanks();
         auto *st = ic->propertyFor(&factory_);
         st->clearComposition();
         updateUI(ic);

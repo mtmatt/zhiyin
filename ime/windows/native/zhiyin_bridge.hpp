@@ -133,75 +133,188 @@ inline std::vector<std::string> english_forms(const std::string &word) {
     return forms;
 }
 
-/* Portable UTF-8 -> UTF-16 converter (handles BMP and astral surrogate pairs). */
+/* Portable UTF-8 code point counter. */
+inline size_t utf8_char_count(const std::string &utf8) noexcept {
+    size_t count = 0;
+    for (unsigned char c : utf8) {
+        if ((c & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/* Strictly parse a boolean field `"key": true|false` from a JSON object.
+ * Skips string literals (handling escapes) and rejects substring matches. */
+inline bool parse_json_bool_field(const std::string &json, const char *key, bool &out_val) noexcept {
+    if (!key) return false;
+    const size_t key_len = std::char_traits<char>::length(key);
+    const size_t n = json.size();
+    size_t i = 0;
+    while (i < n) {
+        if (json[i] != '"') {
+            ++i;
+            continue;
+        }
+        const size_t str_start = ++i;
+        while (i < n && json[i] != '"') {
+            if (json[i] == '\\' && i + 1 < n) {
+                i += 2;
+            } else {
+                ++i;
+            }
+        }
+        if (i >= n || json[i] != '"') break;
+        const size_t str_len = i - str_start;
+        ++i;
+
+        size_t q = i;
+        while (q < n && std::isspace(static_cast<unsigned char>(json[q]))) ++q;
+        if (q >= n || json[q] != ':') {
+            continue;
+        }
+        ++q;
+        while (q < n && std::isspace(static_cast<unsigned char>(json[q]))) ++q;
+
+        if (str_len == key_len && json.compare(str_start, str_len, key, key_len) == 0) {
+            auto is_delim = [&](size_t pos) {
+                return pos >= n || json[pos] == ',' || json[pos] == '}' ||
+                       std::isspace(static_cast<unsigned char>(json[pos]));
+            };
+            if (q + 4 <= n && json.compare(q, 4, "true") == 0 && is_delim(q + 4)) {
+                out_val = true;
+                return true;
+            }
+            if (q + 5 <= n && json.compare(q, 5, "false") == 0 && is_delim(q + 5)) {
+                out_val = false;
+                return true;
+            }
+            return false;
+        }
+        i = q;
+    }
+    return false;
+}
+
+/* Portable UTF-8 -> UTF-16 converter: strictly validates continuation bytes,
+ * overlong encodings, UTF-16 surrogate range, and Unicode max (U+10FFFF),
+ * replacing any invalid byte/sequence with U+FFFD. */
 inline std::u16string utf8_to_utf16(const std::string &utf8) {
     std::u16string out;
     out.reserve(utf8.size());
     size_t i = 0;
     const size_t n = utf8.size();
     while (i < n) {
-        uint32_t cp = 0;
-        unsigned char c = static_cast<unsigned char>(utf8[i]);
-        if (c < 0x80) {
-            cp = c;
+        uint32_t cp = 0xFFFDu;
+        const unsigned char c0 = static_cast<unsigned char>(utf8[i]);
+        if (c0 < 0x80u) {
+            cp = c0;
             i += 1;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
-            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu);
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
-            cp = ((c & 0x0Fu) << 12) |
-                 ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 6) |
-                 (static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu);
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
-            cp = ((c & 0x07u) << 18) |
-                 ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 12) |
-                 ((static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu) << 6) |
-                 (static_cast<unsigned char>(utf8[i + 3]) & 0x3Fu);
-            i += 4;
+        } else if ((c0 & 0xE0u) == 0xC0u) {
+            if (i + 1 < n) {
+                const unsigned char c1 = static_cast<unsigned char>(utf8[i + 1]);
+                if ((c1 & 0xC0u) == 0x80u) {
+                    const uint32_t v = ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+                    if (v >= 0x80u) {
+                        cp = v;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((c0 & 0xF0u) == 0xE0u) {
+            if (i + 2 < n) {
+                const unsigned char c1 = static_cast<unsigned char>(utf8[i + 1]);
+                const unsigned char c2 = static_cast<unsigned char>(utf8[i + 2]);
+                if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+                    const uint32_t v = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+                    if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) {
+                        cp = v;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((c0 & 0xF8u) == 0xF0u) {
+            if (i + 3 < n) {
+                const unsigned char c1 = static_cast<unsigned char>(utf8[i + 1]);
+                const unsigned char c2 = static_cast<unsigned char>(utf8[i + 2]);
+                const unsigned char c3 = static_cast<unsigned char>(utf8[i + 3]);
+                if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+                    const uint32_t v = ((c0 & 0x07u) << 18) |
+                                       ((c1 & 0x3Fu) << 12) |
+                                       ((c2 & 0x3Fu) << 6) |
+                                       (c3 & 0x3Fu);
+                    if (v >= 0x10000u && v <= 0x10FFFFu) {
+                        cp = v;
+                        i += 4;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
         } else {
-            cp = 0xFFFD;
             i += 1;
         }
 
-        if (cp <= 0xFFFF) {
+        if (cp <= 0xFFFFu) {
             out.push_back(static_cast<char16_t>(cp));
-        } else if (cp <= 0x10FFFF) {
-            cp -= 0x10000;
-            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
-            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            cp -= 0x10000u;
+            out.push_back(static_cast<char16_t>(0xD800u + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00u + (cp & 0x3FFu)));
         }
     }
     return out;
 }
 
-/* Portable UTF-16 -> UTF-8 converter. */
+/* Portable UTF-16 -> UTF-8 converter: handles surrogate pairs and replaces
+ * unpaired high/low surrogates with U+FFFD so output is always valid UTF-8. */
 inline std::string utf16_to_utf8(const char16_t *data, size_t len) {
     std::string out;
+    if (!data || len == 0) return out;
     out.reserve(len * 2);
     for (size_t i = 0; i < len; ++i) {
         uint32_t cp = data[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
-            uint32_t lo = data[i + 1];
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 1 < len && data[i + 1] >= 0xDC00u && data[i + 1] <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (static_cast<uint32_t>(data[i + 1]) - 0xDC00u));
                 ++i;
+            } else {
+                cp = 0xFFFDu; /* unpaired high surrogate */
             }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu; /* unpaired low surrogate */
         }
-        if (cp < 0x80) {
+
+        if (cp < 0x80u) {
             out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
         } else {
-            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
         }
     }
     return out;
@@ -238,8 +351,41 @@ struct RankSnapshot {
     ZyStatus status = ZY_ERR_INTERNAL;
 };
 
+struct OwnedNgram {
+    ZyNgram *ptr = nullptr;
+    explicit OwnedNgram(ZyNgram *p) noexcept : ptr(p) {}
+    ~OwnedNgram() {
+        if (ptr) zy_ngram_destroy(ptr);
+    }
+    OwnedNgram(const OwnedNgram &) = delete;
+    OwnedNgram &operator=(const OwnedNgram &) = delete;
+    ZyNgram *release() noexcept {
+        ZyNgram *p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+};
+
+struct OwnedLm {
+    ZyLm *ptr = nullptr;
+    explicit OwnedLm(ZyLm *p) noexcept : ptr(p) {}
+    ~OwnedLm() {
+        if (ptr) zy_lm_destroy(ptr);
+    }
+    OwnedLm(const OwnedLm &) = delete;
+    OwnedLm &operator=(const OwnedLm &) = delete;
+    ZyLm *release() noexcept {
+        ZyLm *p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+};
+
 class ZhiyinEngineBridge {
 public:
+    static constexpr auto kCreateRetryCooldown = std::chrono::seconds(5);
+    static constexpr auto kIdleTrimInterval = std::chrono::seconds(180);
+
     ZhiyinEngineBridge() = default;
 
     ~ZhiyinEngineBridge() {
@@ -262,64 +408,71 @@ public:
         }
 
         stopping_ = false;
-        worker_ = std::thread([this]() { runLoop(); });
+        loader_started_ = false;
+        stopping_atomic_.store(false, std::memory_order_release);
+        rank_gen_.store(0, std::memory_order_relaxed);
+        has_create_attempt_ = false;
+        dirty_ = false;
+        idle_trimmed_ = true;
+        has_last_ctx_ = false;
+        last_before_.clear();
+        last_after_.clear();
 
-        /* Queue asynchronous n-gram + GGUF/ZYPLE001 LM attachment (RFC 7.4). */
-        post([this](ZyEngine *eng) {
-            if (!eng) return;
-            if (!cfg_.ngram_mmap.empty()) {
-                (void)zy_engine_attach_ngram(eng, cfg_.ngram_mmap.c_str());
-            }
-            if (!cfg_.gguf_path.empty()) {
-                (void)zy_engine_attach_lm(
-                    eng,
-                    cfg_.gguf_path.c_str(),
-                    cfg_.ple_path.empty() ? nullptr : cfg_.ple_path.c_str(),
-                    cfg_.tokenizer_path.empty() ? nullptr : cfg_.tokenizer_path.c_str(),
-                    ZY_BACKEND_CPU,
-                    cfg_.n_threads,
-                    cfg_.max_prefix_cache
-                );
-            }
-            has_lm_.store(zy_engine_has_lm(eng));
-            degraded_.store(zy_engine_is_degraded(eng));
-        });
+        worker_ = std::thread([this]() { runLoop(); });
         return true;
     }
 
     void shutdown() {
-        if (!worker_.joinable()) return;
+        stopping_atomic_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(mu_);
             stopping_ = true;
-            queue_.push_back([](ZyEngine *eng) {
-                if (eng) {
-                    zy_engine_save(eng);
-                    zy_engine_destroy(eng);
-                }
-            });
         }
         cv_.notify_one();
-        worker_.join();
-        ready_.store(false);
-        has_lm_.store(false);
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        if (loader_.joinable()) {
+            loader_.join();
+        }
+        loader_started_ = false;
+        ready_.store(false, std::memory_order_relaxed);
+        has_lm_.store(false, std::memory_order_relaxed);
     }
 
-    bool isReady() const noexcept { return ready_.load(); }
-    bool hasLm() const noexcept { return has_lm_.load(); }
-    bool isDegraded() const noexcept { return degraded_.load(); }
+    bool isReady() const noexcept { return ready_.load(std::memory_order_relaxed); }
+    bool hasLm() const noexcept { return has_lm_.load(std::memory_order_relaxed); }
+    bool isDegraded() const noexcept { return degraded_.load(std::memory_order_relaxed); }
+
+    void cancelPendingRanks() noexcept {
+        rank_gen_.fetch_add(1, std::memory_order_acq_rel);
+    }
 
     void setContext(std::string before, std::string after, int32_t deleted, int32_t cut) {
-        post([b = std::move(before), a = std::move(after), deleted, cut](ZyEngine *eng) {
+        post([this, b = std::move(before), a = std::move(after), deleted, cut](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_set_context(eng, b.c_str(), a.empty() ? nullptr : a.c_str(), deleted, cut);
+            if (!has_last_ctx_ || b != last_before_) {
+                (void)zy_engine_observe_context(eng, b.c_str(), cut);
+                (void)zy_engine_set_context(eng, b.c_str(), a.empty() ? nullptr : a.c_str(), deleted, cut);
+                last_before_ = b;
+                last_after_ = a;
+                has_last_ctx_ = true;
+                dirty_ = true;
+                idle_trimmed_ = false;
+            } else if (a != last_after_ || deleted > 0) {
+                (void)zy_engine_set_context(eng, b.c_str(), a.empty() ? nullptr : a.c_str(), deleted, cut);
+                last_after_ = a;
+                idle_trimmed_ = false;
+            }
         });
     }
 
     void observeContext(std::string before, int32_t cut) {
-        post([b = std::move(before), cut](ZyEngine *eng) {
+        post([this, b = std::move(before), cut](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_observe_context(eng, b.c_str(), cut);
+            (void)zy_engine_observe_context(eng, b.c_str(), cut);
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
@@ -332,12 +485,25 @@ public:
             std::mutex mu;
             std::condition_variable cv;
             bool done = false;
+            bool superseded = false;
             RankSnapshot snap;
         };
         auto reply = std::make_shared<Reply>();
+        const uint64_t gen = rank_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-        post([this, reply, symbols_utf8, raw_keys_utf8](ZyEngine *eng) {
+        post([this, reply, symbols_utf8, raw_keys_utf8, gen](ZyEngine *eng) {
+            if (gen != rank_gen_.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> lock(reply->mu);
+                    reply->superseded = true;
+                    reply->done = true;
+                }
+                reply->cv.notify_one();
+                return;
+            }
+
             RankSnapshot snap;
+            bool should_precompute_key1 = false;
             if (eng) {
                 const ZyRankResult *res = nullptr;
                 snap.status = zy_engine_rank(
@@ -346,7 +512,7 @@ public:
                     raw_keys_utf8.empty() ? nullptr : raw_keys_utf8.c_str(),
                     &res
                 );
-                if (res && (snap.status == ZY_OK || snap.status == ZY_ERR_DEGRADED)) {
+                if (res && res->candidates && (snap.status == ZY_OK || snap.status == ZY_ERR_DEGRADED)) {
                     snap.candidates.reserve(res->count);
                     for (size_t i = 0; i < res->count; ++i) {
                         if (res->candidates[i]) {
@@ -361,8 +527,13 @@ public:
                     snap.degraded = zy_engine_is_degraded(eng);
                 }
                 snap.has_lm = zy_engine_has_lm(eng);
-                has_lm_.store(snap.has_lm);
-                degraded_.store(snap.degraded);
+                has_lm_.store(snap.has_lm, std::memory_order_relaxed);
+                degraded_.store(snap.degraded, std::memory_order_relaxed);
+                idle_trimmed_ = false;
+                should_precompute_key1 =
+                    (snap.status == ZY_OK || snap.status == ZY_ERR_DEGRADED) &&
+                    snap.has_lm &&
+                    utf8_char_count(symbols_utf8) == 1;
             }
             {
                 std::lock_guard<std::mutex> lock(reply->mu);
@@ -370,6 +541,14 @@ public:
                 reply->done = true;
             }
             reply->cv.notify_one();
+
+            /* Restrict CPU precompute to key-1 (ZY_PRECOMPUTE_FOR_SYMBOL) only,
+             * after notifying the UI waiter and only if still current. */
+            if (eng && should_precompute_key1 &&
+                !stopping_atomic_.load(std::memory_order_acquire) &&
+                rank_gen_.load(std::memory_order_acquire) == gen) {
+                (void)zy_engine_precompute(eng, ZY_PRECOMPUTE_FOR_SYMBOL, symbols_utf8.c_str());
+            }
         });
 
         std::unique_lock<std::mutex> lock(reply->mu);
@@ -377,33 +556,47 @@ public:
                                 [&]() { return reply->done; })) {
             return std::nullopt;
         }
+        if (reply->superseded) {
+            return std::nullopt;
+        }
         return std::move(reply->snap);
     }
 
     void commit(std::string word_utf8, std::string symbols_utf8) {
-        post([w = std::move(word_utf8), s = std::move(symbols_utf8)](ZyEngine *eng) {
+        cancelPendingRanks();
+        post([this, w = std::move(word_utf8), s = std::move(symbols_utf8)](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
-            zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, nullptr);
+            (void)zy_engine_commit(eng, w.c_str(), s.empty() ? nullptr : s.c_str());
+            has_last_ctx_ = false;
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
     void commitEnglish(std::string text_utf8) {
-        post([t = std::move(text_utf8)](ZyEngine *eng) {
+        cancelPendingRanks();
+        post([this, t = std::move(text_utf8)](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_commit_english(eng, t.c_str());
-            zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, nullptr);
+            (void)zy_engine_commit_english(eng, t.c_str());
+            has_last_ctx_ = false;
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
     void commitText(std::string text_utf8) {
-        post([t = std::move(text_utf8)](ZyEngine *eng) {
+        cancelPendingRanks();
+        post([this, t = std::move(text_utf8)](ZyEngine *eng) {
             if (!eng) return;
-            zy_engine_commit_text(eng, t.c_str());
+            (void)zy_engine_commit_text(eng, t.c_str());
+            has_last_ctx_ = false;
+            dirty_ = true;
+            idle_trimmed_ = false;
         });
     }
 
     std::optional<std::string> undo(int timeout_ms = kRankTimeoutMs) {
+        cancelPendingRanks();
         struct Reply {
             std::mutex mu;
             std::condition_variable cv;
@@ -412,13 +605,16 @@ public:
         };
         auto reply = std::make_shared<Reply>();
 
-        post([reply](ZyEngine *eng) {
+        post([this, reply](ZyEngine *eng) {
             std::optional<std::string> out;
             if (eng) {
                 const char *undone = nullptr;
                 if (zy_engine_undo(eng, &undone) == ZY_OK && undone && undone[0]) {
                     out = std::string(undone);
                 }
+                has_last_ctx_ = false;
+                dirty_ = true;
+                idle_trimmed_ = false;
             }
             {
                 std::lock_guard<std::mutex> lock(reply->mu);
@@ -436,18 +632,12 @@ public:
         return std::move(reply->text);
     }
 
-    void precomputeAfterContext() {
-        post([](ZyEngine *eng) {
-            if (!eng) return;
-            zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, nullptr);
-        });
-    }
-
-    void trimAndSave(ZyTrimLevel level = ZY_TRIM_AGGRESSIVE) {
-        post([level](ZyEngine *eng) {
-            if (!eng) return;
-            zy_engine_trim(eng, static_cast<int32_t>(level));
-            zy_engine_save(eng);
+    void saveIfDirty() {
+        post([this](ZyEngine *eng) {
+            if (!eng || !dirty_) return;
+            if (zy_engine_save(eng) == ZY_OK) {
+                dirty_ = false;
+            }
         });
     }
 
@@ -463,12 +653,70 @@ private:
         cv_.notify_one();
     }
 
-    void runLoop() {
-        ZyEngine *eng = nullptr;
+    void maybeStartLoader() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_ || loader_started_) return;
+        loader_started_ = true;
+        loader_ = std::thread([this]() { runLoader(); });
+    }
+
+    void runLoader() {
+        if (!stopping_atomic_.load(std::memory_order_acquire) && !cfg_.ngram_mmap.empty()) {
+            ZyNgram *raw_ng = nullptr;
+            if (zy_ngram_open(cfg_.ngram_mmap.c_str(), &raw_ng) == ZY_OK && raw_ng) {
+                auto owned = std::make_shared<OwnedNgram>(raw_ng);
+                if (!stopping_atomic_.load(std::memory_order_acquire)) {
+                    post([owned](ZyEngine *eng) {
+                        if (!eng) return; /* ~OwnedNgram destroys raw_ng */
+                        (void)zy_engine_set_ngram(eng, owned->release());
+                    });
+                }
+            }
+        }
+
+        if (!stopping_atomic_.load(std::memory_order_acquire) && !cfg_.gguf_path.empty()) {
+            ZyLm *raw_lm = nullptr;
+            if (zy_lm_create(
+                    cfg_.gguf_path.c_str(),
+                    cfg_.ple_path.empty() ? nullptr : cfg_.ple_path.c_str(),
+                    cfg_.tokenizer_path.empty() ? nullptr : cfg_.tokenizer_path.c_str(),
+                    ZY_BACKEND_CPU,
+                    cfg_.n_threads,
+                    cfg_.max_prefix_cache,
+                    &raw_lm) == ZY_OK && raw_lm) {
+                auto owned = std::make_shared<OwnedLm>(raw_lm);
+                if (!stopping_atomic_.load(std::memory_order_acquire)) {
+                    post([this, owned](ZyEngine *eng) {
+                        if (!eng) return; /* ~OwnedLm destroys raw_lm */
+                        (void)zy_engine_set_lm(eng, owned->release());
+                        has_lm_.store(zy_engine_has_lm(eng), std::memory_order_relaxed);
+                        degraded_.store(zy_engine_is_degraded(eng), std::memory_order_relaxed);
+                        idle_trimmed_ = false;
+                    });
+                }
+            }
+        }
+    }
+
+    ZyEngine *ensureEngine(ZyEngine *&eng) {
+        if (eng) return eng;
+        if (stopping_atomic_.load(std::memory_order_acquire)) return nullptr;
+
+        auto now = std::chrono::steady_clock::now();
+        if (has_create_attempt_ && (now - last_create_attempt_) < kCreateRetryCooldown) {
+            return nullptr;
+        }
+        has_create_attempt_ = true;
+        last_create_attempt_ = now;
+
+        if (zy_api_version() != ZY_API_VERSION) {
+            return nullptr;
+        }
+
         ZyEngineConfig cfg = zy_engine_default_config();
         cfg.data_dir = cfg_.data_dir.empty() ? nullptr : cfg_.data_dir.c_str();
         cfg.lexicon_mmap = cfg_.lexicon_mmap.empty() ? nullptr : cfg_.lexicon_mmap.c_str();
-        cfg.ngram_mmap = nullptr; /* attached in background task */
+        cfg.ngram_mmap = nullptr; /* loaded off-queue via zy_ngram_open */
         cfg.personal_path = cfg_.personal_path.empty() ? nullptr : cfg_.personal_path.c_str();
         cfg.config_path = cfg_.config_path.empty() ? nullptr : cfg_.config_path.c_str();
         cfg.builtin_packs_dir = cfg_.builtin_packs_dir.empty() ? nullptr : cfg_.builtin_packs_dir.c_str();
@@ -481,28 +729,77 @@ private:
         cfg.enable_ngram_fusion = true;
         cfg.load_enabled_packs = true;
 
-        if (zy_engine_create(&cfg, &eng) == ZY_OK && eng != nullptr) {
-            ready_.store(true);
-            has_lm_.store(zy_engine_has_lm(eng));
-            degraded_.store(zy_engine_is_degraded(eng));
+        ZyEngine *created = nullptr;
+        ZyStatus st = zy_engine_create(&cfg, &created);
+        if ((st == ZY_OK || st == ZY_ERR_DEGRADED) && created != nullptr) {
+            eng = created;
+            ready_.store(true, std::memory_order_relaxed);
+            has_lm_.store(zy_engine_has_lm(eng), std::memory_order_relaxed);
+            degraded_.store(zy_engine_is_degraded(eng), std::memory_order_relaxed);
+            maybeStartLoader();
+            return eng;
         }
+        return nullptr;
+    }
+
+    void runLoop() {
+        ZyEngine *eng = nullptr;
+        (void)ensureEngine(eng);
 
         for (;;) {
             TaskFn fn;
-            bool exit_after = false;
+            bool do_idle_trim = false;
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait(lock, [&]() { return !queue_.empty(); });
-                fn = std::move(queue_.front());
-                queue_.pop_front();
-                if (stopping_ && queue_.empty()) {
-                    exit_after = true;
+                if (queue_.empty() && !stopping_) {
+                    if (eng && !idle_trimmed_) {
+                        if (!cv_.wait_for(lock, kIdleTrimInterval,
+                                          [&]() { return !queue_.empty() || stopping_; })) {
+                            do_idle_trim = true;
+                        }
+                    } else {
+                        cv_.wait(lock, [&]() { return !queue_.empty() || stopping_; });
+                    }
+                }
+                if (stopping_) {
+                    std::deque<TaskFn> remaining;
+                    remaining.swap(queue_);
+                    lock.unlock();
+                    for (auto &rem : remaining) {
+                        rem(nullptr);
+                    }
+                    if (eng) {
+                        if (dirty_) {
+                            (void)zy_engine_save(eng);
+                            dirty_ = false;
+                        }
+                        zy_engine_destroy(eng);
+                        eng = nullptr;
+                    }
+                    break;
+                }
+                if (!queue_.empty()) {
+                    fn = std::move(queue_.front());
+                    queue_.pop_front();
                 }
             }
-            fn(eng);
-            if (exit_after) {
-                eng = nullptr;
-                break;
+
+            if (do_idle_trim && !fn) {
+                if (eng) {
+                    (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
+                    if (dirty_ && zy_engine_save(eng) == ZY_OK) {
+                        dirty_ = false;
+                    }
+                    idle_trimmed_ = true;
+                }
+                continue;
+            }
+
+            if (fn) {
+                if (!eng) {
+                    (void)ensureEngine(eng);
+                }
+                fn(eng);
             }
         }
     }
@@ -512,10 +809,23 @@ private:
     std::condition_variable cv_;
     std::deque<TaskFn> queue_;
     bool stopping_ = false;
+    bool loader_started_ = false;
     std::thread worker_;
+    std::thread loader_;
+    std::atomic<bool> stopping_atomic_{false};
+    std::atomic<uint64_t> rank_gen_{0};
     std::atomic<bool> ready_{false};
     std::atomic<bool> has_lm_{false};
     std::atomic<bool> degraded_{false};
+
+    /* Worker-thread-only state */
+    bool has_create_attempt_ = false;
+    std::chrono::steady_clock::time_point last_create_attempt_{};
+    bool dirty_ = false;
+    bool idle_trimmed_ = true;
+    bool has_last_ctx_ = false;
+    std::string last_before_;
+    std::string last_after_;
 };
 
 /* ============================================================================
@@ -536,6 +846,8 @@ public:
     bool isComposing() const noexcept { return !raw_keys_.empty() || in_english_; }
     bool isZhuyinComposing() const noexcept { return !raw_keys_.empty(); }
     bool isEnglishComposing() const noexcept { return in_english_; }
+    bool hasRanking() const noexcept { return has_ranking_; }
+    bool hasSpaceInRawKeys() const noexcept { return raw_keys_.find(' ') != std::string::npos; }
 
     const std::string &rawKeys() const noexcept { return raw_keys_; }
     const std::string &symbolsUtf8() const noexcept { return symbols_utf8_; }
@@ -571,6 +883,16 @@ public:
         return true;
     }
 
+    /* Mixed code-switching literal (Shift+letter, '_', ':' after space) inside
+     * an active Zhuyin composition (matches macOS InputController). */
+    bool appendMixedChar(char ch) {
+        if (raw_keys_.empty() || ch == '\0') return false;
+        if (raw_keys_.size() >= kMaxSymbols) return true;
+        raw_keys_.push_back(ch);
+        symbols_utf8_.push_back(ch);
+        return true;
+    }
+
     bool popDachenKey() {
         if (raw_keys_.empty()) return false;
         raw_keys_.pop_back();
@@ -578,6 +900,8 @@ public:
         for (char k : raw_keys_) {
             if (const char *sym = dachen_symbol(k)) {
                 symbols_utf8_.append(sym);
+            } else if (k != '\0') {
+                symbols_utf8_.push_back(k);
             }
         }
         return !raw_keys_.empty();

@@ -4,18 +4,25 @@
  * Calls `zy_engine_*` directly via `zhiyin_core.h` (linked against
  * `libzhiyin_core.so`). A single dedicated serial worker thread owns the
  * `ZyEngine *` handle in accordance with RFC Section 7.3:
- *   - Engine creation runs immediately with lexicon/mmap (<100 ms first key).
- *   - N-gram and GGUF/ZYPLE001 LM attachment run asynchronously on the same
- *     serial thread (RFC Section 7.4).
- *   - Keystroke ranking waits up to ZY_RANK_TIMEOUT_MS so the IBus main loop
- *     never blocks; on timeout the previous candidate list remains displayed.
- *   - Focus-out triggers `zy_engine_trim(eng, ZY_TRIM_AGGRESSIVE)` and
- *     `zy_engine_save(eng)` to release mmap pages and persist personal counts.
+ *   - Engine creation runs immediately with lexicon/mmap (<100 ms first key),
+ *     with cooldown retry if initial creation fails.
+ *   - N-gram (`zy_ngram_open`) and GGUF/ZYPLE001 LM (`zy_lm_create`) load on a
+ *     separate background loader thread and hand ownership to `zy_engine_set_*`
+ *     on the serial worker thread (RFC Section 7.4).
+ *   - Keystroke ranking uses atomic generation cancellation and waits up to
+ *     ZY_RANK_TIMEOUT_MS so the IBus main loop never blocks.
+ *   - Focus-out persists personal counts only when dirty; idle timeout triggers
+ *     `zy_engine_trim(eng, ZY_TRIM_LIGHT)`.
  */
+
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,22 +40,23 @@
 #define ZY_MAX_CANDIDATES 64
 #define ZY_MAX_SYM_BYTES (ZY_MAX_SYMBOLS * 4 + 1)
 #define ZY_MAX_ENGLISH 128
+#define ZY_CREATE_RETRY_COOLDOWN_MS 5000
+#define ZY_IDLE_TRIM_SECS 180
 
 /* ============================================================================
  * Serial Engine Worker (RFC Section 7.3 single-thread ownership)
  * ============================================================================ */
 
 typedef enum ZyTaskKind {
-    ZY_TASK_ATTACH_MODELS = 0,
+    ZY_TASK_SET_NGRAM = 0,
+    ZY_TASK_SET_LM,
     ZY_TASK_SET_CONTEXT,
     ZY_TASK_RANK,
     ZY_TASK_COMMIT,
     ZY_TASK_COMMIT_ENGLISH,
     ZY_TASK_COMMIT_TEXT,
     ZY_TASK_UNDO,
-    ZY_TASK_PRECOMPUTE,
-    ZY_TASK_TRIM,
-    ZY_TASK_SAVE,
+    ZY_TASK_SAVE_IF_DIRTY,
     ZY_TASK_SHUTDOWN
 } ZyTaskKind;
 
@@ -64,11 +72,14 @@ typedef struct ZyRankSnapshot {
 
 typedef struct ZyTask {
     ZyTaskKind kind;
-    /* String payloads (owned by task) */
+    /* String / object payloads (owned by task until transferred) */
     char *s1;
     char *s2;
     int32_t i1;
     int32_t i2;
+    uint64_t generation;
+    ZyNgram *ngram;
+    ZyLm *lm;
 
     /* Synchronous reply support */
     bool want_reply;
@@ -85,7 +96,9 @@ typedef struct ZyTask {
 
 typedef struct ZySerialWorker {
     pthread_t thread;
+    pthread_t loader_thread;
     bool started;
+    bool loader_started;
     ZyLinuxPaths paths;
     int32_t n_threads;
 
@@ -95,10 +108,12 @@ typedef struct ZySerialWorker {
     ZyTask *tail;
     bool stopping;
 
-    /* Atomic-like status mirrors updated on worker thread */
-    volatile int ready;
-    volatile int has_lm;
-    volatile int degraded;
+    /* Atomic status & cancellation counters */
+    _Atomic bool stopping_atomic;
+    _Atomic uint64_t rank_gen;
+    _Atomic int ready;
+    _Atomic int has_lm;
+    _Atomic int degraded;
 } ZySerialWorker;
 
 static ZySerialWorker g_worker;
@@ -116,6 +131,14 @@ static void zy_task_destroy(ZyTask *t) {
     free(t->s1);
     free(t->s2);
     free(t->undo_out);
+    if (t->ngram) {
+        zy_ngram_destroy(t->ngram);
+        t->ngram = NULL;
+    }
+    if (t->lm) {
+        zy_lm_destroy(t->lm);
+        t->lm = NULL;
+    }
     zy_rank_snapshot_free(t->rank_out);
     if (t->want_reply) {
         pthread_cond_destroy(&t->reply_cv);
@@ -151,19 +174,28 @@ static ZyTask *zy_task_new(ZyTaskKind kind, bool want_reply) {
     return t;
 }
 
+static void zy_task_complete(ZyTask *t, ZyStatus st) {
+    if (t->want_reply) {
+        bool free_here = false;
+        pthread_mutex_lock(&t->reply_mu);
+        t->status = st;
+        t->done = true;
+        free_here = t->cancelled;
+        pthread_cond_signal(&t->reply_cv);
+        pthread_mutex_unlock(&t->reply_mu);
+        if (free_here) {
+            zy_task_destroy(t);
+        }
+    } else {
+        zy_task_destroy(t);
+    }
+}
+
 static void zy_worker_enqueue(ZySerialWorker *w, ZyTask *t) {
     pthread_mutex_lock(&w->mu);
     if (w->stopping && t->kind != ZY_TASK_SHUTDOWN) {
         pthread_mutex_unlock(&w->mu);
-        if (t->want_reply) {
-            pthread_mutex_lock(&t->reply_mu);
-            t->status = ZY_ERR_INTERNAL;
-            t->done = true;
-            pthread_cond_signal(&t->reply_cv);
-            pthread_mutex_unlock(&t->reply_mu);
-        } else {
-            zy_task_destroy(t);
-        }
+        zy_task_complete(t, ZY_ERR_INTERNAL);
         return;
     }
     if (w->tail) {
@@ -193,6 +225,9 @@ static bool zy_worker_wait_task(ZyTask *t, int timeout_ms) {
     pthread_mutex_lock(&t->reply_mu);
     while (!t->done) {
         int rc = pthread_cond_timedwait(&t->reply_cv, &t->reply_mu, &ts);
+        if (t->done) {
+            break;
+        }
         if (rc == ETIMEDOUT) {
             t->cancelled = true;
             pthread_mutex_unlock(&t->reply_mu);
@@ -203,116 +238,291 @@ static bool zy_worker_wait_task(ZyTask *t, int timeout_ms) {
     return true;
 }
 
-static void *zy_worker_main(void *arg) {
+static void *zy_loader_main(void *arg) {
     ZySerialWorker *w = (ZySerialWorker *)arg;
-    ZyEngine *eng = NULL;
+
+    if (!atomic_load(&w->stopping_atomic) && w->paths.ngram_mmap[0]) {
+        ZyNgram *ng = NULL;
+        ZyStatus ng_st = zy_ngram_open(w->paths.ngram_mmap, &ng);
+        if (ng_st == ZY_OK && ng) {
+            if (atomic_load(&w->stopping_atomic)) {
+                zy_ngram_destroy(ng);
+            } else {
+                ZyTask *t = zy_task_new(ZY_TASK_SET_NGRAM, false);
+                if (t) {
+                    t->ngram = ng;
+                    zy_worker_enqueue(w, t);
+                } else {
+                    zy_ngram_destroy(ng);
+                }
+            }
+        } else {
+            g_warning("zhiyin: zy_ngram_open failed (%d): %s",
+                      (int)ng_st, zy_engine_last_error(NULL));
+        }
+    }
+
+    if (!atomic_load(&w->stopping_atomic) && w->paths.gguf_path[0]) {
+        ZyLm *lm = NULL;
+        ZyStatus lm_st = zy_lm_create(
+            w->paths.gguf_path,
+            w->paths.ple_path[0] ? w->paths.ple_path : NULL,
+            w->paths.tokenizer_path[0] ? w->paths.tokenizer_path : NULL,
+            ZY_BACKEND_CPU,
+            w->n_threads,
+            512,
+            &lm
+        );
+        if (lm_st == ZY_OK && lm) {
+            if (atomic_load(&w->stopping_atomic)) {
+                zy_lm_destroy(lm);
+            } else {
+                ZyTask *t = zy_task_new(ZY_TASK_SET_LM, false);
+                if (t) {
+                    t->lm = lm;
+                    zy_worker_enqueue(w, t);
+                } else {
+                    zy_lm_destroy(lm);
+                }
+            }
+        } else {
+            g_warning("zhiyin: zy_lm_create failed (%d): %s",
+                      (int)lm_st, zy_engine_last_error(NULL));
+        }
+    }
+
+    return NULL;
+}
+
+static void zy_worker_maybe_start_loader(ZySerialWorker *w) {
+    pthread_mutex_lock(&w->mu);
+    if (!w->stopping && !w->loader_started) {
+        if (pthread_create(&w->loader_thread, NULL, zy_loader_main, w) == 0) {
+            w->loader_started = true;
+        }
+    }
+    pthread_mutex_unlock(&w->mu);
+}
+
+static gint64 zy_worker_now_ms(void) {
+    return g_get_monotonic_time() / 1000;
+}
+
+static ZyEngine *zy_worker_ensure_engine(
+    ZySerialWorker *w,
+    ZyEngine **eng_slot,
+    gint64 *last_attempt_ms
+) {
+    if (*eng_slot) return *eng_slot;
+    if (atomic_load(&w->stopping_atomic)) return NULL;
+
+    gint64 now = zy_worker_now_ms();
+    if (*last_attempt_ms > 0 && (now - *last_attempt_ms) < ZY_CREATE_RETRY_COOLDOWN_MS) {
+        return NULL;
+    }
+    *last_attempt_ms = now;
 
     if (zy_api_version() != ZY_API_VERSION) {
         g_warning("zhiyin: C-ABI version mismatch (lib=%u, header=%u)",
                   zy_api_version(), (unsigned)ZY_API_VERSION);
-    } else {
-        ZyEngineConfig cfg = zy_engine_default_config();
-        cfg.data_dir = w->paths.data_dir[0] ? w->paths.data_dir : NULL;
-        cfg.lexicon_mmap = w->paths.lexicon_mmap[0] ? w->paths.lexicon_mmap : NULL;
-        cfg.ngram_mmap = NULL; /* attached asynchronously in ZY_TASK_ATTACH_MODELS */
-        cfg.personal_path = w->paths.personal_path[0] ? w->paths.personal_path : NULL;
-        cfg.config_path = w->paths.config_path[0] ? w->paths.config_path : NULL;
-        cfg.builtin_packs_dir = w->paths.builtin_packs_dir[0] ? w->paths.builtin_packs_dir : NULL;
-        cfg.user_packs_dir = w->paths.user_packs_dir[0] ? w->paths.user_packs_dir : NULL;
-        cfg.v03_dir = w->paths.v03_dir[0] ? w->paths.v03_dir : NULL;
-        cfg.top_k = 50;
-        cfg.max_prefix_cache = 512;
-        cfg.enable_swaps = true;
-        cfg.enable_fuzzy = true;
-        cfg.enable_ngram_fusion = true;
-        cfg.load_enabled_packs = true;
-
-        ZyStatus st = zy_engine_create(&cfg, &eng);
-        if (st != ZY_OK || !eng) {
-            g_warning("zhiyin: zy_engine_create failed (status=%d)", (int)st);
-            eng = NULL;
-        } else {
-            w->ready = 1;
-            w->has_lm = zy_engine_has_lm(eng) ? 1 : 0;
-            w->degraded = zy_engine_is_degraded(eng) ? 1 : 0;
-        }
+        return NULL;
     }
 
+    ZyEngineConfig cfg = zy_engine_default_config();
+    cfg.data_dir = w->paths.data_dir[0] ? w->paths.data_dir : NULL;
+    cfg.lexicon_mmap = w->paths.lexicon_mmap[0] ? w->paths.lexicon_mmap : NULL;
+    cfg.ngram_mmap = NULL; /* loaded off-queue via zy_ngram_open */
+    cfg.personal_path = w->paths.personal_path[0] ? w->paths.personal_path : NULL;
+    cfg.config_path = w->paths.config_path[0] ? w->paths.config_path : NULL;
+    cfg.builtin_packs_dir = w->paths.builtin_packs_dir[0] ? w->paths.builtin_packs_dir : NULL;
+    cfg.user_packs_dir = w->paths.user_packs_dir[0] ? w->paths.user_packs_dir : NULL;
+    cfg.v03_dir = w->paths.v03_dir[0] ? w->paths.v03_dir : NULL;
+    cfg.top_k = 50;
+    cfg.max_prefix_cache = 512;
+    cfg.enable_swaps = true;
+    cfg.enable_fuzzy = true;
+    cfg.enable_ngram_fusion = true;
+    cfg.load_enabled_packs = true;
+
+    ZyEngine *created = NULL;
+    ZyStatus st = zy_engine_create(&cfg, &created);
+    if ((st != ZY_OK && st != ZY_ERR_DEGRADED) || !created) {
+        g_warning("zhiyin: zy_engine_create failed (status=%d): %s",
+                  (int)st, zy_engine_last_error(NULL));
+        return NULL;
+    }
+
+    *eng_slot = created;
+    atomic_store(&w->ready, 1);
+    atomic_store(&w->has_lm, zy_engine_has_lm(created) ? 1 : 0);
+    atomic_store(&w->degraded, zy_engine_is_degraded(created) ? 1 : 0);
+    zy_worker_maybe_start_loader(w);
+    return created;
+}
+
+static void *zy_worker_main(void *arg) {
+    ZySerialWorker *w = (ZySerialWorker *)arg;
+    ZyEngine *eng = NULL;
+    gint64 last_create_attempt_ms = 0;
+    bool dirty = false;
+    bool idle_trimmed = true;
+
+    /* Context deduplication on serial worker (matches macOS EngineClient) */
+    bool has_last_ctx = false;
+    char last_before[ZY_CONTEXT_CHARS * 4 + 1] = {0};
+    char last_after[ZY_CONTEXT_AFTER_CHARS * 4 + 1] = {0};
+
+    (void)zy_worker_ensure_engine(w, &eng, &last_create_attempt_ms);
+
     for (;;) {
+        ZyTask *t = NULL;
+        bool do_idle_trim = false;
+
         pthread_mutex_lock(&w->mu);
         while (!w->head) {
-            pthread_cond_wait(&w->cv, &w->mu);
+            if (eng && !idle_trimmed && !w->stopping) {
+                struct timespec ts;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+                clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+                ts.tv_sec += ZY_IDLE_TRIM_SECS;
+                int rc = pthread_cond_timedwait(&w->cv, &w->mu, &ts);
+                if (!w->head && rc == ETIMEDOUT) {
+                    do_idle_trim = true;
+                    break;
+                }
+            } else {
+                pthread_cond_wait(&w->cv, &w->mu);
+            }
         }
-        ZyTask *t = w->head;
-        w->head = t->next;
-        if (!w->head) w->tail = NULL;
+        if (w->head) {
+            t = w->head;
+            w->head = t->next;
+            if (!w->head) w->tail = NULL;
+        }
         pthread_mutex_unlock(&w->mu);
 
-        if (t->kind == ZY_TASK_SHUTDOWN) {
+        if (do_idle_trim && !t) {
             if (eng) {
-                zy_engine_save(eng);
+                (void)zy_engine_trim(eng, ZY_TRIM_LIGHT);
+                if (dirty && zy_engine_save(eng) == ZY_OK) {
+                    dirty = false;
+                }
+                idle_trimmed = true;
+            }
+            continue;
+        }
+
+        if (!t) continue;
+
+        if (t->kind == ZY_TASK_SHUTDOWN) {
+            /* Drain any remaining queued tasks so no sync waiters or handles leak. */
+            pthread_mutex_lock(&w->mu);
+            ZyTask *rem = w->head;
+            w->head = w->tail = NULL;
+            pthread_mutex_unlock(&w->mu);
+            while (rem) {
+                ZyTask *next = rem->next;
+                rem->next = NULL;
+                zy_task_complete(rem, ZY_ERR_INTERNAL);
+                rem = next;
+            }
+
+            if (eng) {
+                if (dirty) {
+                    (void)zy_engine_save(eng);
+                    dirty = false;
+                }
                 zy_engine_destroy(eng);
                 eng = NULL;
             }
-            if (t->want_reply) {
-                pthread_mutex_lock(&t->reply_mu);
-                t->status = ZY_OK;
-                t->done = true;
-                pthread_cond_signal(&t->reply_cv);
-                pthread_mutex_unlock(&t->reply_mu);
-            } else {
-                zy_task_destroy(t);
-            }
+            zy_task_complete(t, ZY_OK);
             break;
         }
 
+        /* Retry engine creation after cooldown if previous attempt failed (H7). */
+        if (!eng && t->kind != ZY_TASK_SAVE_IF_DIRTY) {
+            (void)zy_worker_ensure_engine(w, &eng, &last_create_attempt_ms);
+        }
+
         ZyStatus st = eng ? ZY_OK : ZY_ERR_INTERNAL;
+        char precompute_sym[16] = {0};
+        uint64_t precompute_gen = 0;
+
         if (eng) {
             switch (t->kind) {
-                case ZY_TASK_ATTACH_MODELS:
-                    if (w->paths.ngram_mmap[0]) {
-                        ZyStatus ng_st = zy_engine_attach_ngram(eng, w->paths.ngram_mmap);
-                        if (ng_st != ZY_OK) {
-                            g_warning("zhiyin: attach_ngram failed (%d): %s",
-                                      (int)ng_st, zy_engine_last_error(eng));
+                case ZY_TASK_SET_NGRAM:
+                    if (t->ngram) {
+                        ZyNgram *ng = t->ngram;
+                        t->ngram = NULL; /* zy_engine_set_ngram takes ownership even on error */
+                        st = zy_engine_set_ngram(eng, ng);
+                        if (st != ZY_OK) {
+                            g_warning("zhiyin: zy_engine_set_ngram failed (%d): %s",
+                                      (int)st, zy_engine_last_error(eng));
                         }
                     }
-                    if (w->paths.gguf_path[0]) {
-                        ZyStatus lm_st = zy_engine_attach_lm(
-                            eng,
-                            w->paths.gguf_path,
-                            w->paths.ple_path[0] ? w->paths.ple_path : NULL,
-                            w->paths.tokenizer_path[0] ? w->paths.tokenizer_path : NULL,
-                            ZY_BACKEND_CPU,
-                            w->n_threads,
-                            512
-                        );
-                        if (lm_st != ZY_OK) {
-                            g_warning("zhiyin: attach_lm failed (%d): %s",
-                                      (int)lm_st, zy_engine_last_error(eng));
-                        }
-                    }
-                    w->has_lm = zy_engine_has_lm(eng) ? 1 : 0;
-                    w->degraded = zy_engine_is_degraded(eng) ? 1 : 0;
-                    st = ZY_OK;
                     break;
 
-                case ZY_TASK_SET_CONTEXT:
-                    st = zy_engine_set_context(eng, t->s1 ? t->s1 : "", t->s2, t->i1, t->i2);
+                case ZY_TASK_SET_LM:
+                    if (t->lm) {
+                        ZyLm *lm = t->lm;
+                        t->lm = NULL; /* zy_engine_set_lm takes ownership even on error */
+                        st = zy_engine_set_lm(eng, lm);
+                        if (st != ZY_OK) {
+                            g_warning("zhiyin: zy_engine_set_lm failed (%d): %s",
+                                      (int)st, zy_engine_last_error(eng));
+                        }
+                        atomic_store(&w->has_lm, zy_engine_has_lm(eng) ? 1 : 0);
+                        atomic_store(&w->degraded, zy_engine_is_degraded(eng) ? 1 : 0);
+                        idle_trimmed = false;
+                    }
                     break;
+
+                case ZY_TASK_SET_CONTEXT: {
+                    const char *before = t->s1 ? t->s1 : "";
+                    const char *after = t->s2 ? t->s2 : "";
+                    int32_t deleted = t->i1;
+                    int32_t cut = t->i2;
+                    if (!has_last_ctx || strcmp(before, last_before) != 0) {
+                        (void)zy_engine_observe_context(eng, before, cut);
+                        st = zy_engine_set_context(eng, before, after[0] ? after : NULL, deleted, cut);
+                        snprintf(last_before, sizeof(last_before), "%s", before);
+                        snprintf(last_after, sizeof(last_after), "%s", after);
+                        has_last_ctx = true;
+                        dirty = true;
+                        idle_trimmed = false;
+                    } else if (strcmp(after, last_after) != 0 || deleted > 0) {
+                        st = zy_engine_set_context(eng, before, after[0] ? after : NULL, deleted, cut);
+                        snprintf(last_after, sizeof(last_after), "%s", after);
+                        idle_trimmed = false;
+                    } else {
+                        st = ZY_OK;
+                    }
+                    break;
+                }
 
                 case ZY_TASK_RANK: {
+                    /* Atomic generation cancellation: skip superseded ranks immediately. */
+                    if (t->generation != atomic_load(&w->rank_gen)) {
+                        st = ZY_ERR_INTERNAL;
+                        break;
+                    }
+                    const char *syms = t->s1 ? t->s1 : "";
+                    const char *raw_keys = (t->s2 && t->s2[0]) ? t->s2 : NULL;
                     const ZyRankResult *res = NULL;
-                    st = zy_engine_rank(eng, t->s1 ? t->s1 : "", t->s2, &res);
+                    st = zy_engine_rank(eng, syms, raw_keys, &res);
                     ZyRankSnapshot *snap = (ZyRankSnapshot *)calloc(1, sizeof(ZyRankSnapshot));
                     if (snap) {
                         snap->status = st;
-                        if (res && (st == ZY_OK || st == ZY_ERR_DEGRADED)) {
+                        if (res && res->candidates && (st == ZY_OK || st == ZY_ERR_DEGRADED)) {
                             size_t n = res->count < ZY_MAX_CANDIDATES ? res->count : ZY_MAX_CANDIDATES;
                             for (size_t i = 0; i < n; ++i) {
-                                snap->candidates[i] = zy_strdup_or_null(res->candidates[i]);
-                                if (snap->candidates[i]) {
-                                    snap->count++;
+                                if (!res->candidates[i]) continue;
+                                char *dup = zy_strdup_or_null(res->candidates[i]);
+                                if (dup) {
+                                    snap->candidates[snap->count++] = dup;
                                 }
                             }
                             snap->total_ms = res->total_ms;
@@ -322,23 +532,42 @@ static void *zy_worker_main(void *arg) {
                             snap->degraded = zy_engine_is_degraded(eng);
                         }
                         snap->has_lm = zy_engine_has_lm(eng);
-                        w->has_lm = snap->has_lm ? 1 : 0;
-                        w->degraded = snap->degraded ? 1 : 0;
+                        atomic_store(&w->has_lm, snap->has_lm ? 1 : 0);
+                        atomic_store(&w->degraded, snap->degraded ? 1 : 0);
                         t->rank_out = snap;
+                    }
+                    idle_trimmed = false;
+                    /* Restrict CPU precompute to key-1 (ZY_PRECOMPUTE_FOR_SYMBOL) only,
+                     * deferred until after waking the UI waiter. */
+                    if ((st == ZY_OK || st == ZY_ERR_DEGRADED) &&
+                        zy_engine_has_lm(eng) &&
+                        zy_utf8_char_count(syms) == 1 &&
+                        strlen(syms) < sizeof(precompute_sym)) {
+                        snprintf(precompute_sym, sizeof(precompute_sym), "%s", syms);
+                        precompute_gen = t->generation;
                     }
                     break;
                 }
 
                 case ZY_TASK_COMMIT:
                     st = zy_engine_commit(eng, t->s1 ? t->s1 : "", t->s2);
+                    has_last_ctx = false;
+                    dirty = true;
+                    idle_trimmed = false;
                     break;
 
                 case ZY_TASK_COMMIT_ENGLISH:
                     st = zy_engine_commit_english(eng, t->s1 ? t->s1 : "");
+                    has_last_ctx = false;
+                    dirty = true;
+                    idle_trimmed = false;
                     break;
 
                 case ZY_TASK_COMMIT_TEXT:
                     st = zy_engine_commit_text(eng, t->s1 ? t->s1 : "");
+                    has_last_ctx = false;
+                    dirty = true;
+                    idle_trimmed = false;
                     break;
 
                 case ZY_TASK_UNDO: {
@@ -347,19 +576,21 @@ static void *zy_worker_main(void *arg) {
                     if (st == ZY_OK && undone && undone[0]) {
                         t->undo_out = zy_strdup_or_null(undone);
                     }
+                    has_last_ctx = false;
+                    dirty = true;
+                    idle_trimmed = false;
                     break;
                 }
 
-                case ZY_TASK_PRECOMPUTE:
-                    st = zy_engine_precompute(eng, t->i1, t->s1);
-                    break;
-
-                case ZY_TASK_TRIM:
-                    st = zy_engine_trim(eng, t->i1);
-                    break;
-
-                case ZY_TASK_SAVE:
-                    st = zy_engine_save(eng);
+                case ZY_TASK_SAVE_IF_DIRTY:
+                    if (dirty) {
+                        st = zy_engine_save(eng);
+                        if (st == ZY_OK) {
+                            dirty = false;
+                        }
+                    } else {
+                        st = ZY_OK;
+                    }
                     break;
 
                 case ZY_TASK_SHUTDOWN:
@@ -367,19 +598,14 @@ static void *zy_worker_main(void *arg) {
             }
         }
 
-        if (t->want_reply) {
-            bool free_here = false;
-            pthread_mutex_lock(&t->reply_mu);
-            t->status = st;
-            t->done = true;
-            free_here = t->cancelled;
-            pthread_cond_signal(&t->reply_cv);
-            pthread_mutex_unlock(&t->reply_mu);
-            if (free_here) {
-                zy_task_destroy(t);
-            }
-        } else {
-            zy_task_destroy(t);
+        zy_task_complete(t, st);
+
+        /* Run key-1 CPU precompute only after the sync rank reply has been delivered
+         * and only if no newer keystroke superseded it. */
+        if (eng && precompute_sym[0] != '\0' &&
+            !atomic_load(&w->stopping_atomic) &&
+            atomic_load(&w->rank_gen) == precompute_gen) {
+            (void)zy_engine_precompute(eng, ZY_PRECOMPUTE_FOR_SYMBOL, precompute_sym);
         }
     }
 
@@ -393,19 +619,29 @@ static void zy_worker_start(const char *override_data_dir) {
     if (ncpu < 1) ncpu = 2;
     g_worker.n_threads = (int32_t)(ncpu > 4 ? 4 : ncpu);
 
+    atomic_init(&g_worker.stopping_atomic, false);
+    atomic_init(&g_worker.rank_gen, 0);
+    atomic_init(&g_worker.ready, 0);
+    atomic_init(&g_worker.has_lm, 0);
+    atomic_init(&g_worker.degraded, 0);
+
     pthread_mutex_init(&g_worker.mu, NULL);
-    pthread_cond_init(&g_worker.cv, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&g_worker.cv, &attr);
+    pthread_condattr_destroy(&attr);
+
     if (pthread_create(&g_worker.thread, NULL, zy_worker_main, &g_worker) == 0) {
         g_worker.started = true;
-        ZyTask *attach = zy_task_new(ZY_TASK_ATTACH_MODELS, false);
-        if (attach) {
-            zy_worker_enqueue(&g_worker, attach);
-        }
     }
 }
 
 static void zy_worker_stop(void) {
     if (!g_worker.started) return;
+    atomic_store(&g_worker.stopping_atomic, true);
     pthread_mutex_lock(&g_worker.mu);
     g_worker.stopping = true;
     pthread_mutex_unlock(&g_worker.mu);
@@ -418,9 +654,17 @@ static void zy_worker_stop(void) {
         }
     }
     pthread_join(g_worker.thread, NULL);
+    if (g_worker.loader_started) {
+        pthread_join(g_worker.loader_thread, NULL);
+        g_worker.loader_started = false;
+    }
     pthread_cond_destroy(&g_worker.cv);
     pthread_mutex_destroy(&g_worker.mu);
     g_worker.started = false;
+}
+
+static void zy_worker_cancel_pending_ranks(void) {
+    (void)atomic_fetch_add(&g_worker.rank_gen, 1);
 }
 
 static void zy_worker_post_set_context(
@@ -441,6 +685,7 @@ static void zy_worker_post_set_context(
 static ZyRankSnapshot *zy_worker_rank_sync(const char *symbols, const char *raw_keys, int timeout_ms) {
     ZyTask *t = zy_task_new(ZY_TASK_RANK, true);
     if (!t) return NULL;
+    t->generation = atomic_fetch_add(&g_worker.rank_gen, 1) + 1;
     t->s1 = zy_strdup_or_null(symbols);
     t->s2 = zy_strdup_or_null(raw_keys);
     zy_worker_enqueue(&g_worker, t);
@@ -456,6 +701,7 @@ static ZyRankSnapshot *zy_worker_rank_sync(const char *symbols, const char *raw_
 }
 
 static void zy_worker_post_commit(const char *word, const char *symbols) {
+    zy_worker_cancel_pending_ranks();
     ZyTask *t = zy_task_new(ZY_TASK_COMMIT, false);
     if (!t) return;
     t->s1 = zy_strdup_or_null(word);
@@ -464,6 +710,7 @@ static void zy_worker_post_commit(const char *word, const char *symbols) {
 }
 
 static void zy_worker_post_commit_english(const char *word) {
+    zy_worker_cancel_pending_ranks();
     ZyTask *t = zy_task_new(ZY_TASK_COMMIT_ENGLISH, false);
     if (!t) return;
     t->s1 = zy_strdup_or_null(word);
@@ -471,6 +718,7 @@ static void zy_worker_post_commit_english(const char *word) {
 }
 
 static void zy_worker_post_commit_text(const char *text) {
+    zy_worker_cancel_pending_ranks();
     ZyTask *t = zy_task_new(ZY_TASK_COMMIT_TEXT, false);
     if (!t) return;
     t->s1 = zy_strdup_or_null(text);
@@ -478,6 +726,7 @@ static void zy_worker_post_commit_text(const char *text) {
 }
 
 static char *zy_worker_undo_sync(int timeout_ms) {
+    zy_worker_cancel_pending_ranks();
     ZyTask *t = zy_task_new(ZY_TASK_UNDO, true);
     if (!t) return NULL;
     zy_worker_enqueue(&g_worker, t);
@@ -490,29 +739,14 @@ static char *zy_worker_undo_sync(int timeout_ms) {
     return undone;
 }
 
-static void zy_worker_post_precompute(int32_t kind, const char *payload) {
-    ZyTask *t = zy_task_new(ZY_TASK_PRECOMPUTE, false);
-    if (!t) return;
-    t->i1 = kind;
-    t->s1 = zy_strdup_or_null(payload);
-    zy_worker_enqueue(&g_worker, t);
-}
-
-static void zy_worker_post_trim(int32_t level) {
-    ZyTask *t = zy_task_new(ZY_TASK_TRIM, false);
-    if (!t) return;
-    t->i1 = level;
-    zy_worker_enqueue(&g_worker, t);
-}
-
-static void zy_worker_post_save(void) {
-    ZyTask *t = zy_task_new(ZY_TASK_SAVE, false);
+static void zy_worker_post_save_if_dirty(void) {
+    ZyTask *t = zy_task_new(ZY_TASK_SAVE_IF_DIRTY, false);
     if (!t) return;
     zy_worker_enqueue(&g_worker, t);
 }
 
 /* ============================================================================
- * Settings persistence (minimal JSON for two boolean toggles)
+ * Settings persistence (shared across all IBus engine instances)
  * ============================================================================ */
 
 typedef struct ZySettings {
@@ -520,26 +754,28 @@ typedef struct ZySettings {
     bool shift_toggles;
 } ZySettings;
 
+static ZySettings g_settings = { false, false };
+
 static void zy_settings_load(ZySettings *s) {
     s->english_until_enter = false;
     s->shift_toggles = false;
     FILE *fp = fopen(g_worker.paths.settings_path, "rb");
     if (!fp) return;
-    char buf[1024];
+    char buf[4096];
     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
     fclose(fp);
     buf[n] = '\0';
-    const char *p = strstr(buf, "\"english_until_enter\"");
-    if (p && strstr(p, "true") && (!strchr(p, ',') || strstr(p, "true") < strchr(p, ','))) {
-        s->english_until_enter = true;
+    bool val = false;
+    if (zy_json_parse_bool_field(buf, "english_until_enter", &val)) {
+        s->english_until_enter = val;
     }
-    p = strstr(buf, "\"shift_toggles\"");
-    if (p && strstr(p, "true") && (!strchr(p, ',') || strstr(p, "true") < strchr(p, ','))) {
-        s->shift_toggles = true;
+    if (zy_json_parse_bool_field(buf, "shift_toggles", &val)) {
+        s->shift_toggles = val;
     }
 }
 
 static void zy_settings_save(const ZySettings *s) {
+    zy_mkdir_p(g_worker.paths.user_dir, 0700);
     char tmp[ZY_PATH_MAX + 16];
     snprintf(tmp, sizeof(tmp), "%s.tmp", g_worker.paths.settings_path);
     FILE *fp = fopen(tmp, "wb");
@@ -547,8 +783,11 @@ static void zy_settings_save(const ZySettings *s) {
     fprintf(fp, "{\"english_until_enter\": %s, \"shift_toggles\": %s}\n",
             s->english_until_enter ? "true" : "false",
             s->shift_toggles ? "true" : "false");
-    fclose(fp);
-    rename(tmp, g_worker.paths.settings_path);
+    if (fclose(fp) == 0) {
+        (void)rename(tmp, g_worker.paths.settings_path);
+    } else {
+        (void)unlink(tmp);
+    }
 }
 
 /* ============================================================================
@@ -601,7 +840,6 @@ struct _ZhiyinIBusEngine {
 
     IBusLookupTable *table;
     IBusPropList *props;
-    ZySettings settings;
 
     /* Composition state */
     char raw_keys[ZY_MAX_SYMBOLS + 1];
@@ -643,12 +881,17 @@ static void zhiyin_rebuild_symbols_utf8(ZhiyinIBusEngine *self) {
     self->symbols_utf8[0] = '\0';
     size_t pos = 0;
     for (size_t i = 0; i < self->sym_count; ++i) {
-        const char *sym = zy_dachen_symbol(self->raw_keys[i]);
-        if (!sym) continue;
-        size_t slen = strlen(sym);
-        if (pos + slen < sizeof(self->symbols_utf8)) {
-            memcpy(self->symbols_utf8 + pos, sym, slen);
-            pos += slen;
+        char k = self->raw_keys[i];
+        const char *sym = zy_dachen_symbol(k);
+        if (sym) {
+            size_t slen = strlen(sym);
+            if (pos + slen < sizeof(self->symbols_utf8)) {
+                memcpy(self->symbols_utf8 + pos, sym, slen);
+                pos += slen;
+            }
+        } else if (k != '\0' && pos + 1 < sizeof(self->symbols_utf8)) {
+            /* Mixed composition literal (Shift+letter, '_', ':') */
+            self->symbols_utf8[pos++] = k;
         }
     }
     self->symbols_utf8[pos] = '\0';
@@ -668,6 +911,7 @@ static void zhiyin_show_preedit(ZhiyinIBusEngine *self, const char *text) {
 }
 
 static void zhiyin_clear(ZhiyinIBusEngine *self) {
+    zy_worker_cancel_pending_ranks();
     self->in_english = false;
     self->english_word[0] = '\0';
     self->english_case = 0;
@@ -693,14 +937,20 @@ static void zhiyin_read_context(ZhiyinIBusEngine *self) {
     int32_t deleted = self->deleted_since_insert;
     IBusEngine *eng = IBUS_ENGINE(self);
     if (!(eng->client_capabilities & IBUS_CAP_SURROUNDING_TEXT)) {
-        zy_worker_post_set_context("", NULL, deleted, -1);
+        /* Surrounding text unavailable: do NOT wipe engine context (H1). */
         return;
     }
     IBusText *text = NULL;
     guint cursor = 0;
     guint anchor = 0;
     ibus_engine_get_surrounding_text(eng, &text, &cursor, &anchor);
-    const char *whole = text ? ibus_text_get_text(text) : "";
+    if (!text) {
+        return;
+    }
+    const char *whole = ibus_text_get_text(text);
+    if (!whole) {
+        return;
+    }
     guint start_c = cursor < anchor ? cursor : anchor;
     guint end_c = cursor > anchor ? cursor : anchor;
 
@@ -752,10 +1002,10 @@ static void zhiyin_rank_and_refresh(ZhiyinIBusEngine *self) {
         zhiyin_free_candidates(self);
         self->has_ranking = (snap->status == ZY_OK || snap->status == ZY_ERR_DEGRADED);
         self->degraded = snap->degraded;
-        for (size_t i = 0; i < snap->count && i < ZY_MAX_CANDIDATES; ++i) {
-            self->candidates[i] = snap->candidates[i];
+        for (size_t i = 0; i < snap->count && self->cand_count < ZY_MAX_CANDIDATES; ++i) {
+            if (!snap->candidates[i]) continue;
+            self->candidates[self->cand_count++] = snap->candidates[i];
             snap->candidates[i] = NULL;
-            self->cand_count++;
         }
         zy_rank_snapshot_free(snap);
 
@@ -814,7 +1064,6 @@ static void zhiyin_commit_candidate(ZhiyinIBusEngine *self, int on_page, bool st
     char *syms = zy_strdup_or_null(self->symbols_utf8);
     zhiyin_insert_text(self, word);
     zy_worker_post_commit(word, syms);
-    zy_worker_post_precompute(ZY_PRECOMPUTE_AFTER_CONTEXT, NULL);
     free(word);
     free(syms);
     zhiyin_clear(self);
@@ -842,7 +1091,6 @@ static void zhiyin_finish_english(ZhiyinIBusEngine *self) {
     self->english_case = 0;
     zhiyin_insert_text(self, word);
     zy_worker_post_commit_english(word);
-    zy_worker_post_precompute(ZY_PRECOMPUTE_AFTER_CONTEXT, NULL);
 }
 
 static void zhiyin_finish_all(ZhiyinIBusEngine *self) {
@@ -884,7 +1132,7 @@ static void zhiyin_register_properties(ZhiyinIBusEngine *self) {
         NULL,
         ibus_text_new_from_string("英文直到按 Enter 才結束"),
         TRUE, TRUE,
-        self->settings.english_until_enter ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED,
+        g_settings.english_until_enter ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED,
         NULL
     );
     IBusProperty *p2 = ibus_property_new(
@@ -894,7 +1142,7 @@ static void zhiyin_register_properties(ZhiyinIBusEngine *self) {
         NULL,
         ibus_text_new_from_string("單按 Shift 切換中英"),
         TRUE, TRUE,
-        self->settings.shift_toggles ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED,
+        g_settings.shift_toggles ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED,
         NULL
     );
     ibus_prop_list_append(self->props, p1);
@@ -910,21 +1158,17 @@ static void zhiyin_ibus_enable(IBusEngine *engine) {
     IBusText *text = NULL;
     guint cursor = 0, anchor = 0;
     ibus_engine_get_surrounding_text(engine, &text, &cursor, &anchor);
-    zy_worker_post_precompute(ZY_PRECOMPUTE_AFTER_CONTEXT, NULL);
 }
 
 static void zhiyin_ibus_focus_in(IBusEngine *engine) {
     ZhiyinIBusEngine *self = ZHIYIN_IBUS_ENGINE(engine);
     zhiyin_register_properties(self);
-    zy_worker_post_precompute(ZY_PRECOMPUTE_AFTER_CONTEXT, NULL);
 }
 
 static void zhiyin_ibus_focus_out(IBusEngine *engine) {
     ZhiyinIBusEngine *self = ZHIYIN_IBUS_ENGINE(engine);
     zhiyin_finish_all(self);
-    /* Release clean mmap pages (PLE/GGUF/ngram) & persist personal counts. */
-    zy_worker_post_trim(ZY_TRIM_AGGRESSIVE);
-    zy_worker_post_save();
+    zy_worker_post_save_if_dirty();
 }
 
 static void zhiyin_ibus_reset(IBusEngine *engine) {
@@ -935,20 +1179,21 @@ static void zhiyin_ibus_reset(IBusEngine *engine) {
 static void zhiyin_ibus_disable(IBusEngine *engine) {
     ZhiyinIBusEngine *self = ZHIYIN_IBUS_ENGINE(engine);
     zhiyin_finish_all(self);
-    zy_worker_post_trim(ZY_TRIM_AGGRESSIVE);
-    zy_worker_post_save();
+    zy_worker_post_save_if_dirty();
 }
 
 static void zhiyin_ibus_property_activate(IBusEngine *engine, const gchar *name, guint state) {
     ZhiyinIBusEngine *self = ZHIYIN_IBUS_ENGINE(engine);
     bool checked = (state == PROP_STATE_CHECKED);
     if (strcmp(name, "english_until_enter") == 0) {
-        self->settings.english_until_enter = checked;
-        zy_settings_save(&self->settings);
+        g_settings.english_until_enter = checked;
+        zy_settings_save(&g_settings);
+        zhiyin_register_properties(self);
     } else if (strcmp(name, "shift_toggles") == 0) {
-        self->settings.shift_toggles = checked;
-        zy_settings_save(&self->settings);
+        g_settings.shift_toggles = checked;
+        zy_settings_save(&g_settings);
         if (!checked) g_bypass_english = false;
+        zhiyin_register_properties(self);
     }
 }
 
@@ -978,7 +1223,7 @@ static gboolean zhiyin_ibus_process_key_event(
             self->shift_alone = !already && ((state & non_shift_mods) == 0);
             self->shift_down_ms = zy_monotonic_ms();
         } else if (is_shift && released) {
-            if (self->shift_alone && self->settings.shift_toggles &&
+            if (self->shift_alone && g_settings.shift_toggles &&
                 (zy_monotonic_ms() - self->shift_down_ms) < 1000) {
                 zhiyin_finish_all(self);
                 g_bypass_english = !g_bypass_english;
@@ -1050,7 +1295,7 @@ static gboolean zhiyin_ibus_process_key_event(
             return TRUE;
         }
         bool accept_eng = (ch && isalnum((unsigned char)ch)) ||
-                          (self->settings.english_until_enter && ch >= ' ' && ch <= '~');
+                          (g_settings.english_until_enter && ch >= ' ' && ch <= '~');
         if (accept_eng) {
             size_t len = strlen(self->english_word);
             if (len + 1 < sizeof(self->english_word)) {
@@ -1064,16 +1309,37 @@ static gboolean zhiyin_ibus_process_key_event(
         app_behind = true;
     }
 
-    /* Shift + ASCII letter starts an English word */
+    /* Shift + ASCII letter:
+     * - Inside active Zhuyin composition, append exact Shift-cased letter to
+     *   the unified buffer for mixed code-switching (matches macOS).
+     * - Outside composition, start standalone Shift-English word mode. */
     if (shift && ch && isalpha((unsigned char)ch)) {
         if (self->sym_count > 0) {
-            zhiyin_commit_candidate(self, -1, false);
-        } else {
+            if (self->sym_count < ZY_MAX_SYMBOLS) {
+                self->raw_keys[self->sym_count++] = ch;
+                self->raw_keys[self->sym_count] = '\0';
+                zhiyin_rank_and_refresh(self);
+            }
+            return TRUE;
+        }
+        if (!app_behind) {
             zhiyin_read_context(self);
         }
         self->english_case = 0;
         char init[2] = { ch, '\0' };
         zhiyin_mark_english(self, init);
+        return TRUE;
+    }
+
+    /* Technical symbols ('_', and ':' after a space in raw_keys) stay inside
+     * the unified composition buffer for mixed code-switching (matches macOS). */
+    if (self->sym_count > 0 && ch &&
+        (ch == '_' || (ch == ':' && strchr(self->raw_keys, ' ') != NULL))) {
+        if (self->sym_count < ZY_MAX_SYMBOLS) {
+            self->raw_keys[self->sym_count++] = ch;
+            self->raw_keys[self->sym_count] = '\0';
+            zhiyin_rank_and_refresh(self);
+        }
         return TRUE;
     }
 
@@ -1196,7 +1462,6 @@ static void zhiyin_ibus_engine_class_init(ZhiyinIBusEngineClass *klass) {
 }
 
 static void zhiyin_ibus_engine_init(ZhiyinIBusEngine *self) {
-    zy_settings_load(&self->settings);
     self->table = ibus_lookup_table_new(ZY_PAGE_SIZE, 0, TRUE, TRUE);
     g_object_ref_sink(self->table);
     ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
@@ -1234,6 +1499,7 @@ int main(int argc, char **argv) {
 
     ibus_init();
     zy_worker_start(data_dir);
+    zy_settings_load(&g_settings);
 
     IBusBus *bus = ibus_bus_new();
     if (!ibus_bus_is_connected(bus)) {

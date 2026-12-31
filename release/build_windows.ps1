@@ -48,18 +48,86 @@ if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
     throw "cmake is required to build ime\windows\native\zhiyin_tsf.dll"
 }
 
-# --- Validate runtime data -------------------------------------------------
-if (-not (Test-Path (Join-Path $Root "data\models\$GgufName"))) {
-    throw "data\models\$GgufName is missing: export it with tools/export_zhiyin2_gguf.py"
+function Test-FileMagic {
+    param(
+        [Parameter(Mandatory=$true)][string]$Path,
+        [Parameter(Mandatory=$true)][string]$Expected
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expected file missing: $Path"
+    }
+    $bytes = New-Object byte[] $Expected.Length
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $n = $fs.Read($bytes, 0, $bytes.Length)
+    } finally {
+        $fs.Dispose()
+    }
+    $actual = if ($n -gt 0) { [System.Text.Encoding]::ASCII.GetString($bytes, 0, $n) } else { "" }
+    if ($actual -ne $Expected) {
+        throw "${Path}: bad magic header (expected '$Expected', got '$actual')"
+    }
 }
-if (-not (Test-Path (Join-Path $Root "data\models\$ZypleName"))) {
-    throw "data\models\$ZypleName (ZYPLE001) is missing: export it with tools/export_ple_native.py"
+
+function Find-FirstFile {
+    param([string[]]$Candidates)
+    foreach ($p in $Candidates) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            return $p
+        }
+    }
+    return $null
 }
+
+# --- Validate runtime data & magic headers ---------------------------------
+$GgufSrc = if ($env:ZHIYIN_GGUF) { $env:ZHIYIN_GGUF } else { Join-Path $Root "data\models\$GgufName" }
+if (-not (Test-Path -LiteralPath $GgufSrc -PathType Leaf)) {
+    throw "$GgufSrc is missing: export it with tools/export_zhiyin2_gguf.py"
+}
+Test-FileMagic -Path $GgufSrc -Expected "GGUF"
+
+$GgufBase = Split-Path -Leaf $GgufSrc
+$GgufStem = $GgufBase -replace '\.gguf$', ''
+$GgufNoQuant = $GgufStem -replace '-(q8_0|q4_0|q4_k_m|f16|bf16)$', ''
+
+$PleSrc = Find-FirstFile @(
+    $env:ZHIYIN_PLE,
+    (Join-Path $Root "data\models\$ZypleName"),
+    (Join-Path $Root "data\models\$GgufStem.ple_layer0.zyple"),
+    (Join-Path $Root "data\models\$GgufStem.zyple"),
+    (Join-Path $Root "data\models\$GgufNoQuant.ple_layer0.zyple"),
+    (Join-Path $Root "data\models\$GgufNoQuant.zyple"),
+    (Join-Path $Root "data\models\ple_layer0.zyple")
+)
+if (-not $PleSrc) {
+    throw "ZYPLE001 PLE sidecar for $GgufBase is missing: export it with tools/export_ple_native.py"
+}
+Test-FileMagic -Path $PleSrc -Expected "ZYPLE001"
+
+$TokenizerSrc = Find-FirstFile @(
+    $env:ZHIYIN_TOKENIZER,
+    (Join-Path $Root "data\models\$GgufStem.tokenizer.json"),
+    (Join-Path $Root "data\models\$GgufNoQuant.tokenizer.json"),
+    (Join-Path $Root "data\models\tokenizer.json"),
+    (Join-Path $Root "data\models\zhiyin-2.1-motif-0.1b-mlx-8bit\tokenizer.json"),
+    (Join-Path $Root "data\models\zhiyin-2.1-tone-30m-mlx-8bit\tokenizer.json")
+)
+if (-not $TokenizerSrc) {
+    throw "tokenizer.json is required for $GgufBase (set ZHIYIN_TOKENIZER or place data\models\tokenizer.json)"
+}
+
 if (-not (Test-Path (Join-Path $Root "data\models\v03\a0829_monotone_lgbm.txt"))) {
     throw "data\models\v03\a0829_monotone_lgbm.txt is missing"
 }
 
-$HasZylx = Test-Path (Join-Path $Root "data\lexicon.zylx")
+$LexiconMmap = Find-FirstFile @(
+    $env:ZHIYIN_LEXICON_MMAP,
+    (Join-Path $Root "data\lexicon.zylx")
+)
+$HasZylx = $null -ne $LexiconMmap
+if ($HasZylx) {
+    Test-FileMagic -Path $LexiconMmap -Expected "ZYLX0001"
+}
 $TextLexiconFiles = @(
     "mcbopomofo\BPMFBase.txt",
     "mcbopomofo\BPMFMappings.txt",
@@ -75,6 +143,15 @@ if (-not $HasZylx) {
             throw "data\lexicon.zylx not found and fallback data\$f is missing"
         }
     }
+}
+
+$NgramMmap = Find-FirstFile @(
+    $env:ZHIYIN_NGRAM_MMAP,
+    (Join-Path $Root "data\corpora\ptt\char3.zyng"),
+    (Join-Path $Root "data\ngram.zyng")
+)
+if ($NgramMmap) {
+    Test-FileMagic -Path $NgramMmap -Expected "ZYNG0001"
 }
 
 Write-Output "== 知音 $Version (Native v1.0, zero Python) for Windows x64 -> $ZipPath"
@@ -138,7 +215,9 @@ try {
     }
 
     if ($HasZylx) {
-        Copy-Item -Force (Join-Path $Root "data\lexicon.zylx") (Join-Path $Stage "data\lexicon.zylx")
+        $dstZylx = Join-Path $Stage "data\lexicon.zylx"
+        Copy-Item -Force $LexiconMmap $dstZylx
+        Test-FileMagic -Path $dstZylx -Expected "ZYLX0001"
     } else {
         foreach ($f in $TextLexiconFiles) {
             $dst = Join-Path $Stage "data\$f"
@@ -147,18 +226,21 @@ try {
         }
     }
 
-    if (Test-Path (Join-Path $Root "data\corpora\ptt\char3.zyng")) {
-        New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\corpora\ptt") | Out-Null
-        Copy-Item -Force (Join-Path $Root "data\corpora\ptt\char3.zyng") (Join-Path $Stage "data\corpora\ptt\char3.zyng")
-    } elseif (Test-Path (Join-Path $Root "data\ngram.zyng")) {
-        Copy-Item -Force (Join-Path $Root "data\ngram.zyng") (Join-Path $Stage "data\ngram.zyng")
+    if ($NgramMmap) {
+        $dstZyng = Join-Path $Stage "data\corpora\ptt\char3.zyng"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstZyng) | Out-Null
+        Copy-Item -Force $NgramMmap $dstZyng
+        Test-FileMagic -Path $dstZyng -Expected "ZYNG0001"
     }
 
-    Copy-Item -Force (Join-Path $Root "data\models\$GgufName") (Join-Path $Stage "data\models\$GgufName")
-    Copy-Item -Force (Join-Path $Root "data\models\$ZypleName") (Join-Path $Stage "data\models\$ZypleName")
-    if (Test-Path (Join-Path $Root "data\models\tokenizer.json")) {
-        Copy-Item -Force (Join-Path $Root "data\models\tokenizer.json") (Join-Path $Stage "data\models\tokenizer.json")
-    }
+    $dstGguf = Join-Path $Stage "data\models\$GgufBase"
+    $dstPle = Join-Path $Stage "data\models\$GgufStem.ple_layer0.zyple"
+    $dstTok = Join-Path $Stage "data\models\tokenizer.json"
+    Copy-Item -Force $GgufSrc $dstGguf
+    Copy-Item -Force $PleSrc $dstPle
+    Copy-Item -Force $TokenizerSrc $dstTok
+    Test-FileMagic -Path $dstGguf -Expected "GGUF"
+    Test-FileMagic -Path $dstPle -Expected "ZYPLE001"
     foreach ($v03f in (Get-ChildItem -Path (Join-Path $Root "data\models\v03") -File)) {
         Copy-Item -Force $v03f.FullName (Join-Path $Stage ("data\models\v03\" + $v03f.Name))
     }
@@ -177,40 +259,144 @@ try {
 # Install 知音 (Zhiyin v1.0) native TSF text service for Windows x64 (zero Python).
 # Run via install.bat (double-click) or Administrator PowerShell.
 param(
-    [string]$InstallDir = "C:\Program Files\Zhiyin"
+    [string]$InstallDir = "C:\Program Files\Zhiyin",
+    [string]$UserLocalAppData = ""
 )
 $ErrorActionPreference = "Stop"
+
+# Clean up legacy 0.7.x per-user autorun entry and stop running server.py BEFORE
+# UAC elevation so we operate on the interactive user's HKCU and processes.
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ZhiyinEngine" -ErrorAction SilentlyContinue
+try {
+    $legacyProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and ($_.CommandLine -match 'server\.py') -and ($_.CommandLine -match 'zhiyin')
+    }
+    foreach ($p in $legacyProcs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+
+if (-not $UserLocalAppData) {
+    $UserLocalAppData = $env:LOCALAPPDATA
+}
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Start-Process powershell -Verb RunAs -ArgumentList @(
-        "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-InstallDir", "`"$InstallDir`""
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$PSCommandPath`"",
+        "-InstallDir", "`"$InstallDir`"",
+        "-UserLocalAppData", "`"$UserLocalAppData`""
     )
     exit 0
 }
 
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ZhiyinNativeFs {
+    public const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, int dwFlags);
+}
+"@ -ErrorAction SilentlyContinue
+
+$script:RebootRecommended = $false
+
+function Schedule-DeleteOnReboot {
+    param([string]$Path)
+    [void][ZhiyinNativeFs]::MoveFileExW($Path, $null, [ZhiyinNativeFs]::MOVEFILE_DELAY_UNTIL_REBOOT)
+    $script:RebootRecommended = $true
+}
+
+function Install-FileReplacingLocked {
+    param(
+        [string]$SourceFile,
+        [string]$DestFile
+    )
+    $parent = Split-Path -Parent $DestFile
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    try {
+        Copy-Item -Force -LiteralPath $SourceFile -Destination $DestFile
+    } catch {
+        if (Test-Path -LiteralPath $DestFile) {
+            $aside = "$DestFile.old.$([DateTime]::UtcNow.Ticks)"
+            Move-Item -Force -LiteralPath $DestFile -Destination $aside
+            Schedule-DeleteOnReboot -Path $aside
+            Copy-Item -Force -LiteralPath $SourceFile -Destination $DestFile
+        } else {
+            throw
+        }
+    }
+}
+
+function Remove-TreeOrDefer {
+    param([string]$TargetPath)
+    if (-not (Test-Path -LiteralPath $TargetPath)) { return }
+    try {
+        Remove-Item -Recurse -Force -LiteralPath $TargetPath
+    } catch {
+        if (Test-Path -LiteralPath $TargetPath -PathType Container) {
+            Get-ChildItem -LiteralPath $TargetPath -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    Remove-Item -Force -LiteralPath $_.FullName
+                } catch {
+                    $aside = "$($_.FullName).old.$([DateTime]::UtcNow.Ticks)"
+                    try {
+                        Move-Item -Force -LiteralPath $_.FullName -Destination $aside
+                        Schedule-DeleteOnReboot -Path $aside
+                    } catch {
+                        Schedule-DeleteOnReboot -Path $_.FullName
+                    }
+                }
+            }
+        }
+    }
+}
+
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# Clean up any legacy 0.7.x Python daemon autorun entry or old TSF registration.
+# Also clean HKCU in elevated context in case installer was launched directly as Admin.
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ZhiyinEngine" -ErrorAction SilentlyContinue
+
 $oldTsf = Join-Path $InstallDir "bin\zhiyin_tsf.dll"
-if (Test-Path $oldTsf) {
+if (Test-Path -LiteralPath $oldTsf) {
     Start-Process -FilePath "regsvr32.exe" -ArgumentList "/u", "/s", "`"$oldTsf`"" -Wait -NoNewWindow
 }
 
 Write-Output "== 安裝原生知音檔案至 $InstallDir"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+# Best-effort cleanup of leftover *.old.* files from earlier upgrades.
+Get-ChildItem -LiteralPath $InstallDir -Recurse -File -Filter "*.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -Force -LiteralPath $_.FullName -ErrorAction SilentlyContinue
+}
+
 foreach ($legacy in @("python", "engine")) {
-    $lp = Join-Path $InstallDir $legacy
-    if (Test-Path $lp) { Remove-Item -Recurse -Force $lp }
+    Remove-TreeOrDefer -TargetPath (Join-Path $InstallDir $legacy)
 }
+
 foreach ($sub in @("bin", "data", "packs")) {
-    $dst = Join-Path $InstallDir $sub
-    if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
-    Copy-Item -Recurse -Force (Join-Path $src $sub) $dst
+    $srcSub = Join-Path $src $sub
+    $dstSub = Join-Path $InstallDir $sub
+    New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+    Get-ChildItem -LiteralPath $srcSub -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($srcSub.Length).TrimStart('\')
+        Install-FileReplacingLocked -SourceFile $_.FullName -DestFile (Join-Path $dstSub $rel)
+    }
 }
+
 foreach ($f in @("BUNDLED", "LICENSE", "THIRD_PARTY_NOTICES.md", "uninstall.ps1", "uninstall.bat")) {
-    Copy-Item -Force (Join-Path $src $f) (Join-Path $InstallDir $f)
+    Install-FileReplacingLocked -SourceFile (Join-Path $src $f) -DestFile (Join-Path $InstallDir $f)
+}
+
+if ($UserLocalAppData) {
+    $userData = Join-Path $UserLocalAppData "Zhiyin"
+    if (-not (Test-Path -LiteralPath $userData)) {
+        New-Item -ItemType Directory -Force -Path $userData | Out-Null
+    }
 }
 
 Write-Output "== 註冊原生 Windows TSF 輸入法服務 (zhiyin_tsf.dll)"
@@ -222,6 +408,9 @@ if ($proc.ExitCode -ne 0) {
 
 Write-Output ""
 Write-Output "安裝完成！（純原生 TSF 零 Python 版本，無需 PIME 或背景服務）"
+if ($script:RebootRecommended) {
+    Write-Output "偵測到舊版檔案正在使用中，已排程於下次重新開機後自動清除；建議重新登入或重開機以套用新版 DLL。"
+}
 Write-Output "請到 Windows 語言設定 → 中文(繁體，台灣) → 鍵盤加入「知音 (Zhiyin)」。"
 Write-Output "如需移除：執行 $InstallDir\uninstall.bat。"
 Read-Host "按 Enter 結束"
@@ -232,34 +421,87 @@ Read-Host "按 Enter 結束"
 # Uninstall 知音 (Zhiyin v1.0) native TSF text service for Windows.
 param(
     [string]$InstallDir = "C:\Program Files\Zhiyin",
+    [string]$UserLocalAppData = "",
     [switch]$Purge
 )
 $ErrorActionPreference = "Stop"
 
+# Clean legacy per-user autorun and stop server.py BEFORE UAC elevation.
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ZhiyinEngine" -ErrorAction SilentlyContinue
+try {
+    $legacyProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and ($_.CommandLine -match 'server\.py') -and ($_.CommandLine -match 'zhiyin')
+    }
+    foreach ($p in $legacyProcs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+
+if (-not $UserLocalAppData) {
+    $UserLocalAppData = $env:LOCALAPPDATA
+}
+
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $argsList = @("-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-InstallDir", "`"$InstallDir`"")
+    $argsList = @(
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$PSCommandPath`"",
+        "-InstallDir", "`"$InstallDir`"",
+        "-UserLocalAppData", "`"$UserLocalAppData`""
+    )
     if ($Purge) { $argsList += "-Purge" }
     Start-Process powershell -Verb RunAs -ArgumentList $argsList
     exit 0
 }
 
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ZhiyinNativeFs {
+    public const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, int dwFlags);
+}
+"@ -ErrorAction SilentlyContinue
+
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ZhiyinEngine" -ErrorAction SilentlyContinue
 
 $tsfDll = Join-Path $InstallDir "bin\zhiyin_tsf.dll"
-if (Test-Path $tsfDll) {
+if (Test-Path -LiteralPath $tsfDll) {
     Start-Process -FilePath "regsvr32.exe" -ArgumentList "/u", "/s", "`"$tsfDll`"" -Wait -NoNewWindow
     Write-Output "已取消註冊 TSF 服務：$tsfDll"
 }
 
-if (Test-Path $InstallDir) {
-    Remove-Item -Recurse -Force $InstallDir
-    Write-Output "已移除程式目錄：$InstallDir"
+$deferred = $false
+if (Test-Path -LiteralPath $InstallDir) {
+    try {
+        Remove-Item -Recurse -Force -LiteralPath $InstallDir
+        Write-Output "已移除程式目錄：$InstallDir"
+    } catch {
+        Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Remove-Item -Force -LiteralPath $_.FullName
+            } catch {
+                $aside = "$($_.FullName).old.$([DateTime]::UtcNow.Ticks)"
+                try {
+                    Move-Item -Force -LiteralPath $_.FullName -Destination $aside
+                    [void][ZhiyinNativeFs]::MoveFileExW($aside, $null, [ZhiyinNativeFs]::MOVEFILE_DELAY_UNTIL_REBOOT)
+                } catch {
+                    [void][ZhiyinNativeFs]::MoveFileExW($_.FullName, $null, [ZhiyinNativeFs]::MOVEFILE_DELAY_UNTIL_REBOOT)
+                }
+                $deferred = $true
+            }
+        }
+        [void][ZhiyinNativeFs]::MoveFileExW($InstallDir, $null, [ZhiyinNativeFs]::MOVEFILE_DELAY_UNTIL_REBOOT)
+        if ($deferred) {
+            Write-Output "部分使用中的檔案已排程於下次重新開機後移除。"
+        }
+    }
 }
 
-$userData = Join-Path $env:LOCALAPPDATA "Zhiyin"
-if ($Purge -and (Test-Path $userData)) {
-    Remove-Item -Recurse -Force $userData
+$userData = Join-Path $UserLocalAppData "Zhiyin"
+if ($Purge -and (Test-Path -LiteralPath $userData)) {
+    Remove-Item -Recurse -Force -LiteralPath $userData
     Write-Output "已刪除個人詞頻資料：$userData"
 } else {
     Write-Output "個人詞頻保留於 $userData（加 -Purge 參數可一併刪除）。"

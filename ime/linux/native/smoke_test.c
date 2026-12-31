@@ -20,6 +20,10 @@
  *        ./smoke_test --data-dir ./data [--gguf path/to/model.gguf] [--ple path/to/model.zyple]
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +39,14 @@
  * Minimal in-process mock of `zhiyin_core.h` for offline self-testing on any
  * host (macOS/Linux) before `libzhiyin_core` is linked.
  * ============================================================================ */
+
+struct ZyLm {
+    int dummy;
+};
+
+struct ZyNgram {
+    int dummy;
+};
 
 struct ZyEngine {
     bool has_lm;
@@ -84,6 +96,51 @@ ZyStatus zy_engine_create(const ZyEngineConfig *cfg, ZyEngine **out_eng) {
 }
 
 void zy_engine_destroy(ZyEngine *eng) { free(eng); }
+
+ZyStatus zy_lm_create(
+    const char *gguf_path, const char *ple_path, const char *tokenizer_path,
+    int32_t backend_mode, int32_t n_threads, int32_t max_prefix_cache,
+    ZyLm **out_lm
+) {
+    (void)ple_path; (void)tokenizer_path; (void)backend_mode;
+    (void)n_threads; (void)max_prefix_cache;
+    if (!gguf_path || !out_lm) return ZY_ERR_INVALID_ARG;
+    ZyLm *lm = (ZyLm *)calloc(1, sizeof(ZyLm));
+    if (!lm) return ZY_ERR_INTERNAL;
+    *out_lm = lm;
+    return ZY_OK;
+}
+
+void zy_lm_destroy(ZyLm *lm) { free(lm); }
+
+ZyStatus zy_engine_set_lm(ZyEngine *eng, ZyLm *lm) {
+    free(lm);
+    if (!eng) return ZY_ERR_INVALID_ARG;
+    eng->has_lm = true;
+    return ZY_OK;
+}
+
+ZyStatus zy_ngram_open(const char *zyng_path, ZyNgram **out_ngram) {
+    if (!zyng_path || !out_ngram) return ZY_ERR_INVALID_ARG;
+    ZyNgram *ng = (ZyNgram *)calloc(1, sizeof(ZyNgram));
+    if (!ng) return ZY_ERR_INTERNAL;
+    *out_ngram = ng;
+    return ZY_OK;
+}
+
+void zy_ngram_destroy(ZyNgram *ngram) { free(ngram); }
+
+ZyStatus zy_engine_set_ngram(ZyEngine *eng, ZyNgram *ngram) {
+    free(ngram);
+    if (!eng) return ZY_ERR_INVALID_ARG;
+    return ZY_OK;
+}
+
+ZyStatus zy_engine_observe_context(ZyEngine *eng, const char *before_utf8, int32_t cut) {
+    (void)cut;
+    if (!eng || !before_utf8) return ZY_ERR_INVALID_ARG;
+    return ZY_OK;
+}
 
 ZyStatus zy_engine_attach_lm(
     ZyEngine *eng, const char *gguf_path, const char *ple_path,
@@ -208,7 +265,13 @@ static int test_dachen_and_utf8_helpers(void) {
     zy_utf8_head_slice(sample, 2, head, sizeof(head));
     assert(strcmp(head, "\xE4\xBB\x8A\xE5\xA4\xA9") == 0); /* 今天 */
 
-    printf("[OK] Dachen keymap, punctuation, and UTF-8 slicing helpers\n");
+    /* Verify strict JSON boolean field parser */
+    bool val = false;
+    assert(zy_json_parse_bool_field("{\"english_until_enter\": false, \"shift_toggles\": true}", "english_until_enter", &val) && !val);
+    assert(zy_json_parse_bool_field("{\"english_until_enter\": false, \"shift_toggles\": true}", "shift_toggles", &val) && val);
+    assert(!zy_json_parse_bool_field("{\"note\": \"\\\"shift_toggles\\\": true\", \"shift_toggles_x\": true}", "shift_toggles", &val));
+
+    printf("[OK] Dachen keymap, punctuation, UTF-8 slicing, and JSON settings helpers\n");
     return 0;
 }
 
@@ -280,32 +343,54 @@ int main(int argc, char **argv) {
 
     const char *use_ngram = ngram_mmap ? ngram_mmap : (paths.ngram_mmap[0] ? paths.ngram_mmap : NULL);
     if (use_ngram) {
-        st = zy_engine_attach_ngram(eng, use_ngram);
+        ZyNgram *ng = NULL;
+        st = zy_ngram_open(use_ngram, &ng);
+        if (st != ZY_OK || !ng) {
+            fprintf(stderr, "FAIL: zy_ngram_open(%s) -> %d (%s)\n",
+                    use_ngram, (int)st, zy_engine_last_error(NULL));
+            zy_engine_destroy(eng);
+            return 1;
+        }
+        st = zy_engine_set_ngram(eng, ng);
         if (st != ZY_OK) {
-            fprintf(stderr, "FAIL: zy_engine_attach_ngram(%s) -> %d (%s)\n",
+            fprintf(stderr, "FAIL: zy_engine_set_ngram(%s) -> %d (%s)\n",
                     use_ngram, (int)st, zy_engine_last_error(eng));
             zy_engine_destroy(eng);
             return 1;
         }
-        printf("[OK] zy_engine_attach_ngram(%s)\n", use_ngram);
+        printf("[OK] zy_ngram_open + zy_engine_set_ngram(%s)\n", use_ngram);
     }
 
     const char *use_gguf = gguf_path ? gguf_path : (paths.gguf_path[0] ? paths.gguf_path : NULL);
     const char *use_ple = ple_path ? ple_path : (paths.ple_path[0] ? paths.ple_path : NULL);
     const char *use_tok = tokenizer_path ? tokenizer_path : (paths.tokenizer_path[0] ? paths.tokenizer_path : NULL);
     if (use_gguf) {
-        st = zy_engine_attach_lm(eng, use_gguf, use_ple, use_tok, ZY_BACKEND_CPU, 2, 128);
+        ZyLm *lm = NULL;
+        st = zy_lm_create(use_gguf, use_ple, use_tok, ZY_BACKEND_CPU, 2, 128, &lm);
+        if (st != ZY_OK || !lm) {
+            fprintf(stderr, "FAIL: zy_lm_create(%s) -> %d (%s)\n",
+                    use_gguf, (int)st, zy_engine_last_error(NULL));
+            zy_engine_destroy(eng);
+            return 1;
+        }
+        st = zy_engine_set_lm(eng, lm);
         if (st != ZY_OK) {
-            fprintf(stderr, "FAIL: zy_engine_attach_lm(%s) -> %d (%s)\n",
+            fprintf(stderr, "FAIL: zy_engine_set_lm(%s) -> %d (%s)\n",
                     use_gguf, (int)st, zy_engine_last_error(eng));
             zy_engine_destroy(eng);
             return 1;
         }
-        printf("[OK] zy_engine_attach_lm(%s, has_lm=%d)\n",
+        printf("[OK] zy_lm_create + zy_engine_set_lm(%s, has_lm=%d)\n",
                use_gguf, zy_engine_has_lm(eng) ? 1 : 0);
     }
 
-    /* Set context, rank "ㄋㄧˇㄏㄠˇ" (su3cl3), commit top candidate, undo, trim */
+    /* Observe + set context, rank "ㄋㄧˇㄏㄠˇ" (su3cl3), commit top candidate, undo, trim */
+    st = zy_engine_observe_context(eng, "\xE4\xBB\x8A\xE5\xA4\xA9", 0); /* 今天 */
+    if (st != ZY_OK) {
+        fprintf(stderr, "FAIL: zy_engine_observe_context() -> %d\n", (int)st);
+        zy_engine_destroy(eng);
+        return 1;
+    }
     st = zy_engine_set_context(eng, "\xE4\xBB\x8A\xE5\xA4\xA9", NULL, 0, 0); /* 今天 */
     if (st != ZY_OK) {
         fprintf(stderr, "FAIL: zy_engine_set_context() -> %d\n", (int)st);
@@ -316,23 +401,27 @@ int main(int argc, char **argv) {
     const char *syms = "\xE3\x84\x8B\xE3\x84\xA7\xCB\x87\xE3\x84\x8F\xE3\x84\xA0\xCB\x87";
     const ZyRankResult *res = NULL;
     st = zy_engine_rank(eng, syms, "su3cl3", &res);
-    if ((st != ZY_OK && st != ZY_ERR_DEGRADED) || !res || res->count == 0) {
+    if ((st != ZY_OK && st != ZY_ERR_DEGRADED) || !res || !res->candidates ||
+        res->count == 0 || !res->candidates[0]) {
         fprintf(stderr, "FAIL: zy_engine_rank() -> %d (count=%zu)\n",
                 (int)st, res ? res->count : 0);
         zy_engine_destroy(eng);
         return 1;
     }
+    /* Copy top candidate into local buffer BEFORE calling mutating zy_engine_commit (C3). */
+    char top1[256];
+    snprintf(top1, sizeof(top1), "%s", res->candidates[0]);
     printf("[OK] zy_engine_rank(su3cl3) -> %zu candidates (top1=%s, %.2f ms, lm=%.2f ms, degraded=%d)\n",
-           res->count, res->candidates[0], res->total_ms, res->lm_ms, res->degraded ? 1 : 0);
+           res->count, top1, res->total_ms, res->lm_ms, res->degraded ? 1 : 0);
 
-    st = zy_engine_commit(eng, res->candidates[0], syms);
+    st = zy_engine_commit(eng, top1, syms);
     if (st != ZY_OK) {
         fprintf(stderr, "FAIL: zy_engine_commit() -> %d\n", (int)st);
         zy_engine_destroy(eng);
         return 1;
     }
 
-    st = zy_engine_precompute(eng, ZY_PRECOMPUTE_AFTER_CONTEXT, NULL);
+    st = zy_engine_precompute(eng, ZY_PRECOMPUTE_FOR_SYMBOL, "\xE3\x84\x8B");
     assert(st == ZY_OK);
 
     const char *undone = NULL;

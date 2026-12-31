@@ -21,7 +21,7 @@ REPO_ROOT   ?= $(abspath ../../..)
 ZY_INCDIR   ?= $(REPO_ROOT)/rust/zhiyin-core/include
 ZY_LIBDIR   ?= $(REPO_ROOT)/rust/target/release
 
-CFLAGS_BASE ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L
+CFLAGS_BASE ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L
 IBUS_CFLAGS := $(shell $(PKG_CONFIG) --cflags ibus-1.0 2>/dev/null)
 IBUS_LIBS   := $(shell $(PKG_CONFIG) --libs ibus-1.0 2>/dev/null)
 
@@ -40,12 +40,12 @@ ibus-engine-zhiyin: ibus_zhiyin.c zhiyin_dachen.h $(ZY_INCDIR)/zhiyin_core.h
 	fi
 	$(CC) $(CFLAGS_BASE) -I$(ZY_INCDIR) $(IBUS_CFLAGS) \
 		ibus_zhiyin.c -o $@ \
-		-L$(ZY_LIBDIR) $(RPATH_FLAGS) -lzhiyin_core $(IBUS_LIBS) -lpthread
+		-L$(ZY_LIBDIR) $(RPATH_FLAGS) -lzhiyin_core $(IBUS_LIBS) -lpthread -ldl
 
 smoke_test: smoke_test.c zhiyin_dachen.h $(ZY_INCDIR)/zhiyin_core.h
 	$(CC) $(CFLAGS_BASE) -I$(ZY_INCDIR) \
 		smoke_test.c -o $@ \
-		-L$(ZY_LIBDIR) $(RPATH_FLAGS) -lzhiyin_core -lpthread
+		-L$(ZY_LIBDIR) $(RPATH_FLAGS) -lzhiyin_core -lpthread -ldl
 
 zhiyin.xml: zhiyin.xml.in
 	sed \

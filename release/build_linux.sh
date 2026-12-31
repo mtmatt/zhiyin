@@ -67,23 +67,71 @@ ZYPLE_NAME="${ZYPLE_NAME:-${GGUF_NAME%.gguf}.ple_layer0.zyple}"
 
 die() { echo "build_linux.sh: $*" >&2; exit 1; }
 
+check_magic() {
+  local file="$1"
+  local expected="$2"
+  local actual
+  actual="$(LC_ALL=C head -c "${#expected}" "$file" 2>/dev/null || true)"
+  [ "$actual" = "$expected" ] || die "$file: bad magic header (expected '$expected', got '$actual')"
+}
+
+find_first_file() {
+  local p
+  for p in "$@"; do
+    if [ -n "$p" ] && [ -f "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || die "version '$VERSION' is not like 1.2 or 1.2.3"
 [ "$(uname -s)" = Linux ] || die "build on Linux (x86_64 or aarch64)"
 command -v cargo >/dev/null 2>&1 || die "cargo (Rust toolchain) is required to build zhiyin-core"
 command -v cc >/dev/null 2>&1 || die "a C compiler (cc) is required to build native Linux frontends"
 
-# --- Validate runtime data -------------------------------------------------
-[ -f "$ROOT/data/models/$GGUF_NAME" ] \
-  || die "data/models/$GGUF_NAME is missing: export it with tools/export_zhiyin2_gguf.py"
-[ -f "$ROOT/data/models/$ZYPLE_NAME" ] \
-  || die "data/models/$ZYPLE_NAME (ZYPLE001) is missing: export it with tools/export_ple_native.py"
+# --- Validate runtime data & magic headers ---------------------------------
+GGUF_SRC="${ZHIYIN_GGUF:-$ROOT/data/models/$GGUF_NAME}"
+[ -f "$GGUF_SRC" ] \
+  || die "$GGUF_SRC is missing: export it with tools/export_zhiyin2_gguf.py"
+check_magic "$GGUF_SRC" "GGUF"
+
+GGUF_BASE="$(basename "$GGUF_SRC")"
+GGUF_STEM="${GGUF_BASE%.gguf}"
+GGUF_NOQUANT="$(printf '%s' "$GGUF_STEM" | sed -E 's/-(q8_0|q4_0|q4_k_m|f16|bf16)$//')"
+
+PLE_SRC="$(find_first_file \
+  "${ZHIYIN_PLE:-}" \
+  "$ROOT/data/models/$ZYPLE_NAME" \
+  "$ROOT/data/models/$GGUF_STEM.ple_layer0.zyple" \
+  "$ROOT/data/models/$GGUF_STEM.zyple" \
+  "$ROOT/data/models/$GGUF_NOQUANT.ple_layer0.zyple" \
+  "$ROOT/data/models/$GGUF_NOQUANT.zyple" \
+  "$ROOT/data/models/ple_layer0.zyple")" \
+  || die "ZYPLE001 PLE sidecar for $GGUF_BASE is missing: export it with tools/export_ple_native.py"
+check_magic "$PLE_SRC" "ZYPLE001"
+
+TOKENIZER_SRC="$(find_first_file \
+  "${ZHIYIN_TOKENIZER:-}" \
+  "$ROOT/data/models/$GGUF_STEM.tokenizer.json" \
+  "$ROOT/data/models/$GGUF_NOQUANT.tokenizer.json" \
+  "$ROOT/data/models/tokenizer.json" \
+  "$ROOT/data/models/zhiyin-2.1-motif-0.1b-mlx-8bit/tokenizer.json" \
+  "$ROOT/data/models/zhiyin-2.1-tone-30m-mlx-8bit/tokenizer.json")" \
+  || die "tokenizer.json is required for $GGUF_BASE (set ZHIYIN_TOKENIZER or place data/models/tokenizer.json)"
+
 [ -d "$ROOT/data/models/v03" ] \
   || die "data/models/v03 is missing"
 [ -f "$ROOT/data/models/v03/a0829_monotone_lgbm.txt" ] \
   || die "data/models/v03/a0829_monotone_lgbm.txt is missing"
 
 HAS_ZYLX=0
-[ -f "$ROOT/data/lexicon.zylx" ] && HAS_ZYLX=1
+LEXICON_MMAP=""
+if LEXICON_MMAP="$(find_first_file "${ZHIYIN_LEXICON_MMAP:-}" "$ROOT/data/lexicon.zylx")"; then
+  check_magic "$LEXICON_MMAP" "ZYLX0001"
+  HAS_ZYLX=1
+fi
 TEXT_LEXICON_FILES=(
   mcbopomofo/BPMFBase.txt
   mcbopomofo/BPMFMappings.txt
@@ -97,6 +145,14 @@ if [ "$HAS_ZYLX" -eq 0 ]; then
   for f in "${TEXT_LEXICON_FILES[@]}"; do
     [ -f "$ROOT/data/$f" ] || die "data/lexicon.zylx not found and fallback data/$f is missing"
   done
+fi
+
+NGRAM_MMAP=""
+if NGRAM_MMAP="$(find_first_file \
+  "${ZHIYIN_NGRAM_MMAP:-}" \
+  "$ROOT/data/corpora/ptt/char3.zyng" \
+  "$ROOT/data/ngram.zyng")"; then
+  check_magic "$NGRAM_MMAP" "ZYNG0001"
 fi
 
 echo "== 知音 $VERSION (Native v1.0, zero Python) for Linux $ARCH -> $ARCHIVE"
@@ -125,9 +181,9 @@ ZY_INC="$ROOT/rust/zhiyin-core/include"
 ZY_LIB="$ROOT/rust/target/release"
 
 echo "== Building standalone C smoke test"
-cc -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L \
+cc -std=c11 -O2 -Wall -Wextra -Wpedantic -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
   -I"$ZY_INC" "$NATIVE_DIR/smoke_test.c" \
-  -L"$ZY_LIB" -Wl,-rpath,'$ORIGIN/../lib' -lzhiyin_core -lpthread \
+  -L"$ZY_LIB" -Wl,-rpath,'$ORIGIN/../lib' -lzhiyin_core -lpthread -ldl \
   -o "$STAGE/bin/zhiyin-smoke-test"
 
 BUILT_IBUS=0
@@ -152,6 +208,7 @@ if [ "$SKIP_FCITX5" -eq 0 ]; then
          -DCMAKE_BUILD_TYPE=Release \
          -DCMAKE_INSTALL_PREFIX="$STAGE" \
          -DCMAKE_INSTALL_LIBDIR=lib \
+         -DZHIYIN_RUNTIME_LIBDIR=/opt/zhiyin/lib \
          -DZHIYIN_CORE_INCLUDE_DIR="$ZY_INC" \
          -DZHIYIN_CORE_LIB_DIR="$ZY_LIB" \
          -DBUILD_FCITX5_ADDON=ON \
@@ -183,7 +240,8 @@ done
 
 # Native mmap lexicon (ZYLX0001) & char n-gram (ZYNG0001)
 if [ "$HAS_ZYLX" -eq 1 ]; then
-  install -m 0644 "$ROOT/data/lexicon.zylx" "$STAGE/data/lexicon.zylx"
+  install -m 0644 "$LEXICON_MMAP" "$STAGE/data/lexicon.zylx"
+  check_magic "$STAGE/data/lexicon.zylx" "ZYLX0001"
 else
   for f in "${TEXT_LEXICON_FILES[@]}"; do
     mkdir -p "$(dirname "$STAGE/data/$f")"
@@ -191,19 +249,18 @@ else
   done
 fi
 
-if [ -f "$ROOT/data/corpora/ptt/char3.zyng" ]; then
+if [ -n "$NGRAM_MMAP" ]; then
   mkdir -p "$STAGE/data/corpora/ptt"
-  install -m 0644 "$ROOT/data/corpora/ptt/char3.zyng" "$STAGE/data/corpora/ptt/char3.zyng"
-elif [ -f "$ROOT/data/ngram.zyng" ]; then
-  install -m 0644 "$ROOT/data/ngram.zyng" "$STAGE/data/ngram.zyng"
+  install -m 0644 "$NGRAM_MMAP" "$STAGE/data/corpora/ptt/char3.zyng"
+  check_magic "$STAGE/data/corpora/ptt/char3.zyng" "ZYNG0001"
 fi
 
-# GGUF backbone, interleaved ZYPLE001 sidecar, optional tokenizer.json, v03 ranker
-install -m 0644 "$ROOT/data/models/$GGUF_NAME" "$STAGE/data/models/$GGUF_NAME"
-install -m 0644 "$ROOT/data/models/$ZYPLE_NAME" "$STAGE/data/models/$ZYPLE_NAME"
-if [ -f "$ROOT/data/models/tokenizer.json" ]; then
-  install -m 0644 "$ROOT/data/models/tokenizer.json" "$STAGE/data/models/tokenizer.json"
-fi
+# GGUF backbone, interleaved ZYPLE001 sidecar, required tokenizer.json, v03 ranker
+install -m 0644 "$GGUF_SRC" "$STAGE/data/models/$GGUF_BASE"
+install -m 0644 "$PLE_SRC" "$STAGE/data/models/$GGUF_STEM.ple_layer0.zyple"
+install -m 0644 "$TOKENIZER_SRC" "$STAGE/data/models/tokenizer.json"
+check_magic "$STAGE/data/models/$GGUF_BASE" "GGUF"
+check_magic "$STAGE/data/models/$GGUF_STEM.ple_layer0.zyple" "ZYPLE001"
 for v03f in "$ROOT"/data/models/v03/*; do
   [ -f "$v03f" ] && install -m 0644 "$v03f" "$STAGE/data/models/v03/$(basename "$v03f")"
 done
@@ -349,15 +406,18 @@ $python_files"
 
 SMOKE_HOME="$WORK/home"
 mkdir -p "$SMOKE_HOME"
-env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin" \
-  ZHIYIN_PREFIX="$STAGE" ZHIYIN_DATA_DIR="$STAGE/data" \
-  "$STAGE/bin/zhiyin-smoke-test" \
-    --data-dir "$STAGE/data" \
-    --gguf "$STAGE/data/models/$GGUF_NAME" \
-    --ple "$STAGE/data/models/$ZYPLE_NAME" \
-    --v03-dir "$STAGE/data/models/v03" \
-    --packs-dir "$STAGE/share/zhiyin/packs" \
-  || die "native C smoke test failed on staged bundle"
+(
+  cd "$SMOKE_HOME"
+  env -i HOME="$SMOKE_HOME" PATH="/usr/bin:/bin" \
+    ZHIYIN_PREFIX="$STAGE" ZHIYIN_DATA_DIR="$STAGE/data" \
+    "$STAGE/bin/zhiyin-smoke-test" \
+      --data-dir "$STAGE/data" \
+      --gguf "$STAGE/data/models/$GGUF_BASE" \
+      --ple "$STAGE/data/models/$GGUF_STEM.ple_layer0.zyple" \
+      --tokenizer "$STAGE/data/models/tokenizer.json" \
+      --v03-dir "$STAGE/data/models/v03" \
+      --packs-dir "$STAGE/share/zhiyin/packs"
+) || die "native C smoke test failed on staged bundle"
 
 # --- Archive ---------------------------------------------------------------
 tar -C "$DIST" -czf "$ARCHIVE" "$STAGE_NAME"
