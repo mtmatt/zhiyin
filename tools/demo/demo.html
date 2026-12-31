@@ -6,8 +6,8 @@
 <!--
   The README demo: replays tools/demo/trace.json (the engine's real rankings,
   key by key) in a drawn macOS text field and candidate panel. record.py sets
-  window.RECORDING, hands the trace to setupDemo and calls renderAt(ms) once
-  per frame, so the video does not depend on how fast the browser runs.
+  window.RECORDING, hands the trace to setup and calls renderAt(ms) once per
+  frame, so the video does not depend on how fast the browser runs.
   Opened by hand (served over http, to fetch trace.json) it plays on its own.
 -->
 <style>
@@ -19,6 +19,8 @@
     --on-dark: #f2f5f3;
     --on-dark-muted: #a9c4bd;
     --accent: #0a64d8;          /* macOS selected-content blue */
+    --amber: #f4b860;           /* keys hit out of order */
+    --mint: #8fe3c8;            /* the same keys once put right */
     --window: #fbfbfd;
     --panel: rgba(246, 246, 248, 0.96);
     --text-display: 44px;       /* the text field: what is typed */
@@ -53,8 +55,9 @@
               border-bottom: 1px solid #e6e6ea; }
   .light { width: 12px; height: 12px; border-radius: 50%; }
   .titlebar .name { margin-left: 12px; font-size: var(--text-sm); color: var(--muted); }
+  /* setup() shrinks the text of a scene whose line would not fit. */
   .field { position: absolute; left: 40px; right: 40px; top: 96px;
-           font-size: var(--text-display); line-height: 1.25; white-space: nowrap; }
+           font-size: var(--text-display); line-height: 55px; white-space: pre; }
   .marked { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 8px;
             color: var(--ink); }
   .caret { display: inline-block; width: 3px; height: 1.05em; margin-left: 2px;
@@ -66,7 +69,7 @@
     box-shadow: 0 14px 40px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(0, 0, 0, 0.06);
     font-size: var(--text-body); line-height: 1.5;
   }
-  .row { display: flex; align-items: baseline; gap: 10px; padding: 1px 10px; border-radius: 6px; white-space: nowrap; }
+  .row { display: flex; align-items: baseline; gap: 10px; padding: 1px 10px; border-radius: 6px; white-space: pre; }
   .row .num { font-size: var(--text-sm); color: var(--muted); min-width: 2.2em; }
   .row.sel { background: var(--accent); color: #fff; }
   .row.sel .num { color: rgba(255, 255, 255, 0.8); }
@@ -81,8 +84,16 @@
     display: flex; flex-direction: column; justify-content: space-between; align-items: center;
     color: var(--on-dark-muted);
   }
-  .key .cap { font-size: var(--text-sm); font-weight: 600; }
-  .key .sym { font-size: var(--text-body); color: var(--on-dark); }
+  .key .cap { font-size: var(--text-sm); font-weight: 600; line-height: 24px; }
+  .key .sym { font-size: var(--text-body); line-height: 36px; color: var(--on-dark); }
+  .key.bar { min-width: 108px; justify-content: center; }  /* a space between words */
+  .key.shift { background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.32); }
+  .key.shift .cap { color: var(--on-dark); }
+  /* Opaque: these two cross over each other. */
+  .key.astray { border-color: var(--amber); background: #304533; }
+  .key.astray .cap, .key.astray .sym { color: var(--amber); }
+  .key.righted { border-color: var(--mint); background: #1d4841; }
+  .key.righted .cap, .key.righted .sym { color: var(--mint); }
   .key.now { background: var(--on-dark); color: var(--ink); border-color: transparent; }
   .key.now .sym, .key.now .cap { color: var(--ink); }
 
@@ -94,7 +105,7 @@
 </head>
 <body>
 <div class="stage">
-  <div class="caption"><span id="caption"></span><span class="count" id="count"></span></div>
+  <div class="caption" id="heading"><span id="caption"></span><span class="count" id="count"></span></div>
   <div class="window">
     <div class="titlebar">
       <span class="light" style="background:#ff5f57"></span>
@@ -102,86 +113,141 @@
       <span class="light" style="background:#28c840"></span>
       <span class="name">文字編輯</span>
     </div>
-    <div class="field"><span id="before"></span><span class="marked" id="marked"></span><span class="caret" id="caret"></span></div>
+    <div class="field" id="field"><span id="before"></span><span class="marked" id="marked"></span><span class="caret" id="caret"></span></div>
   </div>
   <div class="panel" id="panel" hidden></div>
   <div class="keys" id="keys"></div>
   <div class="brand">
     <span class="mark">知音 <span style="font-weight:500" id="version"></span></span>
-    <span class="note" id="note">候選字是引擎實際排出的結果；視窗為示意重繪</span>
+    <span class="note" id="note"></span>
   </div>
 </div>
 <script>
 "use strict";
 // Pacing, in ms. Abbreviated input is slower so each candidate can be read.
-const INTRO = 900, HOLD = 1300, AFTER = 1500, FADE = 350;
-const PER_KEY = { first: 520, butlast: 420, full: 210, tones: 190, keys: 230 };
+const INTRO = 650, HOLD = 1200, AFTER = 1000, FADE = 250;
+const PER_KEY = { first: 420, butlast: 300, full: 130, tones: 130, raw_keys: 150, zhuyin: 280 };
 const SHOWN_KEYS = 10;  // keycaps on screen at once
 const KEY_LIT = 160;    // how long the newest keycap stays lit
+const RIGHT_AT = 350, RIGHT_FOR = 400;  // after the last key, keys hit out of order move to their places
 const STAGE_WIDTH = 1280, MARGIN = 96;  // the stage and its side margins, as in the CSS
-const KEY_LABEL = { " ": "space", "⏎": "return" };
+const FIELD_WIDTH = 1008, FIELD_FONT = 44;  // the text field, as in the CSS
 
+const $ = id => document.getElementById(id);
 let timeline = null;
 
 function buildTimeline(trace) {
   let t = 0;
   const scenes = trace.scenes.map((scene, index) => {
     const start = t;
-    const perKey = PER_KEY[scene.style || "keys"];
+    const perKey = PER_KEY[scene.style || (scene.places ? "zhuyin" : "raw_keys")];
     const keyTimes = scene.steps.map((_, i) => start + INTRO + i * perKey);
-    const enter = keyTimes[keyTimes.length - 1] + HOLD;
+    const enter = keyTimes[keyTimes.length - 1] + HOLD + (scene.places ? RIGHT_FOR : 0);
     const end = enter + AFTER;
     t = end;
-    return { scene, index, start, keyTimes, enter, end };
+    return { scene, index, start, keyTimes, enter, end, font: fieldFont(scene) };
   });
   return { scenes, duration: t };
+}
+
+// The field's font size for a scene: smaller where its longest line, the
+// Zhuyin or the text it becomes, would not fit.
+function fieldFont(scene) {
+  const pen = document.createElement("canvas").getContext("2d");
+  pen.font = FIELD_FONT + "px " + getComputedStyle(document.documentElement).fontFamily;
+  const typed = scene.steps[scene.steps.length - 1].symbols;
+  const longest = Math.max(...[typed, scene.target].map(text => pen.measureText(scene.context + text).width));
+  return Math.min(FIELD_FONT, Math.floor(FIELD_FONT * (FIELD_WIDTH - 8) / longest));
 }
 
 function sceneAt(ms) {
   return timeline.scenes.find(s => ms < s.end) || timeline.scenes[timeline.scenes.length - 1];
 }
 
-function keycap(key, symbol, now) {
+function span(className, text) {
+  const el = document.createElement("span");
+  el.className = className;
+  el.textContent = text;
+  return el;
+}
+
+// A Zhuyin key shows its symbol large and its key small; a key of an English
+// word the other way round, with the Shift that made it a capital.
+function keycap({ key, symbol, english }) {
   const div = document.createElement("div");
-  div.className = "key" + (now ? " now" : "");
-  const cap = document.createElement("span");
-  cap.className = "cap";
-  cap.textContent = KEY_LABEL[key] || key.toUpperCase();
-  const sym = document.createElement("span");
-  sym.className = "sym";
-  sym.textContent = symbol;
-  div.append(cap, sym);
+  div.className = "key";
+  if (key === " " && english) {
+    div.classList.add("bar");
+    div.append(span("cap", "space"));
+  } else if (english) {
+    const shift = key !== key.toLowerCase();
+    if (shift) div.classList.add("shift");
+    div.append(span("cap", shift ? "⇧" : symbol), span("sym", key));
+  } else {
+    div.append(span("cap", key === " " ? "space" : key.toUpperCase()), span("sym", symbol));
+  }
   return div;
 }
 
 // The first page of candidates, the first highlighted: Enter commits it, and
 // trace.py checks that each scene's target is that candidate.
 function renderPanel(step) {
-  const panel = document.getElementById("panel");
-  panel.replaceChildren();
-  step.page.forEach((word, i) => {
+  const panel = $("panel");
+  panel.replaceChildren(...step.page.map((word, i) => {
     const row = document.createElement("div");
     row.className = "row" + (i === 0 ? " sel" : "");
-    const num = document.createElement("span");
-    num.className = "num";
-    num.textContent = "⇧" + (i + 1);
-    const text = document.createElement("span");
-    text.textContent = word;
-    row.append(num, text);
-    panel.append(row);
-  });
+    row.append(span("num", "⇧" + (i + 1)), span("", word));
+    return row;
+  }));
   const footer = document.createElement("div");
   footer.className = "footer";
-  const pages = document.createElement("span");
-  pages.textContent = "1/" + step.pages;
-  const ms = document.createElement("span");
-  ms.textContent = "排序 " + Math.round(step.ms) + " ms";
-  footer.append(pages, ms);
+  footer.append(span("", "1/" + step.pages), span("", "排序 " + Math.round(step.ms) + " ms"));
   panel.append(footer);
-  // Under the caret, as CandidatePanel does.
-  const caret = document.getElementById("caret").getBoundingClientRect();
-  panel.style.left = Math.min(caret.left - 12, STAGE_WIDTH - MARGIN - panel.offsetWidth) + "px";
-  panel.style.top = caret.bottom + 14 + "px";
+  // Under the start of the marked text, where InputController puts it.
+  const marked = $("marked").getBoundingClientRect(), field = $("field").getBoundingClientRect();
+  panel.style.left = Math.min(marked.left - 12, STAGE_WIDTH - MARGIN - panel.offsetWidth) + "px";
+  panel.style.top = field.bottom + 14 + "px";
+}
+
+// The keys pressed so far, the newest lit for a moment after it is pressed.
+function renderKeys(ms, slot, typed, committed) {
+  const { scene, keyTimes, enter } = slot;
+  const row = $("keys");
+  const pressed = scene.steps.slice(0, typed)
+    .map(step => keycap({ key: step.key, symbol: step.symbols.slice(-1), english: step.english }));
+  if (scene.places) markAstray(pressed, scene.places, ms - keyTimes[keyTimes.length - 1] - RIGHT_AT);
+  if (committed) {
+    const enterKey = document.createElement("div");
+    enterKey.className = "key";
+    enterKey.append(span("cap", "return"), span("sym", "送出"));
+    pressed.push(enterKey);
+  }
+  const lastAt = committed ? enter : keyTimes[typed - 1];
+  if (pressed.length && ms - lastAt < KEY_LIT) pressed[pressed.length - 1].classList.add("now");
+  row.replaceChildren(...pressed.slice(-SHOWN_KEYS));
+  if (scene.places && typed === scene.steps.length) moveToPlaces(pressed, scene.places, ms - keyTimes[typed - 1] - RIGHT_AT);
+}
+
+// Keys hit out of order stand out once the key they were swapped with is in.
+function markAstray(keys, places, sinceRight) {
+  keys.forEach((key, i) => {
+    const other = places.indexOf(i);
+    if (places[i] !== i && Math.max(i, other) < keys.length) {
+      key.classList.add(sinceRight > RIGHT_FOR / 2 ? "righted" : "astray");
+    }
+  });
+}
+
+// ... and move to where they belong, `since` ms into the move.
+function moveToPlaces(keys, places, since) {
+  const t = Math.max(0, Math.min(1, since / RIGHT_FOR));
+  const eased = t * t * (3 - 2 * t);
+  const lefts = keys.map(key => key.offsetLeft);
+  places.forEach((place, i) => {
+    if (place === i) return;
+    const lift = (place > i ? -1 : 1) * 18 * Math.sin(Math.PI * eased);  // one passes above, one below
+    keys[i].style.transform = `translate(${(lefts[place] - lefts[i]) * eased}px, ${lift}px)`;
+  });
 }
 
 // The whole screen at `ms` into the video, from the timeline alone.
@@ -192,43 +258,36 @@ function renderAt(ms) {
   const committed = ms >= enter;
   const step = typed > 0 ? scene.steps[typed - 1] : null;
 
-  document.getElementById("caption").textContent = scene.caption;
-  document.getElementById("count").textContent = (slot.index + 1) + " / " + timeline.scenes.length;
-  document.getElementById("before").textContent = scene.context + (committed ? scene.target : "");
-  document.getElementById("marked").textContent = !committed && step ? step.symbols : "";
+  $("caption").textContent = scene.caption;
+  $("count").textContent = (slot.index + 1) + " / " + timeline.scenes.length;
+  $("field").style.fontSize = slot.font + "px";
+  $("before").textContent = scene.context + (committed ? scene.target : "");
+  $("marked").textContent = !committed && step ? step.symbols : "";
 
-  const panel = document.getElementById("panel");
-  panel.hidden = committed || !step;
-  if (!panel.hidden) renderPanel(step);
+  $("panel").hidden = committed || !step;
+  if (!$("panel").hidden) renderPanel(step);
+  renderKeys(ms, slot, typed, committed);
 
-  // Keycaps: the last few keys, the newest lit for a moment after it is pressed.
-  const pressed = scene.steps.slice(0, typed).map(st => [st.key, st.symbols.slice(-1)]);
-  if (committed) pressed.push(["⏎", "送出"]);
-  const lastAt = committed ? enter : keyTimes[typed - 1];
-  const keys = document.getElementById("keys");
-  keys.replaceChildren(...pressed.slice(-SHOWN_KEYS).map(([key, sym], i, shown) =>
-    keycap(key, sym, i === shown.length - 1 && ms - lastAt < KEY_LIT)));
-
-  // Fade between scenes; the brand line stays.
-  const fadeIn = (ms - slot.start) / FADE, fadeOut = (slot.end - ms) / FADE;
+  // Fade between scenes; the window and the brand line stay, and the video
+  // opens on its first caption.
+  const fadeIn = slot.index === 0 ? 1 : (ms - slot.start) / FADE, fadeOut = (slot.end - ms) / FADE;
   const opacity = String(Math.max(0, Math.min(1, fadeIn, fadeOut)));
-  for (const el of [document.querySelector(".caption"), document.querySelector(".window"), panel, keys]) {
-    el.style.opacity = opacity;
-  }
+  for (const id of ["heading", "field", "panel", "keys"]) $(id).style.opacity = opacity;
 }
 
-window.setupDemo = function (trace) {
+window.setup = function (trace) {
   timeline = buildTimeline(trace);
-  document.getElementById("version").textContent = trace.version;
+  $("version").textContent = trace.version;
+  $("note").textContent = `候選字與排序時間是引擎在 ${trace.chip} 上的實際結果；視窗為示意重繪`;
   renderAt(0);
-  return timeline.duration;
+  return { duration: timeline.duration };
 };
 window.renderAt = renderAt;
 
 // Opened by hand: play in real time.
 if (!window.RECORDING) {
   fetch("trace.json").then(r => r.json()).then(trace => {
-    const duration = window.setupDemo(trace);
+    const { duration } = window.setup(trace);
     const t0 = performance.now();
     const tick = () => { renderAt((performance.now() - t0) % duration); requestAnimationFrame(tick); };
     requestAnimationFrame(tick);

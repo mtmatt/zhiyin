@@ -1,7 +1,7 @@
 # 知音 (Zhiyin)
 
 <p align="center">
-  <img src="docs/demo.gif" width="800" alt="知音打字示範：只打首注音 ㄨㄅㄓㄉ 得到「我不知道」，接著依前文排序、整句輸入，以及不切換輸入法直接打英文">
+  <img src="docs/demo.gif" width="800" alt="知音打字示範：只打首注音 ㄨㄅㄓㄉ 得到「我不知道」，接著依前文排序、整句輸入、中英混打、注音順序打反自動救回、不打聲調的法律用語，以及直接打 git 指令">
 </p>
 
 注音輸入法：每個字可以只打第一個注音，例如 `ㄨㄅㄓㄉ` → 我不知道，再由在本機執行的小型語言模型依前文和你的用詞排序。支援 macOS、Linux（IBus）和 Windows（PIME），鍵盤是大千配置。
@@ -14,10 +14,12 @@
 
 ### macOS（Apple Silicon，macOS 14 以上）
 
-1. 下載 `Zhiyin-<版本>.pkg`，按兩下安裝（安裝包已由 Apple 公證）。也可以用 [Homebrew](https://brew.sh) 安裝：
+1. 下載 `Zhiyin-<版本>-motif.pkg`（標準版）或 `Zhiyin-<版本>-tone.pkg`（輕量版），按兩下安裝（安裝包皆已由 Apple 公證）。也可以用 [Homebrew](https://brew.sh) 安裝：
 
    ```sh
-   brew install --cask mtmatt/tap/zhiyin
+   brew install --cask mtmatt/tap/zhiyin       # 標準版（Zhiyin-2.1-Motif-0.1B）
+   # 或輕量版（Zhiyin-2.1-Tone-30M，較省磁碟與記憶體）：
+   brew install --cask mtmatt/tap/zhiyin-tone
    ```
 
    第一次安裝時 Homebrew 會問要不要信任 `mtmatt/tap/zhiyin`，按 y；安裝時要輸入管理者密碼。之後用 `brew upgrade --cask zhiyin` 更新。詳見 [mtmatt/homebrew-tap](https://github.com/mtmatt/homebrew-tap)。
@@ -40,11 +42,11 @@
 ## 功能
 
 - **只打首注音也行**：每個字可以只打第一個注音、打完整，或混著打。`ㄌㄧㄠˇㄐ`、`ㄌㄐ`、`ㄌㄧㄠˇㄐㄧㄝˇ` 都會得到「了解」。首選不對時，補最後一個字的注音，或用 Shift＋1..4、Tab／方向鍵選字（每頁四個）。
-- **依前文排序**：[Zhiyin 1 Motif 0.1B](https://huggingface.co/mtmattqq/Zhiyin-1-Motif-0.1B)（1 億參數，8 位元量化）在本機依游標前的文字為候選打分，再加上你自己的詞頻和最近送出的詞，邊用邊學。
-- **詞庫外的說法**：詞庫沒有的詞（例如「這個字」）會自動用多個詞組合。不打聲調時，還會用 PTT 字 n-gram 讀出按鍵最通順的幾種字串，補上詞庫和組詞找不到的說法。
-- **按反了也找得到**：同一個字的注音順序打反（例如把 `ㄉㄧㄢˋㄋㄠˇ` 打成 `ㄉㄢㄧˋㄋㄠˇ`、`ㄉˋㄧㄢㄋㄠˇ`，把 `ㄨㄛˇ` 打成 `ㄛㄨˇ`、`ㄨˇㄛ`，把 `ㄗㄣˇㄇㄜ˙` 打成 `ㄗˇㄣㄇㄜ˙`），或聲調按到下一個字聲母之後（例如 `ㄋㄧㄏˇㄠˇ`），在原按鍵沒有合理常用詞時會由語言模型自動救回首選；若原按鍵本身就是首注音常用詞（例如 `ㄧㄐ` 的「以及／已經」），則保留原本預測並把調換後的候選排在後面。
+- **依前文排序**：標準版內建 **Zhiyin-2.1-Motif-0.1B**（1 億有效參數、8 位元量化搭配 Layer-0 PLE mmap，`159.6 MiB`），另提供輕量版 **Zhiyin-2.1-Tone-30M**（`69.0 MiB`）。模型在本機依游標前的文字與跨送出邊界 Token Healing 為候選打分，再加上你自己的詞頻和最近送出的詞，邊用邊學。
+- **詞庫外的說法與專業用語**：詞庫內建科技／半導體、醫療、財金與法律等跨領域台灣常用術語（例如「先進封裝」「健保給付」「本票裁定」，一樣不用打聲調）；詞庫沒有的說法會自動用多個詞組合，不打聲調時還會以 PTT 字 n-gram 補上詞庫與組詞找不到的口語寫法。
+- **按反了也找得到**：同一個字的注音順序打反（例如把 `ㄉㄧㄢˋㄋㄠˇ` 打成 `ㄉㄢㄧˋㄋㄠˇ`、`ㄉˋㄧㄢㄋㄠˇ`，把 `ㄨㄛˇ` 打成 `ㄛㄨˇ`、`ㄨˇㄛ`，把 `ㄗㄣˇㄇㄜ˙` 打成 `ㄗˇㄣㄇㄜ˙`）、聲調按到下一個字聲母之後（例如 `ㄋㄧㄏˇㄠˇ`），或高驚訝度語境下的跨音節打反與相鄰鍵誤觸（例如 `ㄩㄑㄝㄕㄇㄣ` →「缺什麼」），會由語言模型自動救回首選；若原按鍵本身就是首注音常用詞（例如 `ㄧㄐ` 的「以及／已經」），則保留原本預測並把調換後的候選排在後面。
 - **候選視窗風格與自訂主題（macOS）**：點擊輸入法選單的「候選視窗風格（…）…」開啟即時預覽風格視窗，可一鍵切換 7 套內建風格（系統預設、極簡側標、知音青黛、溫潤宣紙、抹茶森林、深夜極簡、夜幕紫韻），或自訂顏色、背景透明度、圓角、毛玻璃與選取樣式，並支援匯入／匯出 JSON（設定檔位於 `~/Library/Application Support/Zhiyin/theme.json`，手動編輯也會即時生效）。
-- **不用切換就能打英文**：按鍵剛好拼出英文句子、指令或技術字串時，它們也會出現在候選裡，例如 `i dont know` → `I don't know`、`git commit -m`、`utf-8`、`llama.cpp`。你自己夾在中文裡寫過的英文術語（例如 `rust`、`kernel`）也會。Shift＋字母則直接開始一個英文字（例如 `Rust`、`DMA`），直到空白、標點或 Enter 為止。
+- **中英混打，不用切換**：在同一段注音組字裡，只要在英文前後空一格即可直接混打中英文，按 `Shift` 輸入的大寫字母會原樣保留（例如 `我在 M4 上跑 PyTorch`、`我把程式碼推到 GitHub 了`）。純英文句子、指令與技術字串也會自動排入候選（例如 `i dont know` → `I don't know`、`git commit -m`、`--cask`、`utf-8`、`llama.cpp`），你自己夾在中文裡寫過的英文術語也會邊用邊學。在非組字狀態下按 Shift＋字母則直接開始獨立英文字，直到空白、標點或 Enter 為止。
 - **標點符號選字（macOS）**：預設關閉，按標點鍵直接輸入；在輸入法選單打開「標點符號選字」後，按標點鍵（含 Shift＋9、Shift＋0 的 `（`、`）`）會列出內建的繁體中文標點與名稱（每組最多九個，例如 Shift＋逗號有 `，`、`、`、全形空格、`《`、`〈`、`＜`，Shift＋句號有 `。`、`⋯⋯` 等）。按 Enter 先確認標點，再按一次才送給 app，在聊天視窗打完標點多按一次 Enter 不會把訊息送出。可用 Tab／方向鍵、滑鼠或上排數字鍵選取（「用數字鍵選標點」預設開啟，關掉後上排數字鍵直接開始下一個注音詞）；繼續打字會先收下目前標點，Esc、Backspace 或 Fn＋Delete 則取消（見 [ime/README.md](ime/README.md#punctuation-candidates-on-macos)）。
 
 完整的按鍵和設定見 [ime/README.md](ime/README.md#keys)，排序的公式見 [docs/development.md](docs/development.md#排序)。
@@ -74,18 +76,19 @@
 
 ## 評測摘要
 
-0.2.1 換上 Zhiyin 1 Motif 0.1B 之前，在 360 個沒用來訓練、也沒用來調參的句子上（維基百科、PTT、台灣的新聞和對話各 90 句），和 0.1 版用的 Qwen3-0.6B-Base 比整句輸入的首選正確率：
+在 360 句完全未參與訓練與調參的盲測集上（維基百科、PTT、台灣新聞與對話各 90 句，Apple M4 Pro 實機 MLX 引擎），比較 0.1 版（`Qwen3-0.6B-Base`）、0.2.1 版（`Zhiyin 1 Motif 0.1B`）與現行 0.7 版（`Zhiyin-2.1-Motif-0.1B`）的整句輸入首選正確率與延遲：
 
-| 打法                                  | Qwen3-0.6B-Base | Zhiyin 1 Motif 0.1B |
-| ------------------------------------- | --------------: | ------------------: |
-| 打聲調，沒有前文                      |           76.7% |               80.8% |
-| 打聲調，有前文                        |           83.3% |               86.1% |
-| 不打聲調，沒有前文                    |           50.0% |               57.5% |
-| 不打聲調，有前文                      |           63.9% |               68.9% |
-| 送出延遲 p50／p95（打聲調、沒有前文） |     244／613 ms |          94／226 ms |
-| 排序服務記憶體用量最高時              |          764 MB |              505 MB |
+| 指標                                  | Qwen3-0.6B-Base (0.1) | Zhiyin 1 Motif 0.1B (0.2.1) | Zhiyin-2.1-Motif-0.1B (0.7) |
+| ------------------------------------- | --------------------: | --------------------------: | --------------------------: |
+| 打聲調，沒有前文                      |                 76.7% |                       80.8% |                   **87.8%** |
+| 打聲調，有前文                        |                 83.3% |                       86.1% |                   **91.4%** |
+| 不打聲調，沒有前文                    |                 50.0% |                       57.5% |                   **72.5%** |
+| 不打聲調，有前文                      |                 63.9% |                       68.9% |                   **83.3%** |
+| 整句送出延遲 p50／p95（打聲調、無前文） |           244／613 ms |                  94／226 ms |              **72／159 ms** |
+| 模型檔案大小（MLX 8-bit）             |                     — |                           — |    **159.6 MiB**（Tone 69.0 MiB） |
+| MLX GPU 峰值記憶體                    |                     — |                           — |                 **326 MiB** |
 
-和 0.2.0 的模型相比，整句輸入持平，逐鍵輸入短詞（PTT 和維基百科各 100 題、四種打法）多對 17 題、多錯 4 題（Linux、Windows 用的 llama.cpp 上多錯 2 題），只打首注音時進步最多。只看維基百科的句子、打聲調又沒有前文時，仍然輸給 0.6B（70.0% 對 76.7%）。詳細數字和題目怎麼抽，見 [docs/evaluation.md](docs/evaluation.md)。
+在另一組 480 句跨領域公開評測集（`pub480`，涵蓋生活對話、科技、新聞與專文）上，0.7 版（`Zhiyin-2.1-Motif-0.1B`）的整句首選正確率為：打聲調有前文 **93.8%**（無前文 86.0%，送出延遲 p50／p95 為 **22.3／39.0 ms**）、不打聲調有前文 **88.8%**（無前文 71.3%）；逐鍵打字排序中位數約 **10–22 ms**。詳細方法與早期基準見 [docs/evaluation.md](docs/evaluation.md)。
 
 ## 開發
 
@@ -96,6 +99,6 @@
 - 詞庫：[McBopomofo](https://github.com/openvanilla/McBopomofo)（MIT）
 - 評測語料：[UD Chinese GSD](https://github.com/UniversalDependencies/UD_Chinese-GSD)（CC BY-SA 4.0）
 - 現代詞庫與評測語料：[PTT-pretrain-zhtw](https://huggingface.co/datasets/yuhuanstudio/PTT-pretrain-zhtw)（僅供學術研究與個人學習，不得商用；文章著作權屬 PTT 原作者）
-- 語言模型：[Zhiyin 1 Motif 0.1B](https://huggingface.co/mtmattqq/Zhiyin-1-Motif-0.1B)（由 [Qwen3-0.6B-Base](https://huggingface.co/Qwen/Qwen3-0.6B-Base) 與 [Qwen3-4B-Base](https://huggingface.co/Qwen/Qwen3-4B-Base) 剪枝與蒸餾訓練，GPL-3.0-or-later；知音程式碼本身維持 MIT）
+- 語言模型：**Zhiyin-2.1-Motif-0.1B** 與 **Zhiyin-2.1-Tone-30M**（於繁體中文公開語料預訓練與蒸餾調校，隨安裝包附帶；知音輸入法程式碼本身以 MIT 授權開源）
 
 這些資料都不在 repo 裡，由 `tools/fetch_data.sh` 和 mlx-lm 下載；安裝包裡附上的部分和各套件的授權見 [release/THIRD_PARTY_NOTICES.md](release/THIRD_PARTY_NOTICES.md)。個人資料（`data/personal/`）與評測輸出（`results/`）由 `.gitignore` 排除。

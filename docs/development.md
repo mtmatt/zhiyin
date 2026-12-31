@@ -60,7 +60,17 @@ McBopomofo 的詞庫會併入從 PTT 文章找出的新詞和現代用法的詞�
 
 README 的 `docs/demo.gif` 和 `docs/demo.mp4` 由 `tools/demo/` 產生。視窗是照 macOS 前端的候選視窗重繪的示意畫面，候選字、頁數和排序時間則是引擎實際排出的結果：
 
-1. `.venv/bin/python tools/demo/trace.py`：照 `SCENES` 逐鍵打字，每打一鍵就排序一次，把第一頁的四個候選、總頁數（和 `ime/server.py` 一樣最多送 400 個候選，所以最多 100 頁）、排序時間，以及 `release/VERSION` 的版本號寫進 `tools/demo/trace.json`。引擎不載入個人詞頻、自己的訊息和從訊息學到的英文術語，所以看到的是剛安裝時的排序。影片按 Enter 送出第一個候選，所以打完時目標若不是第一個候選就停下。排序時間依機器而定，現在的檔案是在 Apple Silicon Mac 上用 MLX 跑的。
+1. `.venv/bin/python tools/demo/trace.py`：照 `SCENES` 逐鍵打字，每打一鍵就排序一次，把第一頁的四個候選、總頁數（和 `ime/server.py` 一樣最多送 400 個候選，所以最多 100 頁）、排序時間，以及 `release/VERSION` 的版本號寫進 `tools/demo/trace.json`。場景有三種寫法：`style` 從目標的讀音推出按鍵（只打首注音、不打聲調等），`zhuyin` 照實際按的順序寫注音（示範打反時用，`meant` 是正確的順序），`raw_keys` 直接寫按鍵，大寫字母代表按著 Shift（中英混打和指令）。引擎不載入個人詞頻、自己的訊息和從訊息學到的英文術語，所以看到的是剛安裝時的排序；途中若有程式要開個人資料的檔案，就停下。影片按 Enter 送出第一個候選，所以打完時目標若不是第一個候選就停下。排序時間依機器而定，現在的檔案是在 Apple Silicon Mac 上用 MLX 跑的。
 2. `uv run --no-project --with playwright python tools/demo/record.py`：用已安裝的 Google Chrome（無頭模式、臨時的設定檔）打開 `tools/demo/demo.html`，依它自己的時間軸一格一格截圖（1920×1080、30 fps），再用 ffmpeg 編成 MP4 和 GIF（960 寬、15 fps）。需要 ffmpeg；Playwright 不是專案的依賴，由 `uv` 臨時裝。
 
 要即時預覽，在 `tools/demo/` 裡執行 `python3 -m http.server`，再用瀏覽器打開 `http://localhost:8000/demo.html`（它會讀同一個資料夾的 `trace.json`；直接打開檔案時，瀏覽器不讓網頁讀本機檔案）。改了 `SCENES` 或改版後，重跑兩步；只改字幕樣式或時間軸，重跑第二步就好。
+
+### 宣傳影片
+
+深色的宣傳影片也由 `tools/demo/` 產生，輸出在 `build/promo/`，打字的部分同樣是引擎實際排出的結果：
+
+1. `.venv/bin/python tools/demo/trace.py --promo`：改打 `PROMO_SCENES`，寫進 `tools/demo/promo_trace.json`。
+2. `uv run --no-project --with playwright python tools/demo/promo_record.py`：照分鏡稿 `tools/demo/promo_script.json` 畫 `tools/demo/promo.html`，輸出沒有聲音的 `zhiyin-<版本>-promo-silent.mp4`。分鏡稿寫了每個分鏡的起訖時間、畫面標題，以及旁白的句子、停頓和念法。
+3. 旁白錄好（或用語音合成產生）後，一個分鏡一個檔，檔名是分鏡的 `id`（`opening.wav`、`first.mp3`……），放進同一個資料夾，加上 `--audio-dir <資料夾>` 重跑，輸出 `zhiyin-<版本>-promo.mp4`。每段旁白前後的空白會切掉，音量調成一致；旁白比分鏡長時，那個分鏡會等它念完，後面的跟著往後移。再加 `--key-sounds` 會配上很輕的按鍵聲，沒有旁白時也可以單獨用。
+
+即時預覽的方法和上面一樣，改開 `promo.html`（沒有聲音）。候選視窗的七套配色照抄 `ime/macos/CandidatePanel.swift` 的 `PanelTheme`，那邊改了，`promo.html` 的 `THEMES` 也要改。

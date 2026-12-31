@@ -1,0 +1,181 @@
+{
+  "name": "知音 0.7 宣傳影片：分鏡與旁白",
+  "language": "zh-TW",
+  "voice": {
+    "who": "三十歲上下的台灣人，自己每天都在用這個輸入法。語氣是跟朋友介紹一個順手的工具，不是新聞播報，也不是購物台。",
+    "pace": "每秒四到五個字。逗號換一小口氣，句號停半拍。寧可慢一點也不要趕：錄音比預設長的時候，畫面會自己等。",
+    "tone": "句尾自然放掉，不要每句都往上揚。不喊口號，不裝可愛，不加驚嘆。",
+    "clips": "一個分鏡錄一個檔，檔名用分鏡的 id（opening.wav、first.wav……），全部放同一個資料夾，再用 promo_record.py --audio-dir 合成。",
+    "readings": [
+      { "text": "聲調", "zhuyin": "ㄕㄥ ㄉㄧㄠˋ" },
+      { "text": "夾英文", "zhuyin": "ㄐㄧㄚˊ ㄧㄥ ㄨㄣˊ" },
+      { "text": "空一格", "zhuyin": "ㄎㄨㄥˋ ㄧˋ ㄍㄜˊ" },
+      { "text": "挑一個", "zhuyin": "ㄊㄧㄠ ㄧˊ ㄍㄜ˙" },
+      { "text": "一行指令", "zhuyin": "ㄧˋ ㄏㄤˊ ㄓˇ ㄌㄧㄥˋ" }
+    ],
+    "gemini_tts": {
+      "model": "gemini-3.8-flash-tts",
+      "text": "每個分鏡的 tts_text 原樣送出，<short pause> 是停頓標記，不會被念出來。",
+      "style": "A Taiwanese person in their early thirties telling a friend about a tool they use every day. Natural Taiwanese Mandarin accent, relaxed, close to the microphone, unhurried, with small real breaths. Not an announcer: no sales pitch, no exaggerated intonation."
+    }
+  },
+  "scenes": [
+    {
+      "id": "opening",
+      "start_ms": 0,
+      "end_ms": 5000,
+      "title": "知音 Zhiyin 0.7",
+      "subtitle": "專為台灣繁體中文打造的本機端語言模型注音輸入法",
+      "voice": {
+        "starts_after_ms": 500,
+        "lines": [
+          { "text": "打注音，按鍵是不是有點多？", "pause_after_ms": 500 },
+          { "text": "這是知音。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "打注音，按鍵是不是有點多？ <short pause> 這是知音。",
+        "delivery": "像聊天聊到一半順口問的，問句輕輕上揚就好。停一下，再把「知音」兩個字說清楚。"
+      }
+    },
+    {
+      "id": "first",
+      "start_ms": 5000,
+      "end_ms": 8100,
+      "title": "每個字，只打第一個注音",
+      "subtitle": "按四個鍵，出來四個字",
+      "voice": {
+        "starts_after_ms": 300,
+        "lines": [{ "text": "每個字，打第一個注音就好。", "pause_after_ms": 0 }],
+        "tts_text": "每個字，打第一個注音就好。",
+        "delivery": "「第一個」稍微加重。說完就停，讓畫面上的字自己出來。"
+      }
+    },
+    {
+      "id": "context",
+      "start_ms": 8100,
+      "end_ms": 13000,
+      "title": "同樣兩個鍵，看前文挑字",
+      "subtitle": "ㄐㄏ 可以是結婚，也可以是計畫",
+      "voice": {
+        "starts_after_ms": 300,
+        "lines": [
+          { "text": "一樣是這兩個鍵，", "pause_after_ms": 250 },
+          { "text": "它會看前面在講什麼，幫你挑。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "一樣是這兩個鍵， <short pause> 它會看前面在講什麼，幫你挑。",
+        "delivery": "第一句像在指給人看。「幫你挑」輕輕收掉，不要用力。"
+      }
+    },
+    {
+      "id": "sentence",
+      "start_ms": 13000,
+      "end_ms": 17700,
+      "title": "長句一次打完，不打聲調",
+      "subtitle": "整句注音連著打，最後按一次 Enter",
+      "voice": {
+        "starts_after_ms": 300,
+        "lines": [
+          { "text": "想到什麼就直接打，", "pause_after_ms": 200 },
+          { "text": "整句打完，聲調都不用按。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "想到什麼就直接打， <short pause> 整句打完，聲調都不用按。",
+        "delivery": "前半句可以快一點，跟著打字的速度走；「都不用按」放慢。"
+      }
+    },
+    {
+      "id": "mixed",
+      "start_ms": 17700,
+      "end_ms": 23000,
+      "title": "中英混打，不用切換",
+      "subtitle": "英文前後空一格，按 Shift 的大小寫原樣保留",
+      "voice": {
+        "starts_after_ms": 300,
+        "lines": [
+          { "text": "夾英文也不用切換。", "pause_after_ms": 350 },
+          { "text": "前後空一格，大小寫照你打的。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "夾英文也不用切換。 <short pause> 前後空一格，大小寫照你打的。",
+        "delivery": "平平地說，像在教同事一個小訣竅。兩個重點之間換一口氣。"
+      }
+    },
+    {
+      "id": "rescue",
+      "start_ms": 23000,
+      "end_ms": 27500,
+      "title": "注音打反了，自動救回",
+      "subtitle": "ㄩㄑㄝ 認得出是 ㄑㄩㄝ，ㄇㄣ 認得出是 ㄣㄇ",
+      "voice": {
+        "starts_after_ms": 300,
+        "lines": [
+          { "text": "手太快，順序按反了？", "pause_after_ms": 400 },
+          { "text": "沒關係，它看得懂。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "手太快，順序按反了？ <short pause> 沒關係，它看得懂。",
+        "delivery": "前一句帶一點笑意，自己也常這樣。停頓留給鍵帽換位置的畫面，再接「沒關係」。"
+      }
+    },
+    {
+      "id": "domain",
+      "start_ms": 27500,
+      "end_ms": 32300,
+      "title": "專業用語，一樣不打聲調",
+      "subtitle": "半導體、醫療、法律，台灣在用的說法",
+      "voice": {
+        "starts_after_ms": 300,
+        "lines": [
+          { "text": "聊半導體、講健保、跑法院，", "pause_after_ms": 250 },
+          { "text": "這些詞它也都認得。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "聊半導體、講健保、跑法院， <short pause> 這些詞它也都認得。",
+        "delivery": "三個場合一個一個數，頓號各停一下，跟著畫面上的三個詞。最後一句放鬆。"
+      }
+    },
+    {
+      "id": "themes",
+      "start_ms": 32300,
+      "end_ms": 38800,
+      "title": "七套候選視窗風格",
+      "subtitle": "macOS 版內建，也可以自己調顏色",
+      "voice": {
+        "starts_after_ms": 700,
+        "lines": [
+          { "text": "選字的視窗有七種樣子，", "pause_after_ms": 300 },
+          { "text": "看今天心情，挑一個順眼的就好。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "選字的視窗有七種樣子， <short pause> 看今天心情，挑一個順眼的就好。",
+        "delivery": "慢慢說，讓顏色有時間換。「順眼的就好」很隨意，像在說今天穿哪件。"
+      }
+    },
+    {
+      "id": "specs",
+      "start_ms": 38800,
+      "end_ms": 45000,
+      "title": "全部在你的電腦上跑",
+      "subtitle": "輸入和排序都不連網路，打的字不會離開這台電腦",
+      "voice": {
+        "starts_after_ms": 350,
+        "lines": [
+          { "text": "全都在你的電腦上跑。", "pause_after_ms": 400 },
+          { "text": "不用連網路，打的字也不會傳出去。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "全都在你的電腦上跑。 <short pause> 不用連網路，打的字也不會傳出去。",
+        "delivery": "語氣沉穩一點，講事實就好。「不會傳出去」說得肯定，但不要誇張。"
+      }
+    },
+    {
+      "id": "cta",
+      "start_ms": 45000,
+      "end_ms": 50000,
+      "title": "知音",
+      "subtitle": "macOS 用 Homebrew 安裝；Linux 和 Windows 的安裝檔在 GitHub",
+      "voice": {
+        "starts_after_ms": 350,
+        "lines": [
+          { "text": "一行指令就能裝，程式碼也公開。", "pause_after_ms": 350 },
+          { "text": "歡迎試試看。", "pause_after_ms": 0 }
+        ],
+        "tts_text": "一行指令就能裝，程式碼也公開。 <short pause> 歡迎試試看。",
+        "delivery": "收尾輕鬆，像跟朋友說掰掰之前補一句。最後一個字不要拖長。"
+      }
+    }
+  ]
+}

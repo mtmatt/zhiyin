@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<title>知音 promo</title>
+<!--
+  The promo video. promo_script.json says when each scene runs and what its
+  title is; what is typed replays promo_trace.json, the engine's real rankings
+  key by key. promo_record.py sets window.RECORDING, hands both files to setup
+  and calls renderAt(ms) once per frame, so a frame depends on its time alone.
+  Opened by hand (served over http, to fetch the two files) it plays on its
+  own, without sound.
+
+  The seven lines along the bottom are the strings of the guqin in the app's
+  icon (知音 comes from a story about its player): each key plucks one.
+-->
+<style>
+  :root {
+    --ink: #eef2f6;
+    --soft: #a7b3c0;
+    --faint: #8592a1;
+    --cyan: #7fe7e0;
+    --gold: #f2ce7e;            /* capitals typed with Shift */
+    --amber: #ffb454;           /* two keys hit in the wrong order, ... */
+    --coral: #ff8a70;           /* ... and the next two */
+    --hairline: rgba(255, 255, 255, 0.09);
+    --text: 52px;               /* the document: what is typed */
+    /* SF for Latin text, PingFang for Chinese. */
+    font-family: system-ui, "PingFang TC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; }
+  body { background: #07090d; color: var(--ink); font-variant-numeric: tabular-nums; }
+  body > * { position: absolute; }
+  #glow { inset: 0; }
+  #strings { left: 0; top: 0; width: 1920px; height: 1080px; }
+
+  /* Cards: the opening, the numbers and the closing. */
+  .card { inset: 0; display: flex; flex-direction: column; align-items: center; }
+  h1 { font-size: 128px; line-height: 1.25; font-weight: 300; letter-spacing: -0.01em; white-space: nowrap; color: #d5dee7; }
+  h1 b { font-weight: 600; letter-spacing: 0.05em; margin-right: 0.12em; color: transparent;
+         background: linear-gradient(180deg, #ffffff 30%, #a5e6e1 90%); background-clip: text; }
+  .icon { width: 216px; height: 216px; border-radius: 23%;
+          box-shadow: 0 34px 80px rgba(0, 0, 0, 0.5), 0 0 130px rgba(94, 184, 214, 0.22); }
+
+  #opening { padding-top: 168px; }
+  #opening h1 { margin-top: 30px; }
+  #opening .subtitle { margin-top: 18px; font-size: 38px; letter-spacing: 0.05em; color: var(--soft); }
+  .tags { display: flex; gap: 22px; margin-top: 42px; }
+  .tags span { padding: 11px 30px; border-radius: 99px; border: 1px solid rgba(127, 231, 224, 0.35);
+               background: rgba(127, 231, 224, 0.06); font-size: 28px; letter-spacing: 0.04em; color: var(--cyan); }
+
+  /* The title over the window and over the numbers. */
+  .heading { left: 0; right: 0; top: 60px; text-align: center; }
+  .heading .title { font-size: 60px; line-height: 80px; font-weight: 600; letter-spacing: 0.02em; }
+  .heading .subtitle { margin-top: 8px; font-size: 30px; line-height: 42px; letter-spacing: 0.03em; color: var(--soft); }
+
+  .window { left: 240px; top: 236px; width: 1440px; height: 564px; border-radius: 20px;
+            background: linear-gradient(180deg, #181c23, #12151a);
+            box-shadow: 0 0 0 1px var(--hairline), inset 0 1px 0 rgba(255, 255, 255, 0.09),
+                        0 50px 120px rgba(0, 0, 0, 0.55), 0 0 180px rgba(45, 212, 191, 0.07); }
+  .titlebar { position: relative; height: 52px; display: flex; align-items: center; gap: 11px; padding: 0 22px;
+              border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+  .light { width: 15px; height: 15px; border-radius: 50%; }
+  .titlebar .name { position: absolute; left: 0; right: 0; text-align: center; font-size: 22px; font-weight: 500;
+                    color: var(--soft); }
+  .line { position: absolute; left: 52px; font-size: var(--text); line-height: 76px; white-space: pre; }
+  #line0 { top: 91px; }
+  #line1 { top: 167px; }
+  .part { position: relative; }
+  .part.typing { text-decoration: underline; text-decoration-color: rgba(238, 242, 246, 0.8);
+                 text-decoration-thickness: 2.5px; text-underline-offset: 10px; }
+  /* The text before the caret that the ranking reads. */
+  .part.read { border-radius: 8px; background: rgba(127, 231, 224, 0.14); box-shadow: 0 0 0 5px rgba(127, 231, 224, 0.14); }
+  .part .tag { position: absolute; left: 2px; bottom: calc(100% + 4px); font-size: 24px; line-height: 28px;
+               letter-spacing: 0.06em; color: var(--cyan); }
+  .part .space { position: relative; }
+  .part .space i { position: absolute; left: -2px; right: -2px; bottom: -9px; height: 13px;
+                   border: 3px solid var(--cyan); border-top: 0; }
+  .caret { display: inline-block; width: 3px; height: 1.08em; margin-left: 4px; vertical-align: -0.18em;
+           border-radius: 2px; background: #3d9bff; }
+  .statusbar { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; padding: 0 24px;
+               display: flex; align-items: center; justify-content: space-between;
+               border-top: 1px solid rgba(255, 255, 255, 0.06); font-size: 21px; color: var(--faint); }
+  .timing { display: flex; align-items: center; gap: 16px; }
+  .bars { display: flex; align-items: flex-end; gap: 3px; height: 28px; }
+  .bars i { width: 5px; border-radius: 2px; background: var(--cyan); }
+  .timing b { min-width: 88px; text-align: right; font-size: 28px; font-weight: 600; color: var(--cyan); }
+
+  /* The candidate panel, in the points of ime/macos/CandidatePanel.swift. */
+  .panel { --pt: 2.1px; left: 0; top: 0; min-width: calc(62 * var(--pt)); padding: calc(4 * var(--pt));
+           border-radius: calc(8 * var(--pt)); transform-origin: 0 0; white-space: pre;
+           backdrop-filter: blur(30px) saturate(1.5); }
+  .row { position: relative; display: flex; align-items: center; height: calc(23 * var(--pt));
+         margin-bottom: var(--pt); padding: 0 calc(8 * var(--pt)) 0 calc(6 * var(--pt));
+         border-radius: calc(5 * var(--pt)); font-size: calc(16 * var(--pt)); }
+  .row .num { width: calc(27 * var(--pt)); font-size: calc(12 * var(--pt)); }
+  .row .bar { position: absolute; left: calc(2 * var(--pt)); top: calc(4 * var(--pt)); bottom: calc(4 * var(--pt));
+              width: calc(3 * var(--pt)); border-radius: calc(1.5 * var(--pt)); }
+  .footer { height: calc(16 * var(--pt)); line-height: calc(16 * var(--pt)); margin-top: var(--pt);
+            padding-left: calc(6 * var(--pt)); font-size: calc(12 * var(--pt)); }
+
+  .keys { left: 0; top: 768px; width: 1920px; height: 232px;  /* with room for the light around a key */
+          mask-image: linear-gradient(90deg, transparent 220px, #000 330px, #000 1590px, transparent 1700px); }
+  .key { position: absolute; left: 0; top: 70px; height: 92px; padding: 9px 0 11px; border-radius: 16px;
+         display: flex; flex-direction: column; justify-content: space-between; align-items: center;
+         background: linear-gradient(180deg, #272d36, #1a1e25); color: var(--ink);
+         box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 0 0 1px rgba(255, 255, 255, 0.07),
+                     0 7px 0 -1px #0a0d11, 0 16px 26px rgba(0, 0, 0, 0.4); }
+  .key .lit { position: absolute; inset: 0; border-radius: inherit;
+              background: linear-gradient(180deg, #dcfffc, #7fe7e0); box-shadow: 0 0 44px rgba(127, 231, 224, 0.55); }
+  .key .cap, .key .sym { position: relative; }
+  .key .cap { font-size: 21px; line-height: 26px; font-weight: 500; opacity: 0.72; }
+  .key .sym { font-size: 36px; line-height: 44px; }
+  .key.wide { justify-content: center; }
+  .key.shift { background: linear-gradient(180deg, #3a3426, #25211a); }
+  .key.shift .cap, .key.shift .sym { color: var(--gold); opacity: 1; }
+
+  .themes { left: 1160px; top: 322px; }
+  .theme { display: flex; align-items: center; gap: 30px; height: 68px; font-size: 43px; letter-spacing: 0.04em; }
+  .swatch { width: 68px; height: 45px; padding: 6px; border-radius: 10px; }
+  .swatch i { display: block; height: 14px; border-radius: 4px; }
+
+  #specs .grid { margin-top: 252px; width: 1440px; display: grid; gap: 24px;
+                 grid-template: 252px 214px 104px / repeat(3, 1fr); }
+  .tile { display: flex; flex-direction: column; justify-content: center; padding: 0 44px; border-radius: 26px;
+          background: linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.025));
+          box-shadow: 0 0 0 1px var(--hairline), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+  .tile .number { margin-left: -3px; font-size: 72px; line-height: 86px; font-weight: 600; letter-spacing: -0.02em;
+                  font-variant-numeric: normal; }
+  .tile .number small { font-size: 0.5em; font-weight: 500; letter-spacing: 0; margin-left: 0.2em; color: var(--soft); }
+  .tile .what { margin-top: 6px; font-size: 28px; line-height: 40px; }
+  .tile .note { font-size: 22px; line-height: 34px; color: var(--soft); }
+  .tile.wide { grid-column: span 3; flex-direction: row; align-items: center; }
+  .tile.offline { justify-content: flex-start; gap: 84px; padding: 0 72px;
+                  background: linear-gradient(120deg, rgba(45, 212, 191, 0.24), rgba(79, 70, 229, 0.12)); }
+  .tile.offline .number { font-size: 190px; line-height: 220px; }
+  .tile.offline .what { margin: 0; font-size: 50px; line-height: 70px; font-weight: 600; }
+  .tile.offline .note { margin-top: 8px; font-size: 30px; line-height: 46px; }
+  .tile.systems { display: grid; grid-template-columns: repeat(3, 1fr); padding: 0; text-align: center;
+                  font-size: 38px; font-weight: 500; letter-spacing: 0.02em; }
+  #specs .fine { margin-top: 20px; font-size: 21px; letter-spacing: 0.02em; color: var(--faint); }
+
+  #cta { padding-top: 104px; }
+  #cta .icon { width: 184px; height: 184px; }
+  #cta h1 { margin-top: 10px; font-size: 96px; }
+  #cta h1 b { margin-right: -0.05em; }  /* alone on its line: no gap after it, so it stands in the middle */
+  .command { margin-top: 30px; padding: 32px 56px; border-radius: 24px; font: 500 48px/1.3 Menlo, monospace;
+             background: linear-gradient(180deg, #181c23, #101317);
+             box-shadow: 0 0 0 1px rgba(127, 231, 224, 0.28), 0 30px 90px rgba(0, 0, 0, 0.5), 0 0 120px rgba(45, 212, 191, 0.12); }
+  .command i { font-style: normal; color: var(--cyan); margin-right: 0.6em; }
+  .command span { letter-spacing: 0.09em; }  /* two hyphens, not a dash */
+  #cta .subtitle { margin-top: 26px; font-size: 27px; letter-spacing: 0.03em; color: var(--soft); }
+  #cta .address { margin-top: 44px; font-size: 46px; font-weight: 500; letter-spacing: 0.01em; }
+  #cta .license { margin-top: 10px; font-size: 28px; letter-spacing: 0.04em; color: var(--gold); }
+</style>
+</head>
+<body>
+<div id="glow"></div>
+<canvas id="strings" width="3840" height="2160"></canvas>
+
+<!-- data-in: when a part of a card appears, in ms after its scene starts. -->
+<section class="card" id="opening">
+  <img class="icon" data-in="250" src="icon.png" alt="">
+  <h1 class="title" data-in="650"></h1>
+  <p class="subtitle" data-in="1300"></p>
+  <div class="tags"><span data-in="2000">100% 離線運作</span><span data-in="2150">隱私不離機</span></div>
+</section>
+
+<div class="heading" id="heading"><p class="title" id="title"></p><p class="subtitle" id="subtitle"></p></div>
+<div class="window" id="window">
+  <div class="titlebar">
+    <span class="light" style="background:#ff5f57"></span>
+    <span class="light" style="background:#febc2e"></span>
+    <span class="light" style="background:#28c840"></span>
+    <span class="name">文字編輯</span>
+  </div>
+  <div class="line" id="line0"></div>
+  <div class="line" id="line1"></div>
+  <div class="statusbar">
+    <span id="source"></span>
+    <span class="timing">每鍵排序<span class="bars" id="bars"></span><b id="ms"></b></span>
+  </div>
+</div>
+<div class="keys" id="keys"></div>
+<div class="themes" id="themes"></div>
+<div class="panel" id="panel"></div>
+
+<section class="card" id="specs">
+  <div class="grid">
+    <div class="tile wide offline" data-in="250">
+      <p class="number">100%</p>
+      <div>
+        <p class="what">離線運作</p>
+        <p class="note">語言模型和詞庫都裝在電腦裡，沒有網路也照樣打字</p>
+      </div>
+    </div>
+    <div class="tile" data-in="450">
+      <p class="number">約 20–38<small>ms</small></p>
+      <p class="what">每按一鍵的排序時間</p>
+      <p class="note" id="measured"></p>
+    </div>
+    <div class="tile" data-in="570">
+      <p class="number">159.6<small>MiB</small></p>
+      <p class="what">預設語言模型</p>
+      <p class="note">Zhiyin-2.1-Motif-0.1B</p>
+    </div>
+    <div class="tile" data-in="690">
+      <p class="number">69.0<small>MiB</small></p>
+      <p class="what">輕量語言模型</p>
+      <p class="note">Tone-30M</p>
+    </div>
+    <div class="tile wide systems" data-in="850"><span>macOS</span><span>Linux</span><span>Windows</span></div>
+  </div>
+  <p class="fine" data-in="1300">只有檢查更新時會連線，預設不自動檢查。</p>
+</section>
+
+<section class="card" id="cta">
+  <img class="icon" data-in="150" src="icon.png" alt="">
+  <h1 class="title" data-in="300"></h1>
+  <p class="command" data-in="600"><i>$</i>brew install <span>--</span>cask mtmatt/tap/zhiyin</p>
+  <p class="subtitle" data-in="900"></p>
+  <p class="address" data-in="1250">github.com/mtmatt/zhiyin</p>
+  <p class="license" data-in="1450">程式碼以 MIT 授權開源</p>
+</section>
+
+<script>
+"use strict";
+// ---- Pacing, in ms -------------------------------------------------------
+
+const LEAD = 420;       // a title is up before the first key
+const OUT = 240;        // a scene's text leaves
+const RIGHT_AFTER = 380, RIGHT_FOR = 480;  // after the last key, keys hit out of order move to their places
+const PULL_AFTER = 120, PULL_FOR = 620;    // after the last key, the panel comes forward to show the themes
+const MORPH = 300;      // one theme becomes the next
+
+// What each scene types: ids of promo_trace.json's scenes, one key every
+// `pace` ms. The time a scene has left is shared out by `hold` (its candidates
+// are up) and `after` (the text they became), so a longer scene reads slower
+// and types just as fast.
+const TYPING = {
+  first: { pace: 290, takes: [{ id: "first", hold: 1, after: 0.85 }] },
+  context: { pace: 260, takes: [{ id: "context_a", hold: 1, after: 0.6 }, { id: "context_b", line: 1, hold: 1, after: 1.5 }] },
+  sentence: { pace: 82, takes: [{ id: "sentence", hold: 1, after: 0.9 }] },
+  mixed: { pace: 90, takes: [{ id: "mixed", hold: 1, after: 1.6 }] },
+  rescue: { pace: 190, takes: [{ id: "rescue", hold: 1, after: 1 }] },
+  domain: { pace: 64, takes: [
+    { id: "chips", tag: "半導體", hold: 1, after: 0.3 },
+    { id: "health", tag: "醫療", hold: 1, after: 0.3 },
+    { id: "law", tag: "法律", hold: 1, after: 2 }] },
+  themes: { pace: 50, takes: [{ id: "themes", hold: 1, after: 0 }] },
+};
+
+// ---- The candidate panel's themes ----------------------------------------
+
+// The built-in styles of ime/macos/CandidatePanel.swift (PanelTheme), in its
+// order: "color opacity". The first two take the system's colors, here as
+// macOS resolves them in dark mode over its frosted menu material.
+const FROSTED = { bg: "#2c2e33 0.88", border: "#ffffff 0.12", text: "#ffffff 0.85", footer: "#ffffff 0.55" };
+const THEMES = [
+  { name: "系統預設", ...FROSTED, sel: "#0059d1 1", selText: "#ffffff 1", selNum: "#ffffff 0.82", num: "#ffffff 0.55" },
+  { name: "極簡側標", ...FROSTED, sel: "#007aff 0.14", selText: "#ffffff 0.85", selNum: "#007aff 1", num: "#ffffff 0.25", bar: 1 },
+  { name: "知音青黛", bg: "#102038 0.94", border: "#7ea8cc 0.28", text: "#edf3fa 1", footer: "#8ba8c4 1",
+    sel: "#286b94 1", selText: "#fcfbf7 1", selNum: "#fcfbf7 0.8", num: "#8ba8c4 1" },
+  { name: "溫潤宣紙", bg: "#faf6ee 0.96", border: "#ddd3c0 0.92", text: "#2b241e 1", footer: "#8c7f6f 1",
+    sel: "#c24d3a 1", selText: "#fffdf8 1", selNum: "#fffdf8 0.82", num: "#8c7f6f 1" },
+  { name: "抹茶森林", bg: "#f2f7f1 0.96", border: "#cfe0cc 0.92", text: "#1e2e23 1", footer: "#6b8070 1",
+    sel: "#3b6e4c 1", selText: "#f7fbf6 1", selNum: "#f7fbf6 0.82", num: "#6b8070 1" },
+  { name: "深夜極簡", bg: "#16181d 0.93", border: "#ffffff 0.13", text: "#f0f3f8 1", footer: "#8893a6 1",
+    sel: "#2b6cf0 1", selText: "#ffffff 1", selNum: "#ffffff 0.82", num: "#8893a6 1" },
+  { name: "夜幕紫韻", bg: "#1e1e2e 0.94", border: "#b4befe 0.2", text: "#cdd6f4 1", footer: "#9399b2 1",
+    sel: "#cba6f7 1", selText: "#11111b 1", selNum: "#11111b 0.72", num: "#9399b2 1" },
+];
+const ACCENT = "#007aff";  // the bar beside the first candidate in 極簡側標
+const accentOf = theme => theme.bar ? ACCENT : theme.sel;
+const HERO = { x: 730, y: 560, width: 640, height: 470 };  // where the panel stands while the themes change, and its largest size
+
+// ---- Small tools ---------------------------------------------------------
+
+const WIDTH = 1920, HEIGHT = 1080;  // the stage, as in the CSS
+const $ = id => document.getElementById(id);
+const sum = list => list.reduce((a, b) => a + b, 0);
+const mix = (a, b, t) => a + (b - a) * t;
+const clamp = (x, low = 0, high = 1) => Math.max(low, Math.min(high, x));
+const land = t => 1 - (1 - clamp(t)) ** 4;                 // sets off at once, lands softly
+const swing = t => clamp(t) ** 2 * (3 - 2 * clamp(t));     // sets off and lands softly
+
+function element(tag, className, ...children) {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.append(...children);
+  return el;
+}
+
+function rgba(color) {  // "#102038 0.94" -> [16, 32, 56, 0.94]
+  const [hex, opacity = 1] = color.split(" ");
+  return [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).concat(Number(opacity));
+}
+
+const [INK, CYAN, GOLD, AMBER, CORAL] = ["--ink", "--cyan", "--gold", "--amber", "--coral"]
+  .map(name => getComputedStyle(document.documentElement).getPropertyValue(name).trim());
+const mixColor = (a, b, t) => a.map((channel, i) => mix(channel, b[i], t));
+const css = channels => `rgba(${channels.map(c => c.toFixed(3)).join(", ")})`;
+const blend = (from, to, t) => css(mixColor(rgba(from), rgba(to), t));
+
+// ---- Timeline ------------------------------------------------------------
+
+let scenes = [];
+let plucks = [];  // the strings' plucks: { at, string, x, force, color }
+
+// When each key of a scene is pressed and each of its takes is sent.
+function schedule(scene, traces) {
+  const { pace, takes } = TYPING[scene.id];
+  const plans = takes.map(take => {
+    const typed = traces[take.id];
+    const typing = (typed.steps.length - 1) * pace, righting = typed.places ? RIGHT_AFTER + RIGHT_FOR : 0;
+    return { line: 0, ...typed, ...take, typing, righting };
+  });
+  const free = scene.end_ms - scene.start_ms - LEAD - OUT - sum(plans.map(p => p.typing + p.righting));
+  if (free < 0) throw new Error(`scene ${scene.id} is ${-free} ms too short for its keys`);
+  const share = free / sum(plans.map(p => p.hold + p.after));
+  let start = scene.start_ms, first = start + LEAD;
+  return plans.map(plan => {
+    const keys = plan.steps.map((_, i) => first + i * pace);
+    const lastKey = first + plan.typing, righted = lastKey + plan.righting;
+    const enter = scene.id === "themes" ? Infinity : righted + plan.hold * share;
+    const take = { ...plan, start, keys, lastKey, righted, enter };
+    start = first = enter + plan.after * share;
+    return take;
+  });
+}
+
+const typedBy = (take, ms) => take.keys.filter(at => ms >= at).length;
+const takeAt = (scene, ms) => scene.takes.findLast(take => ms >= take.start);
+const sceneAt = ms => scenes.find(scene => ms < scene.end_ms) || scenes[scenes.length - 1];
+
+// The keys of a scene in the order they are pressed, Return after each take:
+// { at, sound, width, el }, and for one hit out of order { place, color }, where
+// it belongs in the row and the color it shares with the key it was swapped with.
+function keycapsOf(scene) {
+  const caps = [];
+  for (const take of scene.takes) {
+    const colors = [AMBER, CORAL], places = take.places || [];
+    const own = take.steps.map((step, i) => ({ at: take.keys[i], ...keycap(step) }));
+    places.forEach((place, i) => {
+      if (place > i) own[i].color = own[place].color = colors.shift();
+      if (place !== i) own[i].place = place;
+    });
+    caps.push(...own);
+    if (take.enter < Infinity) caps.push({ at: take.enter, ...wideKey("return") });
+  }
+  return caps;
+}
+
+// A Zhuyin key shows its symbol large and its key small; a key of an English
+// word the other way round, with the Shift that made it a capital.
+function keycap({ key, symbols, english }) {
+  if (key === " ") return wideKey("space");
+  const symbol = symbols.slice(-1), capital = key !== key.toLowerCase();
+  const [small, large] = english ? [capital ? "⇧" : symbol, key] : [key.toUpperCase(), symbol];
+  const el = element("div", capital ? "key shift" : "key", element("span", "lit"), element("span", "cap", small),
+    element("span", "sym", large));
+  return { sound: "key", width: 88, el };
+}
+
+function wideKey(name) {
+  return { sound: name, width: 148, el: element("div", "key wide", element("span", "lit"), element("span", "cap", name)) };
+}
+
+// ---- Backdrop ------------------------------------------------------------
+
+function paintGlow(ms) {
+  const drift = (period, phase) => Math.sin(ms / period + phase);
+  const light = (x, y, w, h, color) => `radial-gradient(${w}px ${h}px at ${x}px ${y}px, ${color}, transparent 100%)`;
+  $("glow").style.background = [
+    "radial-gradient(1500px 900px at 50% 46%, transparent 55%, rgba(0, 0, 0, 0.38) 100%)",
+    light(330 + 110 * drift(7000, 0), 40 + 50 * drift(9000, 1), 1050, 760, "rgba(17, 148, 136, 0.21)"),
+    light(1640 + 120 * drift(8000, 2), 210 + 60 * drift(6500, 0), 980, 800, "rgba(79, 70, 229, 0.19)"),
+    light(980 + 160 * drift(10000, 4), 1120 + 30 * drift(7500, 3), 1250, 560, "rgba(14, 145, 200, 0.17)"),
+  ].join(", ");
+}
+
+// The strings lie low under the typing and rise to play on the opening and
+// closing cards.
+const STRING_GAPS = [0, 10, 21, 34, 49, 66, 85];  // from the far string down
+const FAR = rgba("#a9ddd6"), NEAR = rgba("#f2c974");  // the far string's color and the near one's
+
+function raised(ms) {
+  const typingStarts = scenes[1].start_ms, closing = scenes[scenes.length - 1].start_ms;
+  return ms < closing ? 1 - swing((ms - typingStarts + 200) / 1000) : swing((ms - closing) / 1000);
+}
+
+function paintStrings(ms) {
+  const canvas = $("strings"), pen = canvas.getContext("2d"), pixels = canvas.width / WIDTH;
+  pen.setTransform(pixels, 0, 0, pixels, 0, 0);
+  pen.clearRect(0, 0, WIDTH, HEIGHT);
+  const up = raised(ms);
+  STRING_GAPS.forEach((gap, string) => {
+    const near = string / (STRING_GAPS.length - 1);
+    const rest = mix(964, 850, up) + gap * mix(1, 1.95, up);
+    const hits = plucks.filter(p => p.string === string && ms >= p.at && ms < p.at + 1600);
+    const ringing = clamp(sum(hits.map(p => Math.exp((p.at - ms) / 420) * p.force / 12)));
+    const tint = hits.findLast(p => p.color)?.color;
+    pen.beginPath();
+    for (let x = 0; x <= WIDTH; x += 5) {
+      const sway = (3 + 4 * near) * Math.sin(x / (300 + 35 * string) + 0.8 * string + ms / 4500);
+      pen.lineTo(x, rest + sway + sum(hits.map(p => ripple(x, ms - p.at, p))));
+    }
+    const [red, green, blue] = mixColor(mixColor(FAR, NEAR, near), tint || NEAR, tint ? ringing : 0);
+    const strength = mix(0.42, 0.74, near) * mix(0.8, 1, up) + 0.4 * ringing;
+    const fade = pen.createLinearGradient(0, 0, WIDTH, 0);
+    for (const [at, share] of [[0, 0], [0.22, 0.8], [0.5, 1], [0.78, 0.8], [1, 0]]) {
+      fade.addColorStop(at, `rgba(${red}, ${green}, ${blue}, ${clamp(share * strength)})`);
+    }
+    pen.strokeStyle = fade;
+    pen.lineWidth = mix(1.1, 2.3, near);
+    pen.stroke();
+    if (ringing > 0.02) {  // a soft halo while it rings
+      pen.globalAlpha = 0.22 * ringing;
+      pen.lineWidth = 11;
+      pen.stroke();
+      pen.globalAlpha = 1;
+    }
+  });
+}
+
+// How far a pluck `since` ms ago moves its string at `x`: two waves running
+// out from where it was struck, dying away.
+function ripple(x, since, { x: struck, force }) {
+  const away = Math.abs(x - struck) - since * 1.35;
+  return force * Math.exp(-since / 430) * Math.exp(-((away / 95) ** 2)) * Math.sin(away / 21);
+}
+
+// A key plucks the string below it, Return the near one; a card opens with a
+// sweep over all seven; each theme plucks one, in its color.
+function pluckList() {
+  const list = [];
+  for (const scene of scenes) {
+    if (!scene.takes.length) {
+      const [every, force] = scene.id === "specs" ? [60, 8] : [120, 17];
+      STRING_GAPS.forEach((_, string) =>
+        list.push({ at: scene.start_ms + 250 + string * every, string, x: 720 + string * 80, force }));
+    }
+    scene.keycaps.forEach((cap, i) => {
+      const x = rowAt(scene.keycaps, cap.at + 200)[i] + cap.width / 2;
+      const [string, force] = cap.sound === "return" ? [6, 11] : [(i * 3 + 1) % 6, 7];
+      list.push({ at: cap.at, string, x, force });
+    });
+    if (scene.id === "themes") {
+      themeTimes(scene).forEach((at, i) => list.push({ at, string: i, x: HERO.x, force: 13, color: rgba(accentOf(THEMES[i])) }));
+    }
+  }
+  return list;
+}
+
+// ---- Titles and cards ----------------------------------------------------
+
+// Bring an element up into focus from `at`, `ms` and `at` on the same clock.
+function reveal(el, ms, at, over = 650) {
+  const shown = land((ms - at) / over);
+  el.style.opacity = shown;
+  el.style.transform = `translateY(${(1 - shown) * 26}px)`;
+  el.style.filter = shown < 0.995 ? `blur(${(1 - shown) * 9}px)` : "none";
+}
+
+function renderCards(scene, ms) {
+  for (const card of document.querySelectorAll(".card")) {
+    card.hidden = card.id !== scene.id;
+    if (card.hidden) continue;
+    const last = scene === scenes[scenes.length - 1];  // the last card stays up
+    const leaving = last ? 0 : swing((ms - scene.end_ms + 320) / 320);
+    card.style.opacity = 1 - leaving;
+    card.style.transform = `scale(${1 + 0.02 * leaving})`;
+    for (const part of card.querySelectorAll("[data-in]")) reveal(part, ms, scene.start_ms + Number(part.dataset.in));
+  }
+}
+
+function renderHeading(scene, ms) {
+  const heading = $("heading");
+  heading.hidden = Boolean(document.querySelector(`#${scene.id}.card .title`));  // the card has its own
+  if (heading.hidden) return;
+  $("title").textContent = scene.title;
+  $("subtitle").textContent = scene.subtitle;
+  reveal($("title"), ms, scene.start_ms, 560);
+  reveal($("subtitle"), ms, scene.start_ms + 130, 560);
+  heading.style.opacity = 1 - swing((ms - scene.end_ms + OUT) / OUT);
+}
+
+// ---- The document --------------------------------------------------------
+
+function renderEditor(scene, ms) {
+  const typing = scene.takes.length > 0;
+  for (const id of ["window", "keys", "panel", "themes"]) $(id).hidden = !typing;
+  if (!typing) return;
+  const opened = land((ms - scenes[1].start_ms) / 900);
+  const pulled = scene.id === "themes" ? (ms - themesFrom(scene)) / PULL_FOR : 0;
+  const pull = swing(pulled), dim = swing(2 * pulled);  // the window is out of the way before the themes' names come in
+  const leaving = swing((ms - scene.end_ms + OUT) / OUT);
+  const windowLeaves = scene.id === "themes" ? leaving : 0;  // the other scenes share the window
+  const frame = $("window");
+  frame.style.opacity = opened * (1 - windowLeaves) * mix(1, 0.3, dim);
+  frame.style.transform = `translateY(${70 * (1 - opened)}px)`;
+  frame.style.filter = dim ? `blur(${12 * dim}px)` : "none";
+
+  const take = takeAt(scene, ms), typed = typedBy(take, ms), step = take.steps[typed - 1];
+  renderLines(scene, take, ms);
+  renderTiming(scene, step, ms);
+  renderKeys(scene, ms);
+  $("panel").hidden = !step || ms >= take.enter;
+  $("themes").hidden = scene.id !== "themes";
+  if (!$("panel").hidden) renderPanel(scene, take, step, pull, ms);
+  if (!$("themes").hidden) renderThemes(scene, ms);
+  for (const id of ["line0", "line1", "panel", "themes"]) $(id).style.opacity = 1 - leaving;
+  $("keys").style.opacity = (1 - leaving) * (1 - dim);
+}
+
+// Every take begun so far, on its line: the text it follows, then what has
+// been typed of it, or the word it became.
+function renderLines(scene, current, ms) {
+  const lines = [$("line0"), $("line1")], written = ["", ""];
+  for (const line of lines) line.replaceChildren();
+  for (const take of scene.takes.filter(t => ms >= t.start)) {
+    const line = lines[take.line], before = take.context.slice(written[take.line].length);
+    const read = scene.id === "context" ? "part read" : "part";
+    if (before) line.append(element("span", read, before));
+    line.append(ms >= take.enter ? sentPart(scene, take, ms - take.enter) : typedPart(take, ms));
+    written[take.line] = take.context + take.target;
+  }
+  const lastChange = [...current.keys, current.enter].findLast(at => ms >= at) ?? current.start;
+  const caret = element("span", "caret"), idle = ms - lastChange - 450;
+  caret.style.opacity = idle < 0 ? 1 : 0.5 + 0.5 * Math.cos(idle / 170);
+  lines[current.line].append(caret);
+}
+
+function typedPart(take, ms) {
+  const typed = typedBy(take, ms);
+  return tagged(take, element("span", "part typing", typed ? take.steps[typed - 1].symbols : ""));
+}
+
+// The word a take became, lit as it lands. The words 同樣兩個鍵 gave stay lit;
+// a mixed sentence points out its spaces and capitals.
+function sentPart(scene, take, since) {
+  const part = element("span", "part");
+  const cooled = scene.id === "context" ? 0 : swing(since / 650);
+  part.style.color = blend(CYAN, INK, cooled);
+  if (scene.id !== "mixed") {
+    part.append(take.target);
+    return tagged(take, part);
+  }
+  const shown = land((since - 350) / 500);
+  for (const text of take.target.split(/( |[A-Z])/).filter(Boolean)) {
+    const piece = element("span", text === " " ? "space" : "", text);
+    if (text === " ") {
+      const bracket = element("i", "");
+      bracket.style.opacity = shown;
+      piece.append(bracket);
+    } else if (/^[A-Z]$/.test(text)) {
+      piece.style.color = blend(INK, GOLD, shown);
+    }
+    part.append(piece);
+  }
+  return part;
+}
+
+function tagged(take, part) {
+  if (take.tag && part.textContent) part.append(element("span", "tag", take.tag));
+  return part;
+}
+
+// The engine's time for each key of the scene so far, a bar each, and for the
+// last one in figures.
+function renderTiming(scene, step, ms) {
+  const times = scene.takes.flatMap(take => take.steps.slice(0, typedBy(take, ms)).map(s => s.ms));
+  $("bars").replaceChildren(...times.map((time, i) => {
+    const bar = element("i", "");
+    bar.style.height = `${2 + 26 * clamp(time / 50)}px`;
+    bar.style.opacity = i === times.length - 1 ? 1 : 0.38;
+    return bar;
+  }));
+  const last = step ? step.ms : times[times.length - 1];
+  $("ms").textContent = last === undefined ? "" : `${Math.round(last)} ms`;
+}
+
+// ---- Keys ----------------------------------------------------------------
+
+const KEY_GAP = 14, ROW = 1240;  // between keys; the longest row before it runs off to the left
+
+// Where each key of the row sits at `ms`. The row keeps to the middle, sliding
+// over as a key joins it.
+function rowAt(caps, ms) {
+  const steps = caps.map(cap => (cap.width + KEY_GAP) * land((ms - cap.at) / 220));
+  const width = sum(steps) - KEY_GAP;
+  let x = WIDTH / 2 + Math.min(width, ROW) / 2 - width;
+  return steps.map(step => (x += step) - step);
+}
+
+function renderKeys(scene, ms) {
+  const caps = scene.keycaps.filter(cap => ms >= cap.at), xs = rowAt(scene.keycaps, ms);
+  $("keys").replaceChildren(...caps.map(cap => cap.el));
+  caps.forEach((cap, i) => {
+    const since = ms - cap.at, lit = Math.exp(-since / 150), joined = land(since / 220);
+    let x = xs[i], y = 5 * Math.exp(-since / 80);
+    cap.el.style.boxShadow = cap.el.style.color = "";
+    if (cap.place < caps.length) {  // both keys of the pair are in
+      const moved = swing((ms - scene.takes[0].lastKey - RIGHT_AFTER) / RIGHT_FOR);
+      x = mix(x, xs[cap.place], moved);
+      y += (cap.place > i ? -46 : 46) * Math.sin(Math.PI * moved);  // one passes over, one under
+      const color = blend(cap.color, CYAN, moved);
+      cap.el.style.color = color;
+      cap.el.style.boxShadow = `inset 0 0 0 2.5px ${color}, 0 7px 0 -1px #0a0d11, 0 0 34px -6px ${color}`;
+    }
+    cap.el.style.width = `${cap.width}px`;
+    cap.el.style.transform = `translate(${x}px, ${y}px) scale(${mix(0.8, 1, joined)})`;
+    cap.el.style.opacity = joined;
+    cap.el.querySelector(".lit").style.opacity = lit;
+    for (const label of cap.el.querySelectorAll(".cap, .sym")) label.style.color = lit > 0.35 ? "#0b2a29" : "";
+  });
+}
+
+// ---- The candidate panel -------------------------------------------------
+
+function renderPanel(scene, take, step, pull, ms) {
+  const panel = $("panel"), { theme, before, t } = themeAt(scene, ms);
+  const color = part => blend(before[part], theme[part], t), bar = mix(before.bar || 0, theme.bar || 0, t);
+  panel.style.background = color("bg");
+  panel.style.boxShadow = `0 0 0 1.5px ${color("border")}, 0 24px 60px rgba(0, 0, 0, 0.5)`;
+  panel.replaceChildren(...step.page.map((word, i) => {
+    const first = i === 0, num = element("span", "num", "⇧" + (i + 1)), row = element("div", "row", num, word);
+    row.style.paddingLeft = `calc(${6 + 4 * bar} * var(--pt))`;
+    row.style.color = color(first ? "selText" : "text");
+    num.style.color = color(first ? "selNum" : "num");
+    if (!first) return row;
+    row.style.background = color("sel");
+    row.style.fontWeight = bar > 0.5 ? 500 : 400;
+    const mark = element("i", "bar");
+    mark.style.background = ACCENT;
+    mark.style.opacity = bar;
+    row.append(mark);
+    // The rescued word answers once the keys are in order.
+    const answered = (ms - take.righted) / 700;
+    if (take.places && answered >= 0 && answered < 1) {
+      row.style.boxShadow = `0 0 0 ${3 + 9 * answered}px ${css(rgba(`${CYAN} ${0.75 * (1 - answered)}`))}`;
+    }
+    return row;
+  }));
+  const footer = element("div", "footer", `1/${step.pages}`);
+  footer.style.color = color("footer");
+  footer.style.paddingLeft = `calc(${6 + 4 * bar} * var(--pt))`;
+  panel.append(footer);
+
+  // Under the start of what is being typed, where InputController puts it;
+  // then forward to the middle for the themes.
+  const typing = document.querySelector(".part.typing").getBoundingClientRect();
+  const width = panel.offsetWidth, height = panel.offsetHeight;
+  const full = Math.min(HERO.width / width, HERO.height / height), scale = mix(1, full, pull);
+  const x = mix(typing.left - 10, HERO.x - full * width / 2, pull), y = mix(typing.bottom + 8, HERO.y - full * height / 2, pull);
+  panel.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+}
+
+// ---- Themes --------------------------------------------------------------
+
+const themesFrom = scene => scene.takes[0].lastKey + PULL_AFTER;
+
+// When each theme comes on: the first is up all along, the others share the
+// time from when the panel has come forward.
+function themeTimes(scene) {
+  const from = themesFrom(scene) + PULL_FOR + 120, each = (scene.end_ms - OUT - from) / (THEMES.length - 1);
+  return THEMES.map((_, i) => i === 0 ? themesFrom(scene) : from + (i - 1) * each);
+}
+
+function themeAt(scene, ms) {
+  if (scene.id !== "themes") return { theme: THEMES[0], before: THEMES[0], t: 1, index: 0 };
+  const times = themeTimes(scene), index = Math.max(0, times.findLastIndex(at => ms >= at));
+  return { theme: THEMES[index], before: THEMES[Math.max(0, index - 1)], t: swing((ms - times[index]) / MORPH), index };
+}
+
+function renderThemes(scene, ms) {
+  const { index, t } = themeAt(scene, ms), from = themesFrom(scene) + PULL_FOR / 2;
+  $("themes").replaceChildren(...THEMES.map((theme, i) => {
+    const on = i === index ? (index ? t : 1) : i === index - 1 ? 1 - t : 0;
+    const swatch = element("span", "swatch", element("i", "")), row = element("div", "theme", swatch, theme.name);
+    swatch.style.background = css(rgba(theme.bg));
+    swatch.style.boxShadow = `0 0 0 1.5px ${blend("#ffffff 0.16", CYAN, on)}`;
+    swatch.firstChild.style.background = css(rgba(accentOf(theme)));
+    if (theme.bar) swatch.firstChild.style.width = "5px";
+    row.style.color = blend(INK + " 0.38", INK, on);
+    row.style.fontWeight = on > 0.5 ? 600 : 400;
+    const shown = land((ms - from - 60 * i) / 600);
+    row.style.opacity = shown;
+    row.style.transform = `translateX(${60 * (1 - shown) + 14 * on}px)`;
+    return row;
+  }));
+}
+
+// ---- Entry points --------------------------------------------------------
+
+// The whole screen at `ms` into the video, from the timeline alone.
+function renderAt(ms) {
+  const scene = sceneAt(ms);
+  paintGlow(ms);
+  paintStrings(ms);
+  renderCards(scene, ms);
+  renderHeading(scene, ms);
+  renderEditor(scene, ms);
+}
+
+// Returns the video's length and its key presses, for the key sounds.
+window.setup = function ({ script, trace }) {
+  const traces = Object.fromEntries(trace.scenes.map(scene => [scene.id, scene]));
+  scenes = script.scenes.map(scene => ({ ...scene, takes: TYPING[scene.id] ? schedule(scene, traces) : [] }));
+  for (const scene of scenes) scene.keycaps = keycapsOf(scene);
+  plucks = pluckList();
+  for (const card of document.querySelectorAll(".card:has(.title)")) {
+    const { title, subtitle } = scenes.find(scene => scene.id === card.id), [name, ...rest] = title.split(" ");
+    card.querySelector(".title").replaceChildren(element("b", "", name), rest.join(" "));
+    card.querySelector(".subtitle").textContent = subtitle;
+  }
+  $("source").textContent = `知音 ${trace.version}：候選字和排序時間都是引擎在 ${trace.chip} 上的實際結果，視窗為示意重繪`;
+  $("measured").textContent = `${trace.chip} 實測`;
+  renderAt(0);
+  return {
+    duration: scenes[scenes.length - 1].end_ms,
+    keys: scenes.flatMap(scene => scene.keycaps).map(({ at, sound }) => ({ at, sound })),
+  };
+};
+window.renderAt = renderAt;
+
+// Opened by hand: play in real time.
+if (!window.RECORDING) {
+  Promise.all(["promo_script.json", "promo_trace.json"].map(file => fetch(file).then(r => r.json()))).then(([script, trace]) => {
+    const { duration } = window.setup({ script, trace });
+    const t0 = performance.now();
+    const tick = () => { renderAt((performance.now() - t0) % duration); requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  });
+}
+</script>
+</body>
+</html>
