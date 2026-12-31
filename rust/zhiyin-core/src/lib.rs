@@ -5,7 +5,9 @@
 //!   - `zhuyin`: Dachen layout, syllable normalization, and `segmentations` with `valid_groups`
 //!   - `lgbm`: strict, bounds-checked LightGBM v4 text tree evaluator
 
+pub mod cp950;
 pub mod lgbm;
+pub mod lm_scores;
 pub mod tuning;
 pub mod zhuyin;
 

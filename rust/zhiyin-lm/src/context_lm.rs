@@ -527,4 +527,129 @@ impl NativeContextLM {
             self.tail_unmerged_shift,
         )
     }
+
+    #[inline]
+    pub fn pending_space(&self) -> bool {
+        self.pending_space
+    }
+
+    #[inline]
+    pub fn space_logz(&self) -> f64 {
+        self.space_logz
+    }
+
+    #[inline]
+    pub fn last_lp(&self) -> Option<&[f32]> {
+        self.backend.last_lp()
+    }
+
+    #[inline]
+    pub fn prev_last_lp(&self) -> Option<&[f32]> {
+        self.backend.prev_last_lp()
+    }
+
+    #[inline]
+    pub fn prefix_lp_get(&self, prefix: &[u32], base: EvalBase) -> Option<&[f32]> {
+        let cache = match base {
+            EvalBase::Current => &self.prefix_lp,
+            EvalBase::Prev => &self.prev_prefix_lp,
+        };
+        cache.get(prefix).map(|v| v.as_slice())
+    }
+
+    #[inline]
+    pub fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool {
+        let cache = match base {
+            EvalBase::Current => &self.prefix_lp,
+            EvalBase::Prev => &self.prev_prefix_lp,
+        };
+        cache.contains_key(prefix)
+    }
+
+    /// Partial score from already-cached prefixes, matching `zhiyin/lm.py::partial_score`.
+    /// Returns `Some((logp, is_exact))` or `None` if no context is initialized / empty phrase.
+    pub fn partial_score(&mut self, phrase: &str, commit_weight: f64) -> Option<(f64, bool)> {
+        self.backend.last_lp()?;
+        let cid = if commit_weight != 0.0 {
+            self.commit_token_id()
+        } else {
+            None
+        };
+        let cw = if cid.is_some() { commit_weight } else { 0.0 };
+        let heal = self.tail_heal_active();
+        let (merged, s) = if heal {
+            self.healed_cand(phrase)
+        } else {
+            (false, self.encode_cand(phrase))
+        };
+        if s.is_empty() {
+            return None;
+        }
+        let lp0 = self.backend.last_lp()?;
+        let (mut sc, pfx) = if heal && merged {
+            let lp_p = self.backend.prev_last_lp()?;
+            ((lp_p[s[0] as usize] as f64) - self.tail_logz, &self.prev_prefix_lp)
+        } else if heal {
+            (
+                (lp0[s[0] as usize] as f64) - self.space_logz + self.tail_unmerged_shift,
+                &self.prefix_lp,
+            )
+        } else {
+            ((lp0[s[0] as usize] as f64) - self.space_logz, &self.prefix_lp)
+        };
+        for d in 1..s.len() {
+            match pfx.get(&s[..d]) {
+                Some(dist) => sc += dist[s[d] as usize] as f64,
+                None => return Some((sc, false)),
+            }
+        }
+        if let Some(commit_id) = cid {
+            match pfx.get(s.as_slice()) {
+                Some(dist) => sc += cw * (dist[commit_id as usize] as f64),
+                None => return Some((sc, false)),
+            }
+        }
+        Some((sc, true))
+    }
+
+    /// Score `phrases` using only already-cached prefixes (matching `zhiyin/lm.py::score_cached`).
+    pub fn score_cached(&mut self, phrases: &[&str]) -> Result<Vec<f64>, String> {
+        let lp0 = self
+            .backend
+            .last_lp()
+            .ok_or_else(|| "context not initialized".to_string())?;
+        let _ = lp0;
+        let mut out = Vec::with_capacity(phrases.len());
+        for &phrase in phrases {
+            let s = self.encode_cand(phrase);
+            if s.is_empty() {
+                out.push(0.0);
+                continue;
+            }
+            let lp0 = self.backend.last_lp().unwrap();
+            let mut sc = (lp0[s[0] as usize] as f64) - self.space_logz;
+            for d in 1..s.len() {
+                let dist = self
+                    .prefix_lp
+                    .get(&s[..d])
+                    .ok_or_else(|| format!("score_cached: missing prefix {:?}", &s[..d]))?;
+                sc += dist[s[d] as usize] as f64;
+            }
+            out.push(sc);
+        }
+        Ok(out)
+    }
+
+    /// Speculatively precompute 1-token prefixes not yet in cache.
+    pub fn precompute_tokens(&mut self, tokens: &[u32]) -> Result<usize, String> {
+        let prefixes: Vec<Vec<u32>> = tokens
+            .iter()
+            .map(|&t| vec![t])
+            .filter(|p| !self.prefix_lp.contains_key(p))
+            .collect();
+        if prefixes.is_empty() {
+            return Ok(0);
+        }
+        self.eval_prefixes(&prefixes, EvalBase::Current)
+    }
 }
