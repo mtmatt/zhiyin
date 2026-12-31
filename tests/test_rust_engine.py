@@ -46,7 +46,9 @@ C_TYPES = {
     "void": None, "bool": ctypes.c_bool, "double": ctypes.c_double, "int32_t": ctypes.c_int32,
     "uint32_t": ctypes.c_uint32, "size_t": ctypes.c_size_t, "ZyStatus": ctypes.c_int,
     "char*": ctypes.c_char_p, "char**": ctypes.POINTER(ctypes.c_char_p), "ZyEngine*": ctypes.c_void_p,
-    "ZyEngine**": ctypes.POINTER(ctypes.c_void_p), "ZyEngineConfig": rust_engine.EngineConfig,
+    "ZyEngine**": ctypes.POINTER(ctypes.c_void_p), "ZyLm*": ctypes.c_void_p,
+    "ZyLm**": ctypes.POINTER(ctypes.c_void_p), "ZyNgram*": ctypes.c_void_p,
+    "ZyNgram**": ctypes.POINTER(ctypes.c_void_p), "ZyEngineConfig": rust_engine.EngineConfig,
     "ZyEngineConfig*": ctypes.POINTER(rust_engine.EngineConfig),
     "ZyRankResult**": ctypes.POINTER(ctypes.POINTER(rust_engine.RankResult)),
 }
@@ -84,6 +86,16 @@ ZyStatus zy_engine_create(const ZyEngineConfig *c, ZyEngine **out) {
     return ZY_OK;
 }
 void zy_engine_destroy(ZyEngine *e) { (void)e; }
+ZyStatus zy_lm_create(const char *g, const char *p, const char *t, int32_t b, int32_t n, int32_t m, ZyLm **out) {
+    (void)g; (void)p; (void)t; (void)b; (void)n; (void)m;
+    if (out) *out = NULL;
+    return ZY_OK;
+}
+void zy_lm_destroy(ZyLm *lm) { (void)lm; }
+ZyStatus zy_engine_set_lm(ZyEngine *e, ZyLm *lm) { (void)e; (void)lm; return ZY_OK; }
+ZyStatus zy_ngram_open(const char *p, ZyNgram **out) { (void)p; if (out) *out = NULL; return ZY_OK; }
+void zy_ngram_destroy(ZyNgram *ng) { (void)ng; }
+ZyStatus zy_engine_set_ngram(ZyEngine *e, ZyNgram *ng) { (void)e; (void)ng; return ZY_OK; }
 ZyStatus zy_engine_attach_lm(ZyEngine *e, const char *g, const char *p, const char *t, int32_t b, int32_t n, int32_t m) {
     e->has_lm = g && !p && !t && b == ZY_BACKEND_METAL && n == 0 && m == 0;
     return ZY_OK;
@@ -239,7 +251,7 @@ class TestCalls(unittest.TestCase):
         old = os.path.join(os.path.dirname(self.library), "old.dylib")
         subprocess.run([CC, "-shared", "-x", "c", "-", "-o", old], input="int zy_api_version(void) { return 1; }",
                        text=True, check=True)
-        with self.assertRaisesRegex(rust_engine.RustEngineError, "without 22 functions"):
+        with self.assertRaisesRegex(rust_engine.RustEngineError, "without 28 functions"):
             rust_engine.load_library(old)
 
     def test_the_environment_names_the_library(self):
@@ -269,6 +281,24 @@ class PythonCore:
         self.engine.english = eg.load_english((config.messages_path or b"").decode())
         self.costs, self.lm_scores = {}, {}
         out._obj.value = self.HANDLE
+        return 0
+
+    def zy_lm_create(self, *_):
+        return 0
+
+    def zy_lm_destroy(self, *_):
+        pass
+
+    def zy_engine_set_lm(self, *_):
+        return 0
+
+    def zy_ngram_open(self, *_):
+        return 0
+
+    def zy_ngram_destroy(self, *_):
+        pass
+
+    def zy_engine_set_ngram(self, *_):
         return 0
 
     def zy_engine_attach_lm(self, *_):
