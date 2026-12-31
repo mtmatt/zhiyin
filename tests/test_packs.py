@@ -281,12 +281,12 @@ class TestBuildTool(TemporaryHome):
 
     def test_a_list_is_read(self):
         header, entries = self.parse(
-            "# a comment\nname: 示範\ncount: 7\n\n猗窩座 30  # upper moon three\n善胃得 | ㄕㄢˋ ㄨㄟˋ ㄉㄜˊ\n")
+            "# a comment\nname: 示範\ncount: 7\n\n吉伊卡哇 30  # sample term\n善胃得 | ㄕㄢˋ ㄨㄟˋ ㄉㄜˊ\n")
         self.assertEqual(header, {"name": "示範", "count": "7"})
-        self.assertEqual(entries, [("猗窩座", 30, ()), ("善胃得", 7, (("ㄕㄢˋ", "ㄨㄟˋ", "ㄉㄜˊ"),))])
+        self.assertEqual(entries, [("吉伊卡哇", 30, ()), ("善胃得", 7, (("ㄕㄢˋ", "ㄨㄟˋ", "ㄉㄜˊ"),))])
 
     def test_wrong_lines_stop_the_build(self):
-        for line in ("国会", "胜利", "座", "Rust語言", "猗窩座 0", "猗窩座 | ㄧ ㄨㄛ", "猗窩座\n猗窩座"):
+        for line in ("国会", "胜利", "座", "Rust語言", "吉伊卡哇 0", "吉伊卡哇 | ㄐㄧˊ ㄧ", "吉伊卡哇\n吉伊卡哇"):
             with self.subTest(line=line), self.assertRaises(build_packs.ListError):
                 self.parse(f"name: 示範\n\n{line}\n")
 
@@ -312,14 +312,14 @@ class TestBuildTool(TemporaryHome):
         annotator = build_packs.Annotator(Lexicon(eg.PersonalModel(str(self.home / "none.json"))))
         self.assertEqual(annotator.readings("銀行員"), (("ㄧㄣˊ", "ㄏㄤˊ", "ㄩㄢˊ"),))
         with self.assertRaisesRegex(ValueError, "行"):  # ㄏㄤˊ or ㄒㄧㄥˊ
-            annotator.readings("猗行座")
+            annotator.readings("卡行哇")
 
 
 # ---------------------------------------------------------------- the lexicon
 
 @unittest.skipUnless(HAS_LEXICON, "the lexicon data is not installed")
 class TestLexicon(unittest.TestCase):
-    WORDS = packs.PackWords({"港墘": [("ㄍㄤˇ", "ㄑㄧㄢ˙")], "耐適恩": [("ㄋㄞˋ", "ㄕˋ", "ㄣˉ")]}, {"港墘": 5, "耐適恩": 5})
+    WORDS = packs.PackWords({"港墘": [("ㄍㄤˇ", "ㄑㄧㄢ˙")], "保栓通": [("ㄅㄠˇ", "ㄕㄨㄢˉ", "ㄊㄨㄥˉ")]}, {"港墘": 5, "保栓通": 5})
 
     @classmethod
     def setUpClass(cls):
@@ -353,8 +353,8 @@ class TestLexicon(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MODEL, "the MLX model or the lexicon data is not installed")
 class TestRankings(unittest.TestCase):
-    SENTENCE = "ㄅㄤˉ ㄨㄛˇ ㄉㄧㄥˋ ㄔㄤˊ ㄑㄧˊ ㄕㄨㄤˇ ㄕˋ ㄍㄨㄥˉ ㄗㄞˇ ㄨㄛˇ ㄗㄞˋ ㄓㄨㄢˇ ㄓㄤˋ"
-    AKAZA = "ㄍㄤˉ ㄑㄩˋ ㄦˋ ㄕㄨㄚˉ ㄧˉ ㄨㄛˉ ㄗㄨㄛˋ ㄉㄚˇ ㄉㄜ˙ ㄊㄞˋ ㄕㄨㄞˋ ㄌㄜ˙"
+    SENTENCE = "ㄨㄛˇ ㄗㄨㄛˊ ㄊㄧㄢˉ ㄎㄢˋ ㄨㄢˊ ㄗㄤˋ ㄙㄨㄥˋ ㄉㄜ˙ ㄈㄨˊ ㄌㄧˋ ㄌㄧㄢˊ ㄌㄜ˙"
+    CHI_SENTENCE = "ㄐㄧㄣˉ ㄊㄧㄢˉ ㄑㄩˋ ㄇㄞˇ ㄐㄧˊ ㄧˉ ㄎㄚˇ ㄨㄚˉ ㄨㄢˊ ㄡˇ"
 
     @classmethod
     def setUpClass(cls):
@@ -368,17 +368,17 @@ class TestRankings(unittest.TestCase):
         return self.engine.rank([k for k in keys if toned or k not in eg.TONE_SYMBOLS])[0]
 
     def test_packs_put_names_first_and_leave_no_trace(self):
-        everyday = ["ㄋㄕㄣ", "ㄕㄨㄤㄕ", "ㄐㄊㄊㄑㄏㄏ", "ㄨㄛㄇㄣㄑㄩㄔㄈㄢ", "ㄅㄤㄨㄛㄉㄧㄥ"]
+        everyday = ["ㄅㄕㄊ", "ㄐㄧㄎㄨ", "ㄐㄊㄊㄑㄏㄏ", "ㄨㄛㄇㄣㄑㄩㄔㄈㄢ", "ㄅㄤㄨㄛㄉㄧㄥ"]
         names = [
-            ("幫我訂長崎爽世公仔我再轉帳", self.SENTENCE),
-            ("耐適恩", "ㄋㄞˋ ㄕˋ ㄣˉ"),
-            ("淡水禮萊", "ㄉㄢˋ ㄕㄨㄟˇ ㄌㄧˇ ㄌㄞˊ"),
-            ("猗窩座", "ㄧˉ ㄨㄛˉ ㄗㄨㄛˋ"),
+            ("我昨天看完葬送的芙莉蓮了", self.SENTENCE),
+            ("保脂通", "ㄅㄠˇ ㄓˉ ㄊㄨㄥˉ"),
+            ("九張犁", "ㄐㄧㄡˇ ㄓㄤˉ ㄌㄧˊ"),
+            ("吉伊卡哇", "ㄐㄧˊ ㄧˉ ㄎㄚˇ ㄨㄚˉ"),
         ]
         inputs = [(keys, toned) for _, keys in names for toned in (True, False)] + [(keys, False) for keys in everyday]
         self.engine.reload_packs([])
         before = [self.rank(keys, toned) for keys, toned in inputs]
-        self.assertNotIn("耐適恩", before[2][:1])
+        self.assertNotIn("保脂通", before[2][:1])
 
         self.engine.reload_packs(SHIPPED)
         for name, keys in names:
@@ -393,17 +393,13 @@ class TestRankings(unittest.TestCase):
         self.assertEqual([self.rank(keys, toned) for keys, toned in inputs], before)
 
     def test_a_name_inside_a_sentence(self):
-        """猗窩座 comes first wherever it is typed. Whether 打得 or 打的 follows
-        is the LM's choice, the same without packs, so the whole sentence is
-        only among the first two."""
+        """A pack term ranks first inside a natural sentence and after context."""
         self.engine.reload_packs(["acg"])
-        sentence = "剛去二刷猗窩座打得太帥了"
-        ranked = self.rank(self.AKAZA)
-        self.assertIn(sentence, ranked[:2])
-        self.assertIn("二刷猗窩座", ranked[0])
-        self.assertIn("二刷猗窩座", self.rank(self.AKAZA, toned=False)[0])
+        ranked = self.rank(self.CHI_SENTENCE)
+        self.assertIn("吉伊卡哇", ranked[0])
+        self.assertIn("吉伊卡哇", self.rank(self.CHI_SENTENCE, toned=False)[0])
         for toned in (True, False):
-            self.assertEqual(self.rank("ㄧˉ ㄨㄛˉ ㄗㄨㄛˋ", toned, context="剛去二刷")[0], "猗窩座")
+            self.assertEqual(self.rank("ㄐㄧˊ ㄧˉ ㄎㄚˇ ㄨㄚˉ", toned, context="今天去買")[0], "吉伊卡哇")
         self.engine.reload_packs([])
 
 

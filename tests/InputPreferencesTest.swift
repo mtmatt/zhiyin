@@ -364,21 +364,21 @@ userWords.showWords()
 precondition(engine.requests.last?["op"] as? String == "list_user_words")
 precondition(userWords.entries == [UserWordList.Entry(word: "知音", detail: "ㄓˉ ㄧㄣˉ")])
 
-userWords.wordField.stringValue = " 耐適恩 "
-userWords.readingField.stringValue = "ㄋㄞˋ ㄕˋ ㄣˉ"
+userWords.wordField.stringValue = " 青嵐軒 "
+userWords.readingField.stringValue = "ㄑㄧㄥˉ ㄌㄢˊ ㄒㄩㄢˉ"
 userWords.searchField.stringValue = "知"
 engine.holdReplies = true
 userWords.addWord()
 let added = engine.requests.last!
-precondition(added["op"] as? String == "add_custom_word" && added["word"] as? String == "耐適恩")
-precondition(added["reading"] as? String == "ㄋㄞˋ ㄕˋ ㄣˉ" && added["query"] as? String == "知")
+precondition(added["op"] as? String == "add_custom_word" && added["word"] as? String == "青嵐軒")
+precondition(added["reading"] as? String == "ㄑㄧㄥˉ ㄌㄢˊ ㄒㄩㄢˉ" && added["query"] as? String == "知")
 let count = engine.requests.count
 userWords.removeEntry(at: 0)  // one change at a time
 precondition(engine.requests.count == count)
-engine.reply = listing(custom: ["耐適恩", "知音"])
+engine.reply = listing(custom: ["青嵐軒", "知音"])
 engine.releaseReplies()
 engine.holdReplies = false
-precondition(userWords.entries.map(\.word) == ["耐適恩", "知音"] && userWords.wordField.stringValue.isEmpty)
+precondition(userWords.entries.map(\.word) == ["青嵐軒", "知音"] && userWords.wordField.stringValue.isEmpty)
 precondition(userWords.statusText.contains("已加入"))
 
 // A refusal is explained, and what was typed stays to be corrected.

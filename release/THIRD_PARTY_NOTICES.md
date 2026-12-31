@@ -25,6 +25,10 @@ of every Python package is in its `*.dist-info` folder under
   that it be used for academic research and personal study only, not
   commercially. 知音 is free and non-commercial.
 
+- **Optional domain packs** (`packs/acg/`, `packs/medical/`, `packs/taiwan_local/`), built reproducibly by `tools/fetch_pack_sources.py` and `tools/build_packs.py` from public open data:
+  - **Taiwan FDA (TFDA) Open Data dataset #36** (All Licensed Drugs in Taiwan, <https://data.fda.gov.tw/data/opendata/export/36/json>), released by the Taiwan Food and Drug Administration, Ministry of Health and Welfare under the **Open Government Data License, version 1.0 (OGDL-1.0)** (<https://data.gov.tw/license>).
+  - **Chinese Wikipedia** (`zh.wikipedia.org`, `variant=zh-tw`), by Wikipedia contributors, licensed under **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** (<https://creativecommons.org/licenses/by-sa/4.0/>); only short proper nouns and terminology titles (no article prose) are extracted and annotated with Taiwanese Zhuyin readings.
+
 ## Language model
 
 - **Zhiyin 1 Motif 0.1B** (`data/models/zhiyin-1-motif-0.1b-mlx-8bit/` on macOS,

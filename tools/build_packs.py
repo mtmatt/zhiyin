@@ -6,7 +6,7 @@ lexicon.txt, counts.occ}. A list starts with "key: value" lines (name,
 description, version, count: the count of words that give none), then after
 an empty line has one word a line, "#" starting a comment:
 
-  猗窩座 30                      word, count (optional)
+  吉伊卡哇 30                    word, count (optional)
   善胃得 | ㄕㄢˋ ㄨㄟˋ ㄉㄜˊ       its reading, where it cannot be told; a word
                                  read two ways has two lines
 
@@ -16,7 +16,7 @@ A character used in more than one reading, in no known word, stops the build
 until the list gives the word's reading (the check for 破音字). So does a word
 with a simplified character, a syllable no character is read as, a reading of
 the wrong length, or a word listed twice. Words typed like a common word
-(爽世, 雙手) are reported: with the pack on, they get in its way.
+are reported: with the pack on, they get in its way.
 
 The same lists and lexicon give the same files, byte for byte; --check
 compares instead of writing. It reads the public lexicons alone, and refuses

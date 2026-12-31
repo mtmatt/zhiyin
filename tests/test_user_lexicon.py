@@ -211,7 +211,7 @@ class TestReadings(unittest.TestCase):
 
     def test_guessed_readings(self):
         self.assertEqual(user_words.guess_readings(self.lexicon, "你好")[0], ("ㄋㄧˇ", "ㄏㄠˇ"))
-        self.assertEqual(user_words.guess_readings(self.lexicon, "耐適恩")[0], ("ㄋㄞˋ", "ㄕˋ", "ㄣˉ"))
+        self.assertEqual(user_words.guess_readings(self.lexicon, "青嵐軒")[0], ("ㄑㄧㄥˉ", "ㄌㄢˊ", "ㄒㄩㄢˉ"))
         self.assertLessEqual(len(user_words.guess_readings(self.lexicon, "行行行行行")), tuning.CUSTOM_READINGS)
 
 
@@ -339,7 +339,7 @@ class TestDaemonAndSettings(DaemonHome):
 
 @unittest.skipUnless(HAS_MODEL, "the MLX model or the lexicon data is not installed")
 class TestRankings(unittest.TestCase):
-    INPUTS = ("ㄋㄞˋㄕˋㄣˉ", "ㄋㄞㄕㄣ", "ㄋㄕㄣ", "ㄓㄧㄣ", "ㄓㄧ", "ㄨㄌㄇ", "ㄨㄇ", "ㄅㄤㄨㄛㄉㄧㄥ")
+    INPUTS = ("ㄑㄧㄥˉㄌㄢˊㄒㄩㄢˉ", "ㄑㄧㄥㄌㄢㄒㄩㄢ", "ㄑㄌㄒ", "ㄓㄧㄣ", "ㄓㄧ", "ㄌㄩㄢ", "ㄨㄇ", "ㄅㄤㄨㄛㄉㄧㄥ")
 
     @classmethod
     def setUpClass(cls):
@@ -363,18 +363,18 @@ class TestRankings(unittest.TestCase):
 
     def test_added_words_are_on_the_first_page_and_leave_no_trace(self):
         before = [self.offered(keys) for keys in self.INPUTS]
-        self.ask("add_custom_word", "耐適恩", "ㄋㄞ ㄕ ㄣ")
+        self.ask("add_custom_word", "青嵐軒", "ㄑㄧㄥ ㄌㄢ ㄒㄩㄢ")
         self.ask("add_custom_word", "知音")
-        self.ask("add_custom_word", "王樂萌")
-        for word, keys in (("耐適恩", "ㄋㄞˋㄕˋㄣˉ"), ("耐適恩", "ㄋㄞㄕㄣ"), ("知音", "ㄓㄧㄣ")):
+        self.ask("add_custom_word", "林予安")
+        for word, keys in (("青嵐軒", "ㄑㄧㄥˉㄌㄢˊㄒㄩㄢˉ"), ("青嵐軒", "ㄑㄧㄥㄌㄢㄒㄩㄢ"), ("知音", "ㄓㄧㄣ")):
             with self.subTest(keys=keys):
                 self.assertEqual(self.rank(keys)[0], word)
-        for word, keys in (("耐適恩", "ㄋㄕㄣ"), ("知音", "ㄓㄧ"), ("王樂萌", "ㄨㄌㄇ")):
+        for word, keys in (("青嵐軒", "ㄑㄌㄒ"), ("知音", "ㄓㄧ"), ("林予安", "ㄌㄩㄢ")):
             with self.subTest(keys=keys):
                 ranked = self.rank(keys)
                 self.assertIn(word, ranked[:tuning.CUSTOM_PAGE])
                 self.assertEqual(len(set(ranked)), len(ranked))
-        for word in ("耐適恩", "知音", "王樂萌"):
+        for word in ("青嵐軒", "知音", "林予安"):
             self.ask("remove_custom_word", word)
         self.assertEqual([self.offered(keys) for keys in self.INPUTS], before)
 
