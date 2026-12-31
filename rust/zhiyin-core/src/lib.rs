@@ -11,6 +11,7 @@ pub mod cp950;
 pub mod lgbm;
 pub mod lm_scores;
 pub mod mixed;
+pub mod ngram;
 pub mod personal;
 pub mod session;
 pub mod tuning;
