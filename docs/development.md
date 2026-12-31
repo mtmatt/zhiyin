@@ -15,6 +15,7 @@
 | `ime/server.py`                                                | 排序服務：透過只有本人可存取的 Unix socket 提供 `zhiyin/engine/`                                           |
 | `ime/settings.py`、`ime/sync.py`                               | 設定（打字紀錄開關）、在多台 Mac 之間同步個人詞頻                                                          |
 | `ime/macos/`                                                   | InputMethodKit 前端（Swift）；安裝方式見 [ime/README.md](../ime/README.md)                                 |
+| `ime/ios/`                                                     | iOS 鍵盤和主 app（Swift）；建置方式見 [ime/ios/README.md](../ime/ios/README.md)                            |
 | `ime/linux/`、`ime/windows/`                                   | IBus、PIME 前端，和登入時啟動排序服務的 `agent.sh`、`agent.ps1`                                            |
 | `release/`                                                     | 建置、簽署、公證安裝包（見 [release/README.md](../release/README.md)）                                     |
 | `evals/typing_eval.py`                                         | 逐鍵打字評測：不同設定在同一批題目上的命中率與延遲                                                         |

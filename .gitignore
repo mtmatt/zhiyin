@@ -25,6 +25,8 @@ __pycache__/
 build/
 rust/target/
 rust/**/target/
+# Made from ime/ios/project.yml by XcodeGen
+ime/ios/*.xcodeproj/
 # Where builds went before build/
 .progress/
 ime/macos/build/

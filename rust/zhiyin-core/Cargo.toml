@@ -8,6 +8,11 @@ description = "Native Rust IME engine core for Zhiyin v1.0 (zero Python, C-ABI)"
 name = "zhiyin_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+# Link the pinned static llama.cpp archives (set ZHIYIN_LLAMA_STATIC_DIR; tools/build_llama_static.sh).
+static-llama = ["zhiyin-lm/static-llama"]
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
