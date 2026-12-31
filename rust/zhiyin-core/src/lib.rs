@@ -7,7 +7,11 @@
 
 pub mod cp950;
 pub mod lgbm;
+<<<<<<< HEAD
 pub mod lm_scores;
+=======
+pub mod personal;
+>>>>>>> f8366b6 (Implement M2 personal.rs (PersonalModel, UserWords, Config, multi-device sync))
 pub mod tuning;
 pub mod zhuyin;
 
