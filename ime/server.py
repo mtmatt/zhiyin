@@ -98,6 +98,8 @@ SERVER_LOG = os.path.join(eg.SUPPORT, "server.log")  # this daemon's own message
 # the 130th) must be reachable once its Zhuyin is typed in full.
 MAX_CANDIDATES = 400
 SAVE_EVERY = 20
+# Release MLX reusable Metal allocator buffers (~64 MiB) after this much idle time.
+IDLE_CACHE_RELEASE_SECONDS = 180.0
 # Characters before the cursor logged with each commit and abandoned word, so
 # the typing report can rank them again as they were typed (ime/log_report.py
 # --replay). Enough for the LM's view of the sentence, not whole messages.
@@ -151,10 +153,11 @@ def valid_word(word):
 
 
 class Service:
-    def __init__(self, engine, log_path, precompute=True):
+    def __init__(self, engine, log_path, precompute=True, idle_cache_seconds=IDLE_CACHE_RELEASE_SECONDS):
         self.engine = engine
         self.log_path = log_path
         self.precompute_enabled = precompute
+        self.idle_cache_seconds = idle_cache_seconds
         self.lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._save_lock = threading.Lock()
@@ -166,6 +169,8 @@ class Service:
         self._ctx_gen = 0
         self._pending = 0
         self._stopping = False
+        self._last_activity = time.monotonic()
+        self._cache_dirty = False
 
         # Background save worker (keeps disk / iCloud I/O off the keystroke path).
         self._save_event = threading.Event()
@@ -184,13 +189,38 @@ class Service:
             )
             self._precompute_thread.start()
 
+        # Background idle cache-release worker (frees Metal allocator buffers
+        # after typing pauses without unloading weights or compiled kernels).
+        self._idle_event = threading.Event()
+        self._idle_thread = None
+        if self.idle_cache_seconds and self.idle_cache_seconds > 0:
+            self._idle_thread = threading.Thread(
+                target=self._idle_cache_loop, daemon=True
+            )
+            self._idle_thread.start()
+
     def begin_request(self):
         with self._state_lock:
             self._pending += 1
+            self._last_activity = time.monotonic()
 
     def end_request(self):
         with self._state_lock:
             self._pending = max(0, self._pending - 1)
+            self._last_activity = time.monotonic()
+
+    def mark_lm_activity(self):
+        """Record LM activity so idle Metal buffers are released after a pause."""
+        if self._idle_thread is None:
+            return
+        wake = False
+        with self._state_lock:
+            self._last_activity = time.monotonic()
+            if not self._cache_dirty:
+                self._cache_dirty = True
+                wake = True
+        if wake:
+            self._idle_event.set()
 
     def _save_loop(self):
         while True:
@@ -230,6 +260,59 @@ class Service:
             self._stopping = True
             self._precompute_task = None
         self._precompute_event.set()
+        self._idle_event.set()
+
+    def _idle_cache_loop(self):
+        while True:
+            with self._state_lock:
+                if self._stopping:
+                    return
+                dirty = self._cache_dirty
+                remaining = (
+                    self.idle_cache_seconds - (time.monotonic() - self._last_activity)
+                    if dirty
+                    else None
+                )
+            if not dirty:
+                self._idle_event.wait()
+                self._idle_event.clear()
+                continue
+            if remaining > 0:
+                self._idle_event.wait(timeout=remaining)
+                self._idle_event.clear()
+                continue
+            with self._state_lock:
+                if self._stopping:
+                    return
+                busy = self._pending > 0
+            if busy or not self.lock.acquire(blocking=False):
+                self._idle_event.wait(timeout=min(0.5, self.idle_cache_seconds))
+                self._idle_event.clear()
+                continue
+            try:
+                with self._state_lock:
+                    if self._stopping:
+                        return
+                    activity_at = self._last_activity
+                    if (
+                        not self._cache_dirty
+                        or self._pending > 0
+                        or (time.monotonic() - activity_at) < self.idle_cache_seconds
+                    ):
+                        continue
+                lm = getattr(self.engine, "lm", None)
+                release = getattr(lm, "release_idle_cache", None) if lm is not None else None
+                if release is not None:
+                    release()
+                with self._state_lock:
+                    if self._last_activity == activity_at:
+                        self._cache_dirty = False
+            except Exception as exc:  # idle cleanup must never crash the daemon
+                print(f"idle cache release failed: {exc!r}", flush=True)
+                with self._state_lock:
+                    self._cache_dirty = False
+            finally:
+                self.lock.release()
 
     def _precompute_loop(self):
         while True:
@@ -257,6 +340,8 @@ class Service:
                     self.engine.precompute_for_symbol(payload)
                 elif kind == "candidates":
                     self.engine.precompute_for_candidates(payload)
+                if getattr(self.engine, "lm", None) is not None:
+                    self.mark_lm_activity()
             except Exception as exc:  # precompute must never crash the daemon
                 print(f"precompute failed: {exc}", flush=True)
             finally:
@@ -418,6 +503,8 @@ class Service:
                     if (symbols or raw_keys)
                     else ([], {"total": 0.0})
                 )
+                if getattr(self.engine, "lm", None) is not None:
+                    self.mark_lm_activity()
                 return {
                     "ok": True,
                     "candidates": ranked[:MAX_CANDIDATES],
@@ -436,6 +523,8 @@ class Service:
                 rank = log.get("rank")
                 chosen_below = isinstance(rank, int) and rank > 1
                 self.engine.commit(req["word"], symbols=symbols if chosen_below else None)
+                if getattr(self.engine, "lm", None) is not None:
+                    self.mark_lm_activity()
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1
@@ -456,6 +545,8 @@ class Service:
                 if text != "\u3000" and not valid_word(text):
                     return {"ok": False, "error": "bad text"}
                 self.engine.commit_text(text)
+                if getattr(self.engine, "lm", None) is not None:
+                    self.mark_lm_activity()
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1
@@ -464,6 +555,8 @@ class Service:
                 if not valid_word(req.get("word")):
                     return {"ok": False, "error": "bad word"}
                 self.engine.commit_english(req["word"])
+                if getattr(self.engine, "lm", None) is not None:
+                    self.mark_lm_activity()
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1
@@ -623,6 +716,7 @@ def main():
             engine.attach_lm(lm)
             with service._state_lock:
                 service._ctx_gen += 1
+        service.mark_lm_activity()
         log("LM loaded: full ranking")
         load_and_attach_ngram()
 
