@@ -120,7 +120,7 @@ delete every symbol are the defaults on macOS, where they can be changed: see
 
 ## Composition display and shortcuts on macOS
 
-**偏好與快捷鍵…** in the input menu opens a window with both.
+**知音設定…** in the input menu (tab **偏好與快捷鍵**) opens a window with both.
 
 The composition can show:
 
@@ -190,18 +190,19 @@ In the input menu (the menu bar's input source icon), off unless noted:
 - **用數字鍵選標點** (on by default) — choose a numbered punctuation row
   directly. This option appears only while **標點符號選字** is on and remembers
   your choice when you turn the list off. Zhuyin candidate keys stay the same.
-- **候選視窗風格（…）…** — opens the live-preview theme picker and customizer
-  window for the candidate and punctuation panel (`系統預設`, `極簡側標`,
-  `知音青黛`, `溫潤宣紙`, `抹茶森林`, `深夜極簡`, `夜幕紫韻`, or `自訂風格`
-  with custom colors, opacity, corner radius, system glass, pill vs. accent bar,
-  and JSON file import/export), saving custom themes to and hot-reloading from
-  `~/Library/Application Support/Zhiyin/theme.json`.
-- **偏好與快捷鍵…** — opens a window for what the
-  [composition shows and the shortcuts](#composition-display-and-shortcuts-on-macos).
-- **自訂詞庫…** — opens a window for [your own words](#your-own-words): add
-  and block words, and search and delete learned ones.
-- **領域詞包…** — opens a window that lists the optional
-  [domain packs](#domain-packs); checking one turns it on at once.
+- **知音設定…** — opens a unified four-tab settings window pinned at the top of
+  the input menu:
+  - **偏好與快捷鍵** — what the
+    [composition shows and the shortcuts](#composition-display-and-shortcuts-on-macos).
+  - **自訂詞庫** — [your own words](#your-own-words): add and block words, and
+    search and delete learned ones.
+  - **領域詞包** — optional [domain packs](#domain-packs); checking one turns it
+    on at once.
+  - **候選風格** — live-preview theme picker and customizer (`系統預設`,
+    `極簡側標`, `知音青黛`, `溫潤宣紙`, `抹茶森林`, `深夜極簡`, `夜幕紫韻`, or
+    `自訂風格` with custom colors, opacity, corner radius, system glass, pill
+    vs. accent bar, and JSON file import/export), saving custom themes to and
+    hot-reloading from `~/Library/Application Support/Zhiyin/theme.json`.
 - **參考畫面上的字** — as a message is started in an empty text field, the
   text above the field in the same window (in a chat, the last messages) is
   read through Accessibility, and its words rank higher: answers repeat them.
@@ -227,7 +228,7 @@ as without them. The packs that ship, in `packs/`:
 | `medical`      | Drug names sold in Taiwan, departments, diseases, tests   |
 | `taiwan_local` | Metro, light rail and high speed rail stations, landmarks |
 
-Turn them on and off in the input menu on macOS (**領域詞包…**), or on any
+Turn them on and off in **知音設定…** → **領域詞包** on macOS, or on any
 system with
 
 ```bash
@@ -253,7 +254,7 @@ initials alone, it stays behind the common words.
 ## Your own words
 
 Add a word the lexicon lacks, stop one from being offered, or delete what was
-learned of one: in the input menu on macOS (**自訂詞庫…**), or on any system with
+learned of one: in **知音設定…** → **自訂詞庫** on macOS, or on any system with
 
 ```bash
 .venv/bin/python ime/settings.py words list             # or list TEXT

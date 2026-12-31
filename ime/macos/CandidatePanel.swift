@@ -1115,6 +1115,202 @@ private func smallButton(_ title: String, target: AnyObject?, action: Selector) 
     return button
 }
 
+// MARK: - Unified Settings Window
+
+/// Single floating Settings window combining all four configuration panels
+/// (preferences & shortcuts, user lexicon, domain packs, and theme picker)
+/// behind a top segmented tab bar. Keeps the Input Method menu compact and
+/// avoids macOS TextInputMenuAgent menu-view desync from long dynamic menus.
+final class ZhiyinSettingsWindowController: NSWindowController, NSWindowDelegate {
+    enum Tab: Int, CaseIterable {
+        case preferences = 0
+        case userWords
+        case domainPacks
+        case theme
+
+        var title: String {
+            switch self {
+            case .preferences: return "偏好與快捷鍵"
+            case .userWords: return "自訂詞庫"
+            case .domainPacks: return "領域詞包"
+            case .theme: return "候選風格"
+            }
+        }
+    }
+
+    private(set) var activeTab: Tab = .preferences
+    let preferences: PreferencesWindowController
+    let userWords: UserWordsWindowController
+    let domainPacks: DomainPacksWindowController
+    let theme: CustomThemeWindowController
+
+    private let currentThemeProvider: () -> PanelTheme
+    private let tabControl = NSSegmentedControl(
+        labels: Tab.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil
+    )
+    private let paneContainer = NSView()
+    private var hasPresented = false
+
+    private static let width: CGFloat = 460
+    private static let headerHeight: CGFloat = 46
+
+    init(
+        initialTheme: @escaping () -> PanelTheme,
+        initialThemeConfig: CustomThemeConfig,
+        onSelectTheme: @escaping (PanelTheme) -> Void
+    ) {
+        self.currentThemeProvider = initialTheme
+        self.preferences = PreferencesWindowController()
+        self.userWords = UserWordsWindowController()
+        self.domainPacks = DomainPacksWindowController()
+        self.theme = CustomThemeWindowController(
+            initialTheme: initialTheme(),
+            initialConfig: initialThemeConfig,
+            onSelectTheme: onSelectTheme
+        )
+
+        let initialSize = NSSize(width: Self.width, height: Self.headerHeight + PreferencesWindowController.preferredSize.height)
+        let win = SettingsPanel(title: "知音設定", size: initialSize)
+        super.init(window: win)
+        win.delegate = self
+
+        // Detach each pane from its standalone window before embedding.
+        for pane in [preferences.paneView, userWords.paneView, domainPacks.paneView, theme.paneView] {
+            pane.removeFromSuperview()
+        }
+        preferences.window?.contentView = nil
+        userWords.window?.contentView = nil
+        domainPacks.window?.contentView = nil
+        theme.window?.contentView = nil
+
+        buildUI(in: win)
+        applyTab(.preferences, focusField: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("ZhiyinSettingsWindowController is created in code") }
+
+    func showSettings(tab: Tab? = nil) {
+        let target = tab ?? activeTab
+        selectTab(target)
+        if !hasPresented {
+            window?.center()
+            clampToVisibleScreen()
+            hasPresented = true
+        }
+        (window as? SettingsPanel)?.present()
+        if target == .userWords {
+            userWords.focusPrimaryField()
+        }
+    }
+
+    func selectTab(_ tab: Tab) {
+        if activeTab == .preferences, tab != .preferences {
+            preferences.stopRecording()
+        }
+        if activeTab == .theme, tab != .theme {
+            theme.closeColorPicker()
+        }
+        applyTab(tab, focusField: window?.isVisible == true)
+    }
+
+    private func applyTab(_ tab: Tab, focusField: Bool) {
+        activeTab = tab
+        tabControl.selectedSegment = tab.rawValue
+
+        let pane: NSView
+        let paneSize: NSSize
+        switch tab {
+        case .preferences:
+            pane = preferences.paneView
+            paneSize = PreferencesWindowController.preferredSize
+            preferences.prepareForDisplay()
+        case .userWords:
+            pane = userWords.paneView
+            paneSize = UserWordsWindowController.preferredSize
+            userWords.prepareForDisplay()
+        case .domainPacks:
+            pane = domainPacks.paneView
+            paneSize = DomainPacksWindowController.preferredSize
+            domainPacks.prepareForDisplay()
+        case .theme:
+            pane = theme.paneView
+            paneSize = CustomThemeWindowController.preferredSize
+            theme.prepareForDisplay(currentTheme: currentThemeProvider())
+        }
+
+        resizeContent(to: NSSize(width: Self.width, height: Self.headerHeight + paneSize.height))
+        paneContainer.subviews.forEach { $0.removeFromSuperview() }
+        let xOffset = floor((Self.width - paneSize.width) / 2)
+        pane.frame = NSRect(x: xOffset, y: 0, width: paneSize.width, height: paneSize.height)
+        paneContainer.addSubview(pane)
+
+        if focusField, tab == .userWords {
+            userWords.focusPrimaryField()
+        }
+    }
+
+    private func buildUI(in win: NSWindow) {
+        let contentSize = win.contentLayoutRect.size
+        let root = FlippedView(frame: NSRect(origin: .zero, size: contentSize))
+        root.autoresizingMask = [.width, .height]
+        win.contentView = root
+
+        tabControl.target = self
+        tabControl.action = #selector(tabChosen(_:))
+        tabControl.segmentDistribution = .fillEqually
+        tabControl.frame = NSRect(x: 16, y: 10, width: Self.width - 32, height: 26)
+        root.addSubview(tabControl)
+
+        let divider = NSView(frame: NSRect(x: 0, y: Self.headerHeight - 1, width: Self.width, height: 1))
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        root.addSubview(divider)
+
+        paneContainer.frame = NSRect(
+            x: 0, y: Self.headerHeight, width: Self.width, height: max(0, contentSize.height - Self.headerHeight)
+        )
+        root.addSubview(paneContainer)
+    }
+
+    private func resizeContent(to contentSize: NSSize) {
+        guard let win = window else { return }
+        let oldFrame = win.frame
+        let newFrameRect = win.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
+        let newOrigin = NSPoint(x: oldFrame.origin.x, y: oldFrame.maxY - newFrameRect.height)
+        win.setFrame(NSRect(origin: newOrigin, size: newFrameRect.size), display: true)
+        win.contentView?.frame = NSRect(origin: .zero, size: contentSize)
+        paneContainer.frame = NSRect(
+            x: 0, y: Self.headerHeight, width: contentSize.width, height: max(0, contentSize.height - Self.headerHeight)
+        )
+        if hasPresented {
+            clampToVisibleScreen()
+        }
+    }
+
+    private func clampToVisibleScreen() {
+        guard let win = window, let visible = (win.screen ?? NSScreen.main)?.visibleFrame else { return }
+        var frame = win.frame
+        if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        if frame != win.frame { win.setFrame(frame, display: true) }
+    }
+
+    @objc private func tabChosen(_ sender: NSSegmentedControl) {
+        selectTab(Tab(rawValue: sender.selectedSegment) ?? .preferences)
+    }
+
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        userWords.windowWillReturnFieldEditor(sender, to: client)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        preferences.stopRecording()
+        theme.closeColorPicker()
+    }
+}
+
 // MARK: - Preferences Window
 
 /// Floating window for what the composition shows and for the shortcuts. A
@@ -1134,8 +1330,11 @@ final class PreferencesWindowController: NSWindowController {
     private var recorders: [Place: KeyRecorderButton] = [:]
     private let statusLabel = hintLabel()
 
-    private static let size = NSSize(width: 460, height: 486)
+    static let preferredSize = NSSize(width: 460, height: 486)
+    private static let size = preferredSize
     private static let margin: CGFloat = 18
+    let paneView: NSView = FlippedView(frame: NSRect(origin: .zero, size: preferredSize))
+    private var hostWindow: NSWindow? { paneView.window ?? window }
 
     init() {
         let win = SettingsPanel(title: "知音 — 偏好與快捷鍵", size: Self.size)
@@ -1146,9 +1345,13 @@ final class PreferencesWindowController: NSWindowController {
 
     required init?(coder: NSCoder) { fatalError("PreferencesWindowController is created in code") }
 
-    func showPreferences() {
+    func prepareForDisplay() {
         stopRecording()
         setStatus("")
+    }
+
+    func showPreferences() {
+        prepareForDisplay()
         (window as? SettingsPanel)?.present()
     }
 
@@ -1178,7 +1381,7 @@ final class PreferencesWindowController: NSWindowController {
     func startRecording(_ place: Place) {
         recording = place
         showCurrent()
-        window?.makeFirstResponder(recorders[place])
+        hostWindow?.makeFirstResponder(recorders[place])
         setStatus("請按下「\(place.action.displayName)」的新按鍵；再點一次取消。")
     }
 
@@ -1197,7 +1400,7 @@ final class PreferencesWindowController: NSWindowController {
 
     func stopRecording() {
         recording = nil
-        window?.makeFirstResponder(nil)
+        hostWindow?.makeFirstResponder(nil)
         showCurrent()
     }
 
@@ -1248,7 +1451,8 @@ final class PreferencesWindowController: NSWindowController {
     // MARK: Layout
 
     private func buildUI(in win: NSWindow) {
-        let root = FlippedView(frame: NSRect(origin: .zero, size: Self.size))
+        let root = paneView
+        root.frame = NSRect(origin: .zero, size: Self.size)
         win.contentView = root
         let width = Self.size.width - 2 * Self.margin
         var y: CGFloat = 14
@@ -1438,9 +1642,12 @@ final class UserWordsWindowController: NSWindowController, NSWindowDelegate, NST
     private let table = NSTableView()
     private let statusLabel = hintLabel()
 
-    private static let size = NSSize(width: 460, height: 500)
+    static let preferredSize = NSSize(width: 460, height: 500)
+    private static let size = preferredSize
     private static let margin: CGFloat = 18
     private static let learnedLimit = 200  // more is found by searching
+    let paneView: NSView = FlippedView(frame: NSRect(origin: .zero, size: preferredSize))
+    private var hostWindow: NSWindow? { paneView.window ?? window }
 
     init() {
         let win = SettingsPanel(title: "知音 — 自訂詞庫", size: Self.size)
@@ -1457,11 +1664,19 @@ final class UserWordsWindowController: NSWindowController, NSWindowDelegate, NST
         EngineClient.shared.releaseClientId(changeClient)
     }
 
-    func showWords() {
-        (window as? SettingsPanel)?.present()
-        window?.makeFirstResponder(wordField)
+    func prepareForDisplay() {
         setStatus("")
         refresh()
+    }
+
+    func focusPrimaryField() {
+        hostWindow?.makeFirstResponder(wordField)
+    }
+
+    func showWords() {
+        (window as? SettingsPanel)?.present()
+        focusPrimaryField()
+        prepareForDisplay()
     }
 
     func choose(_ tab: Tab) {
@@ -1635,7 +1850,8 @@ final class UserWordsWindowController: NSWindowController, NSWindowDelegate, NST
     // MARK: Layout
 
     private func buildUI(in win: NSWindow) {
-        let root = FlippedView(frame: NSRect(origin: .zero, size: Self.size))
+        let root = paneView
+        root.frame = NSRect(origin: .zero, size: Self.size)
         win.contentView = root
         let right = Self.size.width - Self.margin
         let width = right - Self.margin
@@ -1757,8 +1973,10 @@ final class DomainPacksWindowController: NSWindowController {
     private let scrollView = NSScrollView()
     private let statusLabel = NSTextField(labelWithString: "")
 
-    private static let size = NSSize(width: 440, height: 340)
+    static let preferredSize = NSSize(width: 460, height: 360)
+    private static let size = preferredSize
     private static let margin: CGFloat = 18
+    let paneView: NSView = FlippedView(frame: NSRect(origin: .zero, size: preferredSize))
 
     init() {
         let win = SettingsPanel(title: "知音 — 領域詞包", size: Self.size)
@@ -1772,9 +1990,13 @@ final class DomainPacksWindowController: NSWindowController {
         EngineClient.shared.releaseClientId(clientId)
     }
 
+    func prepareForDisplay() {
+        refresh()
+    }
+
     func showPacks() {
         (window as? SettingsPanel)?.present()
-        refresh()
+        prepareForDisplay()
     }
 
     /// Asks the daemon again which packs there are and which are on.
@@ -1823,7 +2045,8 @@ final class DomainPacksWindowController: NSWindowController {
     // MARK: Layout
 
     private func buildUI(in win: NSWindow) {
-        let root = FlippedView(frame: NSRect(origin: .zero, size: Self.size))
+        let root = paneView
+        root.frame = NSRect(origin: .zero, size: Self.size)
         win.contentView = root
         let width = Self.size.width - 2 * Self.margin
 
@@ -1957,6 +2180,10 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
     var isColorPickerVisible: Bool { colorPicker?.window?.isVisible ?? false }
     private let statusLabel = NSTextField(labelWithString: "")
 
+    static let preferredSize = NSSize(width: 452, height: 642)
+    let paneView: NSView = FlippedView(frame: NSRect(origin: .zero, size: preferredSize))
+    private var hostWindow: NSWindow? { paneView.window ?? window }
+
     init(
         initialTheme: PanelTheme,
         initialConfig: CustomThemeConfig,
@@ -1966,7 +2193,7 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         self.config = initialTheme == .custom ? initialConfig : CustomThemeConfig.fromPreset(initialTheme)
         self.onSelectTheme = onSelectTheme
 
-        let win = SettingsPanel(title: "知音 — 候選視窗風格", size: NSSize(width: 452, height: 642))
+        let win = SettingsPanel(title: "知音 — 候選視窗風格", size: Self.preferredSize)
 
         super.init(window: win)
         win.delegate = self
@@ -1978,12 +2205,16 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { fatalError("CustomThemeWindowController is created in code") }
 
-    func showEditor(currentTheme: PanelTheme) {
+    func prepareForDisplay(currentTheme: PanelTheme) {
         selectedTheme = currentTheme
         config = currentTheme == .custom ? CustomThemeStore.load() : CustomThemeConfig.fromPreset(currentTheme)
         syncThemeButtons()
         syncControlsFromConfig()
         refreshPreview()
+    }
+
+    func showEditor(currentTheme: PanelTheme) {
+        prepareForDisplay(currentTheme: currentTheme)
         window?.center()
         window?.orderFrontRegardless()
         window?.makeKey()
@@ -1994,8 +2225,8 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func buildUI(in win: NSWindow) {
-        let root = FlippedView(frame: win.contentView?.bounds ?? .zero)
-        root.autoresizingMask = [.width, .height]
+        let root = paneView
+        root.frame = NSRect(origin: .zero, size: Self.preferredSize)
         win.contentView = root
 
         let W: CGFloat = 452
@@ -2382,7 +2613,7 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
         picker.present(
             slot: slot,
             initialColor: color(for: slot),
-            beside: window
+            beside: hostWindow
         )
         syncColorSwatches()
     }
@@ -2462,7 +2693,7 @@ final class CustomThemeWindowController: NSWindowController, NSWindowDelegate {
             _ = CustomThemeStore.save(config)
         }
         closeColorPicker()
-        window?.close()
+        hostWindow?.close()
     }
 }
 

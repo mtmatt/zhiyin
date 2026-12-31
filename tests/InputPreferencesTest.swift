@@ -333,20 +333,19 @@ precondition(KeyBindings.current.strokes[.cancel] == [KeyStroke(escape)])
 preferences.resetAll()
 controller.commitComposition(document)
 
-// MARK: 3. The menu opens both windows
+// MARK: 3. The menu opens the unified Settings window
 
-for (title, windowTitle) in [("偏好與快捷鍵…", "知音 — 偏好與快捷鍵"), ("自訂詞庫…", "知音 — 自訂詞庫")] {
-    guard let item = controller.menu().item(withTitle: title), item.submenu == nil, let action = item.action else {
-        fatalError("Missing top-level \(title) menu item")
-    }
-    engine.reply = nil
-    let sender: NSDictionary = [kIMKCommandMenuItemName as String: item, kIMKCommandClientName as String: document]
-    precondition(NSApp.sendAction(action, to: controller, from: sender))
-    wait { NSApp.windows.contains { $0.title == windowTitle && $0.isVisible } }
-    let window = NSApp.windows.first { $0.title == windowTitle }!
-    precondition(window.styleMask.contains(.nonactivatingPanel))
-    window.close()
+guard let item = controller.menu().items.first,
+      item.title == "知音設定…", item.submenu == nil, let action = item.action else {
+    fatalError("Missing top-level 知音設定… menu item at index 0")
 }
+engine.reply = nil
+let sender: NSDictionary = [kIMKCommandMenuItemName as String: item, kIMKCommandClientName as String: document]
+precondition(NSApp.sendAction(action, to: controller, from: sender))
+wait { NSApp.windows.contains { $0.title == "知音設定" && $0.isVisible } }
+let window = NSApp.windows.first { $0.title == "知音設定" }!
+precondition(window.styleMask.contains(.nonactivatingPanel))
+window.close()
 preferences.setDisplay(.candidate)
 precondition(Settings.compositionDisplay == .candidate)
 

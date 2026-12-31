@@ -131,20 +131,23 @@ precondition(panel.lastSelected == 0)
 press("\u{1b}", code: 53)  // Esc
 precondition(!panel.isVisible)
 
-// 2. Top-level theme menu entry (no submenu: IMK does not dispatch submenu items)
-//    + Theme Picker window switching every PanelTheme and checking layout frames.
+// 2. Unified top-level Settings menu entry (pinned at index 0, no submenu:
+//    IMK does not dispatch submenu items and dynamic tail items can desync
+//    TextInputMenuAgent) + Theme Picker window switching every PanelTheme and
+//    checking layout frames.
 precondition(Settings.panelTheme == .system)
-guard let themeMenuItem = controller.menu().item(withTitle: "候選視窗風格（系統預設）…"),
-      themeMenuItem.submenu == nil,
-      let themeAction = themeMenuItem.action else {
-    fatalError("Missing top-level 候選視窗風格 menu item")
+guard let settingsMenuItem = controller.menu().items.first,
+      settingsMenuItem.title == "知音設定…",
+      settingsMenuItem.submenu == nil,
+      let settingsAction = settingsMenuItem.action else {
+    fatalError("Missing top-level 知音設定… menu item at index 0")
 }
 // Dispatch via real IMK NSDictionary sender.
 let imkSender: NSDictionary = [
-    kIMKCommandMenuItemName as String: themeMenuItem,
+    kIMKCommandMenuItemName as String: settingsMenuItem,
     kIMKCommandClientName as String: doc,
 ]
-precondition(NSApp.sendAction(themeAction, to: controller, from: imkSender))
+precondition(NSApp.sendAction(settingsAction, to: controller, from: imkSender))
 
 let editor = CustomThemeWindowController(
     initialTheme: Settings.panelTheme,
@@ -158,10 +161,6 @@ for theme in PanelTheme.allCases {
     editor.selectTheme(theme)
     precondition(Settings.panelTheme == theme, "Settings did not persist \(theme)")
     precondition(panel.theme == theme, "Panel did not apply \(theme)")
-    precondition(
-        controller.menu().item(withTitle: "候選視窗風格（\(theme.displayName)）…") != nil,
-        "Menu title did not reflect active theme \(theme)"
-    )
     // Exercise both candidate list and punctuation list rendering under every theme,
     // including wide -> narrow -> wide transitions to verify zero autoresizing drift.
     let caret = NSRect(x: 280, y: 500, width: 1, height: 20)
@@ -252,13 +251,8 @@ precondition(editor.config.backgroundColor == "#112233")
 editor.closeColorPicker()
 precondition(!editor.isColorPickerVisible)
 
-// 5. Domain packs: a top-level menu entry opening a non-activating window
-//    whose checkboxes send the whole choice to the daemon.
-guard let packsMenuItem = controller.menu().item(withTitle: "領域詞包…"),
-      packsMenuItem.submenu == nil,
-      let packsAction = packsMenuItem.action else {
-    fatalError("Missing top-level 領域詞包 menu item")
-}
+// 5. Unified Settings window & Domain packs: opening via the top-level menu
+//    and switching to the Domain Packs tab sends list_packs cleanly.
 func packsReply(acg: Bool, medical: Bool) -> [String: Any] {
     ["ok": true, "packs": [
         ["id": "acg", "name": "動漫遊戲", "description": "角色與作品名", "count": 210, "builtin": true, "enabled": acg],
@@ -267,18 +261,44 @@ func packsReply(acg: Bool, medical: Bool) -> [String: Any] {
 }
 EngineClient.shared.deferNextReply = false
 EngineClient.shared.nextReply = packsReply(acg: false, medical: true)
-precondition(NSApp.sendAction(packsAction, to: controller, from: imkSender))
+precondition(NSApp.sendAction(#selector(ZhiyinInputController.openDomainPacks(_:)), to: controller, from: imkSender))
 // The window opens on the next turns of the main queue.
 let deadline = Date().addingTimeInterval(5)
 while EngineClient.shared.lastRequest["op"] as? String != "list_packs", Date() < deadline {
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 }
 precondition(EngineClient.shared.lastRequest["op"] as? String == "list_packs")
-guard let opened = NSApp.windows.first(where: { $0.title.contains("領域詞包") }) as? NSPanel else {
-    fatalError("The menu item did not open the domain packs window")
+guard let opened = NSApp.windows.first(where: { $0.title == "知音設定" }) as? NSPanel else {
+    fatalError("The settings action did not open the unified 知音設定 window")
 }
 precondition(opened.isVisible && opened.styleMask.contains(.nonactivatingPanel))
 opened.close()
+
+// Exercise unified tabbed controller directly across all 4 tabs.
+let unified = ZhiyinSettingsWindowController(
+    initialTheme: { Settings.panelTheme },
+    initialThemeConfig: CustomThemeStore.load()
+) { theme in
+    UserDefaults.standard.set(theme.rawValue, forKey: Settings.panelThemeKey)
+    panel.applyTheme(theme, force: true)
+}
+unified.showSettings(tab: .preferences)
+precondition(unified.activeTab == .preferences)
+unified.preferences.startRecording(.init(action: .nextPage, index: 0))
+precondition(unified.preferences.recording != nil)
+unified.selectTab(.userWords)
+precondition(unified.activeTab == .userWords && unified.preferences.recording == nil)
+precondition(unified.windowWillReturnFieldEditor(unified.window!, to: unified.userWords.readingField) is ZhuyinFieldEditor)
+EngineClient.shared.nextReply = packsReply(acg: false, medical: true)
+unified.selectTab(.domainPacks)
+precondition(unified.activeTab == .domainPacks && EngineClient.shared.lastRequest["op"] as? String == "list_packs")
+unified.selectTab(.theme)
+precondition(unified.activeTab == .theme)
+unified.theme.openColorPicker(for: .selection)
+precondition(unified.theme.isColorPickerVisible)
+unified.selectTab(.preferences)
+precondition(!unified.theme.isColorPickerVisible)
+unified.window?.close()
 
 func checkboxes(in view: NSView) -> [NSButton] {
     view.subviews.flatMap { sub -> [NSButton] in

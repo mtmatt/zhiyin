@@ -286,10 +286,7 @@ struct KeyBindings: Equatable {
 @objc(ZhiyinInputController)
 final class ZhiyinInputController: IMKInputController {
     private static let panel = CandidatePanel(theme: Settings.panelTheme)
-    private static var customThemeEditor: CustomThemeWindowController?
-    private static var domainPacksWindow: DomainPacksWindowController?
-    private static var preferencesWindow: PreferencesWindowController?
-    private static var userWordsWindow: UserWordsWindowController?
+    private static var settingsWindow: ZhiyinSettingsWindowController?
     static var activePanel: CandidatePanel { panel }
 
     private let engineClientId = EngineClient.shared.allocateClientId()
@@ -357,17 +354,16 @@ final class ZhiyinInputController: IMKInputController {
             item.state = enabled ? .on : .off
             menu.addItem(item)
         }
+        // Single unified settings window pinned at the top of the menu so its
+        // index never shifts when dynamic toggles or screen-reader items change.
+        menu.addItem(NSMenuItem(title: "知音設定…", action: #selector(openSettings(_:)), keyEquivalent: ""))
+        menu.addItem(.separator())
         addToggle("英文直到按 Enter 才結束", Settings.englishUntilEnter, #selector(toggleEnglishUntilEnter(_:)))
         addToggle("單按 Shift 切換中英", Settings.shiftToggles, #selector(toggleShiftToggles(_:)))
         addToggle("標點符號選字", Settings.punctuationCandidates, #selector(togglePunctuationCandidates(_:)))
         if Settings.punctuationCandidates {
             addToggle("用數字鍵選標點", Settings.numberPicksMark, #selector(toggleNumberPicksMark(_:)))
         }
-        addThemeMenu(to: menu)
-        // Top-level and opening a window, for the reason given at addThemeMenu.
-        menu.addItem(NSMenuItem(title: "偏好與快捷鍵…", action: #selector(openPreferences(_:)), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "自訂詞庫…", action: #selector(openUserWords(_:)), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "領域詞包…", action: #selector(openDomainPacks(_:)), keyEquivalent: ""))
         menu.addItem(.separator())
         addScreenItems(to: menu)
         menu.addItem(.separator())
@@ -451,56 +447,38 @@ final class ZhiyinInputController: IMKInputController {
         if !enabled { finishMark() }
     }
 
-    /// Top-level menu item for candidate panel themes: macOS InputMethodKit
-    /// (`TextInputMenuAgent`) does not reliably dispatch actions from submenu
-    /// items, so theme selection and custom editing live in a top-level item
-    /// opening the live-preview Theme Picker window.
-    private func addThemeMenu(to menu: NSMenu) {
-        let current = Settings.panelTheme
-        let item = NSMenuItem(
-            title: "候選視窗風格（\(current.displayName)）…",
-            action: #selector(openCustomThemeEditor(_:)),
-            keyEquivalent: ""
-        )
-        menu.addItem(item)
-    }
-
-    @objc func openCustomThemeEditor(_ sender: Any?) {
+    private func openSettingsTab(_ tab: ZhiyinSettingsWindowController.Tab?) {
         DispatchQueue.main.async {
-            let editor = Self.customThemeEditor ?? CustomThemeWindowController(
-                initialTheme: Settings.panelTheme,
-                initialConfig: CustomThemeStore.load()
+            let settings = Self.settingsWindow ?? ZhiyinSettingsWindowController(
+                initialTheme: { Settings.panelTheme },
+                initialThemeConfig: CustomThemeStore.load()
             ) { theme in
                 UserDefaults.standard.set(theme.rawValue, forKey: Settings.panelThemeKey)
                 Self.panel.applyTheme(theme, force: true)
             }
-            Self.customThemeEditor = editor
-            editor.showEditor(currentTheme: Settings.panelTheme)
+            Self.settingsWindow = settings
+            settings.showSettings(tab: tab)
         }
+    }
+
+    @objc func openSettings(_ sender: Any?) {
+        openSettingsTab(nil)
+    }
+
+    @objc func openCustomThemeEditor(_ sender: Any?) {
+        openSettingsTab(.theme)
     }
 
     @objc func openDomainPacks(_ sender: Any?) {
-        DispatchQueue.main.async {
-            let packsWindow = Self.domainPacksWindow ?? DomainPacksWindowController()
-            Self.domainPacksWindow = packsWindow
-            packsWindow.showPacks()
-        }
+        openSettingsTab(.domainPacks)
     }
 
     @objc func openPreferences(_ sender: Any?) {
-        DispatchQueue.main.async {
-            let preferences = Self.preferencesWindow ?? PreferencesWindowController()
-            Self.preferencesWindow = preferences
-            preferences.showPreferences()
-        }
+        openSettingsTab(.preferences)
     }
 
     @objc func openUserWords(_ sender: Any?) {
-        DispatchQueue.main.async {
-            let words = Self.userWordsWindow ?? UserWordsWindowController()
-            Self.userWordsWindow = words
-            words.showWords()
-        }
+        openSettingsTab(.userWords)
     }
 
     @objc func toggleNumberPicksMark(_ sender: Any?) {
