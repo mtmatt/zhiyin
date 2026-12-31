@@ -10,6 +10,7 @@ pub mod lgbm;
 pub mod lm_scores;
 pub mod personal;
 pub mod tuning;
+pub mod typing_model;
 pub mod zhuyin;
 
 use std::cmp::Ordering;
