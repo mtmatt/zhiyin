@@ -28,6 +28,8 @@ extern "C" {
 #define ZY_API_VERSION 1
 
 typedef struct ZyEngine ZyEngine;
+typedef struct ZyLm ZyLm;
+typedef struct ZyNgram ZyNgram;
 
 typedef enum ZyStatus {
     ZY_OK = 0,
@@ -57,12 +59,14 @@ typedef enum ZyPrecomputeKind {
     ZY_PRECOMPUTE_FOR_CANDIDATES = 2 /* payload_utf8: '\n'-separated candidate strings */
 } ZyPrecomputeKind;
 
+/* All string pointers in `ZyEngineConfig` are borrowed for the duration of
+ * `zy_engine_create` only (deep-copied before returning). */
 typedef struct ZyEngineConfig {
     uint32_t api_version;         /* Must be ZY_API_VERSION */
     const char *data_dir;         /* Read-only data dir (mcbopomofo, corpora, models/v03) */
     const char *lexicon_mmap;     /* Optional ZYLX0001 mmap lexicon file (NULL -> load text files from data_dir) */
-    const char *ngram_mmap;       /* Optional ZYNG0001 mmap char n-gram file (NULL -> no n-gram or auto under data_dir) */
-    const char *personal_path;    /* Path to user's model.json (NULL -> in-memory only) */
+    const char *ngram_mmap;       /* Optional ZYNG0001 mmap char n-gram file (NULL -> Phase 1 lexicon-only; attach later via zy_engine_attach_ngram / zy_engine_set_ngram) */
+    const char *personal_path;    /* Path to user's model.json (NULL -> resolve via config_path sync_dir or in-memory if config_path is also NULL) */
     const char *config_path;      /* Path to user's config.json (NULL -> defaults) */
     const char *builtin_packs_dir;/* Optional built-in packs directory (NULL -> none) */
     const char *user_packs_dir;   /* Optional user packs directory (NULL -> none) */
@@ -89,17 +93,41 @@ typedef struct ZyRankResult {
     bool degraded;                /* True if engine is in fallback lexicon-only mode */
 } ZyRankResult;
 
-/* Version & diagnostics */
+/* Version & diagnostics.
+ * `zy_engine_last_error` NEVER returns NULL: it returns "" if no error is recorded,
+ * and reads a thread-local error buffer when `eng == NULL` (e.g. after `zy_engine_create` fails). */
 uint32_t zy_api_version(void);
 ZyEngineConfig zy_engine_default_config(void);
 const char *zy_engine_last_error(const ZyEngine *eng);
 
-/* Lifecycle */
+/* Lifecycle.
+ * Once degraded, subsequent normal calls return ZY_OK with `zy_engine_is_degraded(eng) == true`
+ * and `ZyRankResult.degraded == true`; `ZY_ERR_DEGRADED` is returned on the call that caught a panic
+ * (while still populating a valid lexicon-fallback `*out_result` on `zy_engine_rank`). */
 ZyStatus zy_engine_create(const ZyEngineConfig *cfg, ZyEngine **out_eng);
 void zy_engine_destroy(ZyEngine *eng);
 
-/* Asynchronous / deferred attachment of LM and n-gram (RFC Section 7.4:
- * instant <100 ms startup with lexicon-only, LM attached on background init). */
+/* Off-queue loading of LM and n-gram (RFC Section 7.4: safe to run on a dedicated
+ * background loader thread — including ~10 s cold Metal shader compilation — while
+ * the serial engine queue serves lexicon-only keystrokes in <100 ms, then hand off
+ * ownership to `zy_engine_set_lm` / `zy_engine_set_ngram` on the serial queue in <0.1 ms). */
+ZyStatus zy_lm_create(
+    const char *gguf_path,
+    const char *ple_path,
+    const char *tokenizer_path,
+    int32_t backend_mode,
+    int32_t n_threads,
+    int32_t max_prefix_cache,
+    ZyLm **out_lm
+);
+void zy_lm_destroy(ZyLm *lm);
+ZyStatus zy_engine_set_lm(ZyEngine *eng, ZyLm *lm); /* Takes ownership of `lm` even on error */
+
+ZyStatus zy_ngram_open(const char *zyng_path, ZyNgram **out_ngram);
+void zy_ngram_destroy(ZyNgram *ngram);
+ZyStatus zy_engine_set_ngram(ZyEngine *eng, ZyNgram *ngram); /* Takes ownership of `ngram` even on error */
+
+/* Convenience synchronous load + attach (for tests/CLI/evals). */
 ZyStatus zy_engine_attach_lm(
     ZyEngine *eng,
     const char *gguf_path,
@@ -145,11 +173,11 @@ ZyStatus zy_engine_commit_english(ZyEngine *eng, const char *text_utf8);
 ZyStatus zy_engine_commit_text(ZyEngine *eng, const char *text_utf8);
 ZyStatus zy_engine_undo(ZyEngine *eng, const char **out_text_utf8);
 
-ZyStatus zy_engine_boost_text(ZyEngine *eng, const char *text_utf8, double ttl_seconds);
+ZyStatus zy_engine_boost_text(ZyEngine *eng, const char *text_utf8, double ttl_seconds); /* <= 0.0 -> default (tuning.boost_ttl) */
 ZyStatus zy_engine_set_screen_text(ZyEngine *eng, const char *text_utf8);
 ZyStatus zy_engine_save(ZyEngine *eng);
 ZyStatus zy_engine_trim(ZyEngine *eng, int32_t level);
-ZyStatus zy_engine_precompute(ZyEngine *eng, int32_t kind, const char *payload_utf8);
+ZyStatus zy_engine_precompute(ZyEngine *eng, int32_t kind, const char *payload_utf8 /* Nullable */);
 
 /* Full protocol JSON dispatch (1-to-1 with ime/server.py ops: rank, commit,
  * commit_text, commit_english, boost, screen, abandon, list_packs, set_packs,
