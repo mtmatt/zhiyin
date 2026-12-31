@@ -76,6 +76,13 @@ fn backend_config(options: &LmOptions, mode: BackendMode) -> BackendConfig {
     }
     if (1..=LOW_MEMORY_PREFIX_CACHE).contains(&options.max_prefix_cache) {
         config.use_low_memory();
+    } else {
+        // Desktop IME caps context at MAX_CONTEXT_CHARS (400 chars <= ~300 BPE tokens)
+        // and evaluates at most PRECOMPUTE_PREFIXES (32) nodes per batch; sizing KV/graph
+        // scratch to (512, 33) instead of (2048, 65) saves ~35-50 MiB phys_footprint.
+        config.n_ctx = 512;
+        config.max_seq = 33;
+        config.n_batch = 33;
     }
     config
 }
@@ -129,7 +136,7 @@ mod tests {
             assert_eq!(sizes(small), (256, 17, 17));
         }
         for usual in [0, 65, 128, 512] {
-            assert_eq!(sizes(usual), (2048, 65, 65));
+            assert_eq!(sizes(usual), (512, 33, 33));
         }
     }
 }
