@@ -5,9 +5,9 @@
 //!    via `ZHIYIN_LLAMA_LIB`, relative `.venv` / sibling paths, or system search paths.
 //! 2. Static linking (`--features static-llama` with `ZHIYIN_LLAMA_STATIC_DIR`) for M3 builds.
 
-#[cfg(not(feature = "static-llama"))]
+#[cfg(all(not(feature = "static-llama"), unix))]
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_float, c_int, c_uint, c_ulong, c_void};
+use std::os::raw::{c_char, c_float, c_int, c_uint, c_void};
 use std::path::Path;
 #[cfg(not(feature = "static-llama"))]
 use std::path::PathBuf;
@@ -71,7 +71,7 @@ pub struct LlamaContextParams {
     pub cb_eval_user_data: *mut c_void,
     pub type_k: c_int,
     pub type_v: c_int,
-    pub moe_cache_size: c_ulong,
+    pub moe_cache_size: usize,
     pub moe_cache_cpu_share: c_float,
     pub abort_callback: *mut c_void,
     pub abort_callback_data: *mut c_void,
@@ -82,7 +82,7 @@ pub struct LlamaContextParams {
     pub swa_full: bool,
     pub kv_unified: bool,
     pub samplers: *const c_void,
-    pub n_samplers: c_ulong,
+    pub n_samplers: usize,
     pub ctx_other: *mut c_void,
 }
 
@@ -186,25 +186,77 @@ impl LlamaApi {
     }
 }
 
+#[cfg(all(not(feature = "static-llama"), windows))]
+mod win32 {
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+
+    pub type HModule = *mut c_void;
+
+    extern "system" {
+        pub fn LoadLibraryW(lpLibFileName: *const u16) -> HModule;
+        pub fn GetProcAddress(hModule: HModule, lpProcName: *const c_char) -> *mut c_void;
+    }
+}
+
 #[cfg(not(feature = "static-llama"))]
 impl LlamaApi {
+    #[cfg(unix)]
+    fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
+        let cstr = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "library path contains interior NUL".to_string())?;
+        let h = unsafe { libc::dlopen(cstr.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if !h.is_null() {
+            return Ok(h.cast());
+        }
+        let err_ptr = unsafe { libc::dlerror() };
+        if !err_ptr.is_null() {
+            Err(unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() })
+        } else {
+            Err("dlopen returned null".to_string())
+        }
+    }
+
+    #[cfg(windows)]
+    fn dlopen_path(path: &Path) -> Result<*mut c_void, String> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = unsafe { win32::LoadLibraryW(wide.as_ptr()) };
+        if !h.is_null() {
+            Ok(h)
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe fn dlsym_raw(handle: *mut c_void, name: &[u8]) -> *mut c_void {
+        libc::dlsym(handle.cast(), name.as_ptr() as *const c_char).cast()
+    }
+
+    #[cfg(windows)]
+    unsafe fn dlsym_raw(handle: *mut c_void, name: &[u8]) -> *mut c_void {
+        win32::GetProcAddress(handle, name.as_ptr() as *const c_char)
+    }
+
     pub fn load(explicit_path: Option<&Path>) -> Result<Self, String> {
         let candidates = Self::discover_candidates(explicit_path);
         let mut last_err = String::from("no candidate libllama path found");
         let mut handle = ptr::null_mut();
 
         for cand in &candidates {
-            let Ok(cstr) = CString::new(cand.to_string_lossy().as_bytes()) else {
-                continue;
-            };
-            let h = unsafe { libc::dlopen(cstr.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if !h.is_null() {
-                handle = h;
-                break;
-            }
-            let err_ptr = unsafe { libc::dlerror() };
-            if !err_ptr.is_null() {
-                last_err = unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() };
+            match Self::dlopen_path(cand) {
+                Ok(h) => {
+                    handle = h;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                }
             }
         }
 
@@ -217,7 +269,7 @@ impl LlamaApi {
         }
 
         unsafe fn sym<T>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
-            let ptr = libc::dlsym(handle, name.as_ptr() as *const c_char);
+            let ptr = LlamaApi::dlsym_raw(handle, name);
             if ptr.is_null() {
                 let s = std::str::from_utf8(&name[..name.len() - 1]).unwrap_or("?");
                 return Err(format!("Missing symbol `{}` in libllama", s));
@@ -257,6 +309,8 @@ impl LlamaApi {
         let mut out = Vec::new();
         let lib_name = if cfg!(target_os = "macos") {
             "libllama.dylib"
+        } else if cfg!(target_os = "windows") {
+            "llama.dll"
         } else {
             "libllama.so"
         };
@@ -277,40 +331,58 @@ impl LlamaApi {
                     .join(py)
                     .join("site-packages/llama_cpp/lib")
                     .join(lib_name);
-                if p.is_file() {
+                if p.is_file() && !out.contains(&p) {
                     out.push(p);
                 }
             }
+            let win_p = PathBuf::from(&venv)
+                .join("Lib/site-packages/llama_cpp/lib")
+                .join(lib_name);
+            if win_p.is_file() && !out.contains(&win_p) {
+                out.push(win_p);
+            }
         }
-        // Check relative `.venv` walking up from current directory and executable directory.
+        // Check executable directory and relative `.venv` walking up from cwd / executable directory.
         let mut roots = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            roots.push(cwd);
-        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(p) = exe.parent() {
+                let sibling = p.join(lib_name);
+                if sibling.is_file() && !out.contains(&sibling) {
+                    out.push(sibling);
+                }
                 roots.push(p.to_path_buf());
             }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd);
         }
         for root in roots {
             for anc in root.ancestors().take(6) {
                 let venv = anc.join(".venv/lib");
                 if let Ok(entries) = std::fs::read_dir(&venv) {
                     for entry in entries.flatten() {
-                        let cand = entry.path().join("site-packages/llama_cpp/lib").join(lib_name);
+                        let cand = entry
+                            .path()
+                            .join("site-packages/llama_cpp/lib")
+                            .join(lib_name);
                         if cand.is_file() && !out.contains(&cand) {
                             out.push(cand);
                         }
                     }
                 }
+                let win_cand = anc
+                    .join(".venv/Lib/site-packages/llama_cpp/lib")
+                    .join(lib_name);
+                if win_cand.is_file() && !out.contains(&win_cand) {
+                    out.push(win_cand);
+                }
             }
         }
-        // System fallback names.
+        // Dynamic linker search name (DYLD_LIBRARY_PATH / LD_LIBRARY_PATH / @rpath / DLL dir).
+        // Never probe unpinned system package managers (/opt/homebrew, /usr/local) whose
+        // llama.cpp ABI may diverge from our pinned struct layouts; set ZHIYIN_LLAMA_LIB
+        // explicitly if a custom system build is desired.
         out.push(PathBuf::from(lib_name));
-        if cfg!(target_os = "macos") {
-            out.push(PathBuf::from("/opt/homebrew/lib/libllama.dylib"));
-            out.push(PathBuf::from("/usr/local/lib/libllama.dylib"));
-        }
         out
     }
 }
@@ -325,5 +397,18 @@ mod tests {
         assert_eq!(size_of::<LlamaModelParams>(), 80);
         assert_eq!(size_of::<LlamaContextParams>(), 176);
         assert_eq!(size_of::<LlamaBatch>(), 56);
+    }
+
+    #[cfg(not(feature = "static-llama"))]
+    #[test]
+    fn test_discover_candidates_excludes_unpinned_system_prefixes() {
+        let cands = LlamaApi::discover_candidates(None);
+        for cand in &cands {
+            let s = cand.to_string_lossy();
+            assert!(
+                !s.starts_with("/opt/homebrew/") && !s.starts_with("/usr/local/"),
+                "unexpected unpinned fallback path: {s}"
+            );
+        }
     }
 }

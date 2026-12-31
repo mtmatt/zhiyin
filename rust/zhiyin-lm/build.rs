@@ -67,29 +67,49 @@ fn main() {
             );
         }
 
-        let required = ["libllama.a", "libggml.a", "libggml-cpu.a", "libggml-base.a"];
-        for archive in required {
-            let path = lib_dir.join(archive);
-            if !path.is_file() {
+        let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+        let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+        let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+        let find_archive = |name: &str| -> Option<PathBuf> {
+            let candidates: Vec<String> = if target_os == "windows" {
+                vec![format!("{name}.lib"), format!("lib{name}.a")]
+            } else {
+                vec![format!("lib{name}.a")]
+            };
+            candidates
+                .into_iter()
+                .map(|file| lib_dir.join(file))
+                .find(|p| p.is_file())
+        };
+
+        let required = ["llama", "ggml", "ggml-cpu", "ggml-base"];
+        for lib in required {
+            let path = find_archive(lib).unwrap_or_else(|| {
+                let expected = if target_os == "windows" {
+                    format!("{lib}.lib or lib{lib}.a")
+                } else {
+                    format!("lib{lib}.a")
+                };
                 panic!(
                     "Missing required static archive {} in {} (run tools/build_llama_static.sh)",
-                    archive,
+                    expected,
                     lib_dir.display()
                 );
-            }
+            });
             println!("cargo:rerun-if-changed={}", path.display());
         }
 
-        let metal_archive = lib_dir.join("libggml-metal.a");
-        let has_metal_archive = metal_archive.is_file();
+        let metal_archive = find_archive("ggml-metal");
+        let has_metal_archive = metal_archive.is_some();
         let use_metal = match env::var("ZHIYIN_LLAMA_METAL") {
             Ok(v) => {
                 let enabled = v != "0" && !v.eq_ignore_ascii_case("false");
                 if enabled && !has_metal_archive {
                     panic!(
-                        "ZHIYIN_LLAMA_METAL={} requested, but {} was not found",
+                        "ZHIYIN_LLAMA_METAL={} requested, but ggml-metal archive was not found in {}",
                         v,
-                        metal_archive.display()
+                        lib_dir.display()
                     );
                 }
                 enabled
@@ -97,13 +117,15 @@ fn main() {
             Err(_) => has_metal_archive,
         };
         if use_metal {
-            println!("cargo:rerun-if-changed={}", metal_archive.display());
+            if let Some(ref p) = metal_archive {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
         }
 
-        let blas_archive = lib_dir.join("libggml-blas.a");
-        let has_blas_archive = blas_archive.is_file();
-        if has_blas_archive {
-            println!("cargo:rerun-if-changed={}", blas_archive.display());
+        let blas_archive = find_archive("ggml-blas");
+        let has_blas_archive = blas_archive.is_some();
+        if let Some(ref p) = blas_archive {
+            println!("cargo:rerun-if-changed={}", p.display());
         }
 
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
@@ -118,8 +140,6 @@ fn main() {
         }
         println!("cargo:rustc-link-lib=static=ggml-base");
 
-        let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-        let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
         match target_os.as_str() {
             "macos" | "ios" => {
                 println!("cargo:rustc-link-lib=c++");
@@ -145,6 +165,9 @@ fn main() {
                 }
             }
             "linux" => {
+                println!("cargo:rustc-link-lib=stdc++");
+            }
+            "windows" if target_env == "gnu" => {
                 println!("cargo:rustc-link-lib=stdc++");
             }
             _ => {}

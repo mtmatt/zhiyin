@@ -11,10 +11,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(target_os = "macos", test))]
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -504,6 +511,8 @@ pub fn atomic_write_json(
     if private_mode {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(not(unix))]
+    let _ = private_mode;
     file.write_all(payload.as_bytes())?;
     file.flush()?;
     file.sync_all()?;
@@ -513,6 +522,8 @@ pub fn atomic_write_json(
     Ok(())
 }
 
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
 fn tmp_path_for(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let name = path
@@ -520,7 +531,8 @@ fn tmp_path_for(path: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("model.json");
     let pid = std::process::id();
-    parent.join(format!(".{name}.tmp.{pid}"))
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{name}.tmp.{pid}.{nonce}"))
 }
 
 /// Exact port of `config.adopt_old_support()`.
@@ -2070,6 +2082,9 @@ pub struct PersonalModel {
     /// True when an existing `model.json` failed JSON parsing; refuses destructive save.
     pub dirty_corrupt: bool,
     pub corrupt_reason: Option<String>,
+    /// True when in-memory counts or user words changed since the last load/save.
+    pub dirty: bool,
+    last_disk_mtime: Option<u128>,
     others: HashMap<PathBuf, (u128, Counts)>,
     support_dir: PathBuf,
     icloud_timeout: Duration,
@@ -2088,6 +2103,8 @@ impl PersonalModel {
             extra_fields: Map::new(),
             dirty_corrupt: false,
             corrupt_reason: None,
+            dirty: false,
+            last_disk_mtime: None,
             others: HashMap::new(),
             support_dir: default_support_dir(),
             icloud_timeout: Duration::from_secs(10),
@@ -2142,12 +2159,15 @@ impl PersonalModel {
             extra_fields: Map::new(),
             dirty_corrupt: false,
             corrupt_reason: None,
+            dirty: false,
+            last_disk_mtime: None,
             others: HashMap::new(),
             support_dir,
             icloud_timeout,
         };
 
         if path.exists() {
+            model.last_disk_mtime = file_mtime_nanos(&path).ok();
             let text = fs::read_to_string(&path)?;
             let parsed: Value = serde_json::from_str(&text).map_err(|e| {
                 PersonalError::CorruptFile {
@@ -2226,6 +2246,8 @@ impl PersonalModel {
                 extra_fields: Map::new(),
                 dirty_corrupt: true,
                 corrupt_reason: Some(reason),
+                dirty: false,
+                last_disk_mtime: None,
                 others: HashMap::new(),
                 support_dir,
                 icloud_timeout,
@@ -2240,6 +2262,8 @@ impl PersonalModel {
                 extra_fields: Map::new(),
                 dirty_corrupt: true,
                 corrupt_reason: Some(e.to_string()),
+                dirty: false,
+                last_disk_mtime: None,
                 others: HashMap::new(),
                 support_dir,
                 icloud_timeout,
@@ -2339,6 +2363,10 @@ impl PersonalModel {
         self.learn_with_sign(word, prev, -1);
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub fn learn_with_sign(&mut self, word: &str, prev: Option<&str>, sign: i64) {
         let prev = prev.filter(|p| !p.is_empty());
         for counts in [&mut self.own, &mut self.summed] {
@@ -2356,6 +2384,7 @@ impl PersonalModel {
                 }
             }
         }
+        self.dirty = true;
     }
 
     pub fn record_pick(&mut self, symbols: &str, word: &str) {
@@ -2381,6 +2410,7 @@ impl PersonalModel {
                 counts.picks.remove(symbols);
             }
         }
+        self.dirty = true;
     }
 
     /// Exact port of `PersonalModel.learn_english(word, sign=1)`.
@@ -2405,6 +2435,7 @@ impl PersonalModel {
                 counts.english.remove(&low);
             }
         }
+        self.dirty = true;
         true
     }
 
@@ -2434,6 +2465,7 @@ impl PersonalModel {
                 self.seen_set.remove(&oldest);
             }
         }
+        self.dirty = true;
         true
     }
 
@@ -2447,6 +2479,7 @@ impl PersonalModel {
             .insert(word.to_string(), CustomWord { readings, at: now });
         self.own.words.drop_entry(BLOCKED, word, now);
         self.re_sum();
+        self.dirty = true;
     }
 
     /// Validated `add_custom` enforcing `user_words.py` rules.
@@ -2473,6 +2506,7 @@ impl PersonalModel {
         let now = self.words().next_time();
         self.own.words.drop_entry(CUSTOM, word, now);
         self.re_sum();
+        self.dirty = true;
     }
 
     pub fn remove_word(&mut self, word: &str) -> bool {
@@ -2488,6 +2522,7 @@ impl PersonalModel {
         let now = self.words().next_time();
         self.own.words.blocked.insert(word.to_string(), now);
         self.re_sum();
+        self.dirty = true;
     }
 
     pub fn block_word(&mut self, word: &str) -> Result<bool, UserWordError> {
@@ -2506,6 +2541,7 @@ impl PersonalModel {
         let now = self.words().next_time();
         self.own.words.drop_entry(BLOCKED, word, now);
         self.re_sum();
+        self.dirty = true;
     }
 
     pub fn unblock_word(&mut self, word: &str) -> bool {
@@ -2525,6 +2561,7 @@ impl PersonalModel {
         let now = self.words().next_time();
         self.own.words.drop_entry(LEARNED, word, now);
         self.re_sum();
+        self.dirty = true;
     }
 
     pub fn has_learned(&self, word: &str) -> bool {
@@ -2715,15 +2752,104 @@ impl PersonalModel {
         })
     }
 
+    /// When running without `shared_dir` (e.g. multiple apps sharing a single
+    /// local `model.json` under Windows TSF), merge newer on-disk counts via
+    /// `merge_max` before writing so another process's commits are never wiped.
+    fn merge_disk_if_newer(&mut self) -> Result<(), PersonalError> {
+        if self.path.as_os_str().is_empty() || !self.path.exists() {
+            return Ok(());
+        }
+        let disk_mtime = match file_mtime_nanos(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(PersonalError::Io(e)),
+        };
+        if let Some(last) = self.last_disk_mtime {
+            if disk_mtime <= last {
+                return Ok(());
+            }
+        }
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(PersonalError::Io(e)),
+        };
+        let disk_val: Value =
+            serde_json::from_str(&text).map_err(|e| PersonalError::CorruptFile {
+                path: self.path.clone(),
+                reason: e.to_string(),
+            })?;
+        let Some(disk_obj) = disk_val.as_object() else {
+            return Err(PersonalError::CorruptFile {
+                path: self.path.clone(),
+                reason: "root JSON value is not an object".to_string(),
+            });
+        };
+
+        let ours_val = self.to_persisted_json();
+        let merged = merge_max(&disk_val, &ours_val)?;
+        let merged_obj = merged.as_object().ok_or_else(|| {
+            PersonalError::InvalidFormat("merge_max result is not a JSON object".into())
+        })?;
+        self.own = Counts::from_json(merged_obj)?;
+
+        self.seen_order.clear();
+        self.seen_set.clear();
+        let limit = Tuning::default().seen_limit;
+        if let Some(arr) = merged_obj.get("english_seen").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let key = if is_occurrence_hash(raw) {
+                        raw.to_string()
+                    } else {
+                        occurrence_key(raw)
+                    };
+                    if self.seen_set.insert(key.clone()) {
+                        self.seen_order.push_back(key);
+                        while self.seen_order.len() > limit {
+                            if let Some(oldest) = self.seen_order.pop_front() {
+                                self.seen_set.remove(&oldest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in disk_obj {
+            if !KNOWN_MODEL_KEYS.contains(&k.as_str()) {
+                self.extra_fields
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+
+        self.last_disk_mtime = Some(disk_mtime);
+        self.re_sum();
+        Ok(())
+    }
+
     /// Atomically save this machine's counts and merge peer updates.
     /// Returns `Err(PersonalError::CorruptFileProtected)` without touching disk
     /// if the model was loaded from a corrupt file.
+    /// Returns `Ok(false)` without touching disk if no mutations occurred since
+    /// the last load or save.
     pub fn save(&mut self) -> Result<bool, PersonalError> {
         if self.path.as_os_str().is_empty() {
             return Ok(false);
         }
+        if self.dirty_corrupt {
+            return Err(PersonalError::CorruptFileProtected(self.path.clone()));
+        }
+        if !self.dirty {
+            return Ok(false);
+        }
+        if self.shared_dir.is_none() {
+            self.merge_disk_if_newer()?;
+        }
         let snapshot = self.snapshot_for_save()?;
         let scan = Self::write_and_scan(&snapshot, false)?;
+        self.dirty = false;
+        self.last_disk_mtime = file_mtime_nanos(&self.path).ok();
         Ok(self.apply_others(scan))
     }
 }
@@ -2735,7 +2861,6 @@ impl PersonalModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -3146,7 +3271,10 @@ mod tests {
         assert_eq!(model.bigram("我們", "知音"), 2);
         assert_eq!(model.pick_count("ㄓㄧ", "知音"), 1);
         assert_eq!(model.english_form("rust"), Some("Rust"));
+        assert!(!model.is_dirty());
+        model.dirty = true;
         model.save().unwrap();
+        assert!(!model.is_dirty());
 
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved, initial);
@@ -3174,6 +3302,7 @@ mod tests {
         assert!(!model.dirty_corrupt);
         let copy_path = dir.path().join("model_copy.json");
         model.path = copy_path.clone();
+        model.dirty = true;
         model.save().unwrap();
 
         let saved_val: Value =
@@ -3204,6 +3333,7 @@ mod tests {
         .unwrap();
         let copy2_path = dir.path().join("model_copy2.json");
         second.path = copy2_path.clone();
+        second.dirty = true;
         second.save().unwrap();
         let saved2_val: Value =
             serde_json::from_str(&fs::read_to_string(&copy2_path).unwrap()).unwrap();
@@ -3242,7 +3372,12 @@ mod tests {
         let save_err = lenient.save().unwrap_err();
         assert!(matches!(save_err, PersonalError::CorruptFileProtected(_)));
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupt_content);
-        assert!(!tmp_path_for(&path).exists());
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".model.json.tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
     }
 
     #[test]
@@ -3259,7 +3394,12 @@ mod tests {
         model.add_custom("知音", zhiyin_reading());
         model.block("烏梅");
         model.save().unwrap();
-        assert!(!tmp_path_for(&path).exists());
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".model.json.tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
 
         #[cfg(unix)]
         {
@@ -3645,5 +3785,105 @@ mod tests {
         fs::remove_file(&path_b).unwrap();
         assert!(m.merge_peers(false));
         assert_eq!(m.unigram("遠端"), 0);
+    }
+
+    #[test]
+    fn test_tmp_path_for_has_unique_monotonic_nonce() {
+        let p = Path::new("/tmp/model.json");
+        let a = tmp_path_for(p);
+        let b = tmp_path_for(p);
+        assert_ne!(a, b);
+        let pid = std::process::id();
+        let prefix = format!(".model.json.tmp.{pid}.");
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with(&prefix));
+        assert!(b.file_name().unwrap().to_str().unwrap().starts_with(&prefix));
+    }
+
+    #[test]
+    fn test_clean_save_is_noop_and_multiprocess_save_merges_newer_disk() {
+        let dir = TempDir::new("multiprocess_merge");
+        let path = dir.path().join("model.json");
+
+        // Fresh model with no mutations does not create or touch disk on save().
+        let mut untouched = PersonalModel::open_with_options(
+            &path,
+            None,
+            dir.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(!untouched.is_dirty());
+        assert!(!untouched.save().unwrap());
+        assert!(!path.exists());
+
+        // Seed initial model on disk.
+        let mut seed = PersonalModel::open_with_options(
+            &path,
+            None,
+            dir.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        seed.learn("我們", None);
+        seed.save().unwrap();
+
+        // App A and App B both open the same model.json without shared_dir.
+        let mut app_a = PersonalModel::open_with_options(
+            &path,
+            None,
+            dir.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let mut app_b = PersonalModel::open_with_options(
+            &path,
+            None,
+            dir.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Ensure filesystem mtime advances between seed and App A save.
+        thread::sleep(Duration::from_millis(15));
+        app_a.learn("知音", Some("我們"));
+        app_a.add_custom("青嵐軒", vec![vec!["ㄑㄧㄥˉ".into(), "ㄌㄢˊ".into(), "ㄒㄩㄢˉ".into()]]);
+        app_a.save().unwrap();
+        assert!(!app_a.is_dirty());
+
+        // Focus-out save on App B with no mutations must NOT overwrite App A's writes.
+        assert!(!app_b.is_dirty());
+        assert!(!app_b.save().unwrap());
+        let after_noop = PersonalModel::open_with_options(
+            &path,
+            None,
+            dir.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(after_noop.unigram("知音"), 1);
+
+        // App B now mutates and saves: must merge App A's newer on-disk counts via merge_max.
+        app_b.learn("微風", None);
+        app_b.save().unwrap();
+        assert!(!app_b.is_dirty());
+        assert_eq!(app_b.unigram("我們"), 1);
+        assert_eq!(app_b.unigram("知音"), 1);
+        assert_eq!(app_b.bigram("我們", "知音"), 1);
+        assert_eq!(app_b.unigram("微風"), 1);
+        assert!(app_b.words().custom.contains_key("青嵐軒"));
+
+        // Verify persisted file has BOTH App A and App B's updates.
+        let final_disk = PersonalModel::open_with_options(
+            &path,
+            None,
+            dir.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(final_disk.unigram("我們"), 1);
+        assert_eq!(final_disk.unigram("知音"), 1);
+        assert_eq!(final_disk.bigram("我們", "知音"), 1);
+        assert_eq!(final_disk.unigram("微風"), 1);
+        assert!(final_disk.words().custom.contains_key("青嵐軒"));
     }
 }

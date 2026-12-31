@@ -12,7 +12,9 @@
 #   macos-cpu     macOS arm64 static libs CPU-only, NO Metal/BLAS/Accelerate
 #   ios-arm64     iOS device (iphoneos) arm64 static libs CPU-only, NO Metal/BLAS/Accelerate
 #   ios-sim-arm64 iOS simulator (iphonesimulator) arm64 static libs CPU-only
-#   all           Build all four targets
+#   linux-x64     Linux x86_64 PIC static libs CPU-only, NO Metal/BLAS
+#   linux-arm64   Linux aarch64 PIC static libs CPU-only, NO Metal/BLAS
+#   all           Build all host-platform targets (Apple targets on macOS, host arch on Linux)
 #
 # Outputs:
 #   build/llama-static/<target>/
@@ -56,7 +58,9 @@ Targets:
   macos-cpu      macOS arm64 static libs (CPU-only, no Metal/BLAS/Accelerate)
   ios-arm64      iOS arm64 device static libs (CPU-only, no Metal/BLAS/Accelerate)
   ios-sim-arm64  iOS arm64 simulator static libs (CPU-only, no Metal/BLAS/Accelerate)
-  all            Build all of the above
+  linux-x64      Linux x86_64 PIC static libs (CPU-only, no Metal/BLAS)
+  linux-arm64    Linux aarch64 PIC static libs (CPU-only, no Metal/BLAS)
+  all            Build all host-platform targets (Apple on macOS, host arch on Linux)
 EOF
   exit 2
 }
@@ -119,6 +123,7 @@ build_target() {
 
   local -a cmake_args=(
     -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
     -DBUILD_SHARED_LIBS=OFF
     -DGGML_BLAS=OFF
     -DGGML_ACCELERATE=OFF
@@ -175,14 +180,45 @@ build_target() {
         -DGGML_METAL=OFF
       )
       ;;
+    linux-x64)
+      cmake_args+=(
+        -DCMAKE_SYSTEM_NAME=Linux
+        -DCMAKE_SYSTEM_PROCESSOR=x86_64
+        -DGGML_METAL=OFF
+      )
+      ;;
+    linux-arm64)
+      cmake_args+=(
+        -DCMAKE_SYSTEM_NAME=Linux
+        -DCMAKE_SYSTEM_PROCESSOR=aarch64
+        -DGGML_METAL=OFF
+      )
+      ;;
     *)
       echo "error: unknown target '$target'" >&2
       usage
       ;;
   esac
 
+  local wanted_gen="Unix Makefiles"
+  if [ "${#CMAKE_GENERATOR_ARGS[@]}" -gt 0 ]; then
+    wanted_gen="Ninja"
+  fi
+  local stamp_file="$bdir/.zhiyin-cmake-stamp"
+  local want_stamp="${target}|${wanted_gen}"
+  if [ -f "$bdir/CMakeCache.txt" ]; then
+    local cached_gen cached_stamp
+    cached_gen="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "$bdir/CMakeCache.txt" | head -n 1 || true)"
+    cached_stamp="$(cat "$stamp_file" 2>/dev/null || true)"
+    if [ "$cached_gen" != "$wanted_gen" ] || [ "$cached_stamp" != "$want_stamp" ]; then
+      echo "[llama-static] Removing stale CMake cache in $bdir (generator/target changed)"
+      rm -rf "$bdir/CMakeCache.txt" "$bdir/CMakeFiles"
+    fi
+  fi
+
   echo "[llama-static] Configuring target=$target in $bdir"
   mkdir -p "$bdir"
+  printf '%s\n' "$want_stamp" > "$stamp_file"
   cmake -S "$SRC_DIR" -B "$bdir" "${CMAKE_GENERATOR_ARGS[@]}" "${cmake_args[@]}"
 
   echo "[llama-static] Building target=$target (${build_targets[*]}, -j $JOBS)"
@@ -212,7 +248,21 @@ ensure_source
 TARGETS=()
 for arg in "$@"; do
   if [ "$arg" = "all" ]; then
-    TARGETS+=(macos-metal macos-cpu ios-arm64 ios-sim-arm64)
+    case "$(uname -s)" in
+      Darwin)
+        TARGETS+=(macos-metal macos-cpu ios-arm64 ios-sim-arm64)
+        ;;
+      Linux)
+        case "$(uname -m)" in
+          aarch64|arm64) TARGETS+=(linux-arm64) ;;
+          *) TARGETS+=(linux-x64) ;;
+        esac
+        ;;
+      *)
+        echo "error: 'all' is only supported on macOS and Linux; specify a target explicitly" >&2
+        exit 1
+        ;;
+    esac
   else
     TARGETS+=("$arg")
   fi

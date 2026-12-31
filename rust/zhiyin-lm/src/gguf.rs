@@ -5,11 +5,9 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::ptr;
 
-use crate::ple::f16_to_f32;
+use crate::ple::{f16_to_f32, ReadOnlyMmap};
 
 const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_F16: u32 = 1;
@@ -107,24 +105,7 @@ pub struct GgufEmbeddingTable {
     ttype: u32,
     row_bytes: usize,
     data_offset: usize,
-    mmap_ptr: *mut libc::c_void,
-    mmap_len: usize,
-    page_size: usize,
-}
-
-unsafe impl Send for GgufEmbeddingTable {}
-unsafe impl Sync for GgufEmbeddingTable {}
-
-impl Drop for GgufEmbeddingTable {
-    fn drop(&mut self) {
-        if !self.mmap_ptr.is_null() && self.mmap_len > 0 {
-            unsafe {
-                libc::munmap(self.mmap_ptr, self.mmap_len);
-            }
-            self.mmap_ptr = ptr::null_mut();
-            self.mmap_len = 0;
-        }
-    }
+    mmap: ReadOnlyMmap,
 }
 
 impl GgufEmbeddingTable {
@@ -221,27 +202,8 @@ impl GgufEmbeddingTable {
             return Err(GgufError::Format("embedding table extends past EOF".into()));
         }
 
-        let mmap_ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                file_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                f.as_raw_fd(),
-                0,
-            )
-        };
-        if mmap_ptr == libc::MAP_FAILED {
-            return Err(GgufError::Io(io::Error::last_os_error().to_string()));
-        }
-        unsafe {
-            libc::madvise(mmap_ptr, file_len, libc::MADV_RANDOM);
-        }
-
-        let page_size = unsafe {
-            let ps = libc::sysconf(libc::_SC_PAGESIZE);
-            if ps > 0 { ps as usize } else { 16384 }
-        };
+        let mmap = ReadOnlyMmap::from_file(&f, file_len)?;
+        mmap.advise_random();
 
         Ok(Self {
             n_vocab,
@@ -249,22 +211,17 @@ impl GgufEmbeddingTable {
             ttype,
             row_bytes,
             data_offset,
-            mmap_ptr,
-            mmap_len: file_len,
-            page_size,
+            mmap,
         })
     }
 
     /// Advise the OS to release clean resident pages of the embedding mapping.
     pub fn trim(&self) {
-        let base = self.mmap_ptr as usize;
-        let page_mask = self.page_size - 1;
+        let page_mask = self.mmap.page_size() - 1;
         let start = (self.data_offset + page_mask) & !page_mask;
-        let end = (self.data_offset + self.n_vocab * self.row_bytes).min(self.mmap_len);
+        let end = (self.data_offset + self.n_vocab * self.row_bytes).min(self.mmap.len());
         if end > start {
-            unsafe {
-                libc::madvise((base + start) as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
-            }
+            self.mmap.advise_dontneed_range(start, end - start);
         }
     }
 
@@ -274,7 +231,7 @@ impl GgufEmbeddingTable {
         if out.len() != n * self.n_embd {
             return Err(GgufError::Format("output buffer length mismatch".into()));
         }
-        let bytes = unsafe { std::slice::from_raw_parts(self.mmap_ptr as *const u8, self.mmap_len) };
+        let bytes = self.mmap.as_bytes();
 
         for (i, &tid_u32) in token_ids.iter().enumerate() {
             let tid = tid_u32 as usize;

@@ -3,10 +3,13 @@
 use std::collections::HashMap;
 use std::env;
 
+use serde_json::Value;
+
 fn env_f64(name: &str, default: f64) -> f64 {
     env::var(name)
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(default)
 }
 
@@ -364,5 +367,384 @@ impl Default for Tuning {
             mixed_tone_part_penalty: 1.2,
             mixed_tone_first_penalty: 0.7,
         }
+    }
+}
+
+fn parse_finite_f64(key: &str, val: &Value) -> Result<f64, String> {
+    let n = val
+        .as_f64()
+        .ok_or_else(|| format!("tuning override `{key}` must be a finite number"))?;
+    if !n.is_finite() {
+        return Err(format!("tuning override `{key}` must be finite"));
+    }
+    Ok(n)
+}
+
+fn parse_usize(key: &str, val: &Value) -> Result<usize, String> {
+    let n = val
+        .as_u64()
+        .ok_or_else(|| format!("tuning override `{key}` must be a non-negative integer"))?;
+    usize::try_from(n).map_err(|_| format!("tuning override `{key}` out of usize range"))
+}
+
+fn parse_opt_usize(key: &str, val: &Value) -> Result<Option<usize>, String> {
+    if val.is_null() {
+        Ok(None)
+    } else {
+        parse_usize(key, val).map(Some)
+    }
+}
+
+fn parse_i64(key: &str, val: &Value) -> Result<i64, String> {
+    val.as_i64()
+        .ok_or_else(|| format!("tuning override `{key}` must be an integer"))
+}
+
+fn parse_i32(key: &str, val: &Value) -> Result<i32, String> {
+    let n = parse_i64(key, val)?;
+    i32::try_from(n).map_err(|_| format!("tuning override `{key}` out of i32 range"))
+}
+
+fn parse_bool(key: &str, val: &Value) -> Result<bool, String> {
+    val.as_bool()
+        .ok_or_else(|| format!("tuning override `{key}` must be a boolean"))
+}
+
+fn parse_weights(key: &str, val: &Value) -> Result<(f64, f64, f64), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("tuning override `{key}` must be a 3-element array of numbers"))?;
+    if arr.len() != 3 {
+        return Err(format!(
+            "tuning override `{key}` must have exactly 3 elements, got {}",
+            arr.len()
+        ));
+    }
+    Ok((
+        parse_finite_f64(key, &arr[0])?,
+        parse_finite_f64(key, &arr[1])?,
+        parse_finite_f64(key, &arr[2])?,
+    ))
+}
+
+impl Tuning {
+    fn apply_const_entry(&mut self, raw_key: &str, val: &Value) -> Result<(), String> {
+        let key = raw_key.to_ascii_lowercase();
+        match key.as_str() {
+            // Lexicon
+            "modern_weight" => self.modern_weight = parse_finite_f64(raw_key, val)?,
+            "domain_weight" => self.domain_weight = parse_finite_f64(raw_key, val)?,
+            "pack_bonus" => self.pack_bonus = parse_finite_f64(raw_key, val)?,
+            "custom_bonus" => self.custom_bonus = parse_finite_f64(raw_key, val)?,
+            "custom_count" => self.custom_count = parse_i64(raw_key, val)?,
+            "custom_page" => self.custom_page = parse_usize(raw_key, val)?,
+            "custom_page_slots" => self.custom_page_slots = parse_usize(raw_key, val)?,
+            "custom_max_chars" => self.custom_max_chars = parse_usize(raw_key, val)?,
+            "custom_readings" => self.custom_readings = parse_usize(raw_key, val)?,
+            "phrase_readings" => self.phrase_readings = parse_usize(raw_key, val)?,
+
+            // LM
+            "quantize_bits" => self.quantize_bits = parse_opt_usize(raw_key, val)?,
+            "mlx_cache_mb" => self.mlx_cache_mb = parse_usize(raw_key, val)?,
+            "exact_top" => self.exact_top = parse_opt_usize(raw_key, val)?,
+            "prefix_budget" => self.prefix_budget = parse_opt_usize(raw_key, val)?,
+            "precompute_prefixes" => self.precompute_prefixes = parse_usize(raw_key, val)?,
+            "priority_count_weight" => self.priority_count_weight = parse_finite_f64(raw_key, val)?,
+            "commit_weight" => self.commit_weight = parse_finite_f64(raw_key, val)?,
+            "commit_top" => self.commit_top = parse_usize(raw_key, val)?,
+
+            // Joining
+            "lm_beam" => self.lm_beam = parse_usize(raw_key, val)?,
+            "lm_keep" => self.lm_keep = parse_usize(raw_key, val)?,
+            "lm_beam_abbreviated" => self.lm_beam_abbreviated = parse_opt_usize(raw_key, val)?,
+            "lm_keep_abbreviated" => self.lm_keep_abbreviated = parse_opt_usize(raw_key, val)?,
+            "lm_splits" => self.lm_splits = parse_usize(raw_key, val)?,
+            "lm_min_groups" => self.lm_min_groups = parse_usize(raw_key, val)?,
+            "lm_max_abbreviated_groups" => {
+                self.lm_max_abbreviated_groups = parse_usize(raw_key, val)?;
+            }
+            "lm_char_share" => self.lm_char_share = parse_finite_f64(raw_key, val)?,
+            "lm_reading_share" => self.lm_reading_share = parse_finite_f64(raw_key, val)?,
+            "dag_whole_syllable" => self.dag_whole_syllable = parse_bool(raw_key, val)?,
+            "dag_beam" => self.dag_beam = parse_usize(raw_key, val)?,
+            "dag_keep" => self.dag_keep = parse_usize(raw_key, val)?,
+            "dag_reading_prior_weight" => {
+                self.dag_reading_prior_weight = parse_finite_f64(raw_key, val)?;
+            }
+            "dag_ngram_weight" => self.dag_ngram_weight = parse_finite_f64(raw_key, val)?,
+            "dag_char_bonus" => self.dag_char_bonus = parse_finite_f64(raw_key, val)?,
+            "full_char_bonus" => self.full_char_bonus = parse_finite_f64(raw_key, val)?,
+
+            // Other candidates
+            "swap_cost" => self.swap_cost = parse_i32(raw_key, val)?,
+            "swap_rescue_penalty" => self.swap_rescue_penalty = parse_finite_f64(raw_key, val)?,
+            "swap_rescue_gate_occ" => self.swap_rescue_gate_occ = parse_i64(raw_key, val)?,
+            "swap_rescue_max_cands" => self.swap_rescue_max_cands = parse_usize(raw_key, val)?,
+            "swap_max_reorders" => self.swap_max_reorders = parse_usize(raw_key, val)?,
+            "fuzzy_penalty" => self.fuzzy_penalty = parse_finite_f64(raw_key, val)?,
+            "fuzzy_min_occ" => self.fuzzy_min_occ = parse_i64(raw_key, val)?,
+            "fuzzy_gate_occ" => self.fuzzy_gate_occ = parse_i64(raw_key, val)?,
+            "fuzzy_max_cands" => self.fuzzy_max_cands = parse_usize(raw_key, val)?,
+            "fuzzy_personal_weight" => self.fuzzy_personal_weight = parse_i64(raw_key, val)?,
+            "boost_ttl" => self.boost_ttl = parse_finite_f64(raw_key, val)?,
+            "boost_max_words" => self.boost_max_words = parse_usize(raw_key, val)?,
+            "boost_bonus" => self.boost_bonus = parse_finite_f64(raw_key, val)?,
+            "boost_common_occ" => self.boost_common_occ = parse_i64(raw_key, val)?,
+            "english_fallback" => self.english_fallback = parse_bool(raw_key, val)?,
+            "mixed_code_switching" => self.mixed_code_switching = parse_bool(raw_key, val)?,
+            "english_max_len" => self.english_max_len = parse_usize(raw_key, val)?,
+            "english_min_count" => self.english_min_count = parse_usize(raw_key, val)?,
+            "seen_limit" => self.seen_limit = parse_usize(raw_key, val)?,
+            "english_limit" => self.english_limit = parse_usize(raw_key, val)?,
+            "occurrence_prefix" => self.occurrence_prefix = parse_usize(raw_key, val)?,
+
+            // User choices & context
+            "mixture_weights" | "weights" => self.mixture_weights = parse_weights(raw_key, val)?,
+            "recent_words" => self.recent_words = parse_usize(raw_key, val)?,
+            "recent_weight" => self.recent_weight = parse_finite_f64(raw_key, val)?,
+            "screen_chars" => self.screen_chars = parse_usize(raw_key, val)?,
+            "screen_weight" => self.screen_weight = parse_finite_f64(raw_key, val)?,
+            "screen_min_words" => self.screen_min_words = parse_usize(raw_key, val)?,
+            "screen_ttl" => self.screen_ttl = parse_finite_f64(raw_key, val)?,
+            "pick_bonus" => self.pick_bonus = parse_finite_f64(raw_key, val)?,
+            "pick_min_symbols" => self.pick_min_symbols = parse_usize(raw_key, val)?,
+            "correction_max_words" => self.correction_max_words = parse_usize(raw_key, val)?,
+            "correction_seconds" => self.correction_seconds = parse_finite_f64(raw_key, val)?,
+            "max_context_chars" => self.max_context_chars = parse_usize(raw_key, val)?,
+            "client_context_chars" => self.client_context_chars = parse_usize(raw_key, val)?,
+            "context_overlap_min" => self.context_overlap_min = parse_usize(raw_key, val)?,
+            "typed_memory" => self.typed_memory = parse_usize(raw_key, val)?,
+
+            // N-gram fusion
+            "ngram_weight" => self.ngram_weight = parse_finite_f64(raw_key, val)?,
+            "ngram_weight_no_ctx" => self.ngram_weight_no_ctx = parse_finite_f64(raw_key, val)?,
+            "ngram_nbest" => self.ngram_nbest = parse_usize(raw_key, val)?,
+            "ngram_beam" => self.ngram_beam = parse_usize(raw_key, val)?,
+            "ngram_per_syllable" => self.ngram_per_syllable = parse_usize(raw_key, val)?,
+            "but_last_nbest" => self.but_last_nbest = parse_usize(raw_key, val)?,
+            "but_last_min_chars" => self.but_last_min_chars = parse_usize(raw_key, val)?,
+            "but_last_per_first" => self.but_last_per_first = parse_usize(raw_key, val)?,
+            "prefix_lattice" => self.prefix_lattice = parse_bool(raw_key, val)?,
+            "prefix_nbest" => self.prefix_nbest = parse_usize(raw_key, val)?,
+            "prefix_nbest_spelled" => self.prefix_nbest_spelled = parse_usize(raw_key, val)?,
+            "prefix_beam" => self.prefix_beam = parse_usize(raw_key, val)?,
+            "prefix_per_whole" => self.prefix_per_whole = parse_usize(raw_key, val)?,
+            "prefix_per_first" => self.prefix_per_first = parse_usize(raw_key, val)?,
+            "lattice_standalone_readings" => {
+                self.lattice_standalone_readings = parse_bool(raw_key, val)?;
+            }
+
+            // Typing model
+            "typed_in_full" => self.typed_in_full = parse_finite_f64(raw_key, val)?,
+            "typed_but_last" => self.typed_but_last = parse_finite_f64(raw_key, val)?,
+            "typed_mostly_full" => self.typed_mostly_full = parse_finite_f64(raw_key, val)?,
+            "mostly_full_whole" => self.mostly_full_whole = parse_finite_f64(raw_key, val)?,
+            "mostly_full_first" => self.mostly_full_first = parse_finite_f64(raw_key, val)?,
+            "mostly_full_part" => self.mostly_full_part = parse_finite_f64(raw_key, val)?,
+            "char_whole" => self.char_whole = parse_finite_f64(raw_key, val)?,
+            "char_part" => self.char_part = parse_finite_f64(raw_key, val)?,
+            "reading_prior_weight" => self.reading_prior_weight = parse_finite_f64(raw_key, val)?,
+            "reading_prior_floor" => self.reading_prior_floor = parse_finite_f64(raw_key, val)?,
+            "reading_prior_smoothing" => {
+                self.reading_prior_smoothing = parse_finite_f64(raw_key, val)?;
+            }
+            "alignment_prior_weight" => {
+                self.alignment_prior_weight = parse_finite_f64(raw_key, val)?;
+            }
+            "alignment_memo_limit" => self.alignment_memo_limit = parse_usize(raw_key, val)?,
+            "standalone_other_share" => {
+                self.standalone_other_share = parse_finite_f64(raw_key, val)?;
+            }
+
+            // Variant spellings
+            "variant_ngram_weight" => self.variant_ngram_weight = parse_finite_f64(raw_key, val)?,
+
+            // Right context
+            "right_context_chars" => self.right_context_chars = parse_usize(raw_key, val)?,
+            "right_ngram_weight" => self.right_ngram_weight = parse_finite_f64(raw_key, val)?,
+            "right_ngram_chars" => self.right_ngram_chars = parse_usize(raw_key, val)?,
+            "right_lm_top" => self.right_lm_top = parse_usize(raw_key, val)?,
+            "right_lm_weight" => self.right_lm_weight = parse_finite_f64(raw_key, val)?,
+            "right_lm_chars" => self.right_lm_chars = parse_usize(raw_key, val)?,
+
+            // v0.3 ranker & polish
+            "v03_ranking" => self.v03_ranking = parse_bool(raw_key, val)?,
+            "v03_rerank_top" => self.v03_rerank_top = parse_usize(raw_key, val)?,
+            "v03_lgbm_weight" => self.v03_lgbm_weight = parse_finite_f64(raw_key, val)?,
+            "v03_uni_cold_bonus" => self.v03_uni_cold_bonus = parse_finite_f64(raw_key, val)?,
+            "pronoun_prefer_default" => self.pronoun_prefer_default = parse_bool(raw_key, val)?,
+            "pronoun_default_nats" => self.pronoun_default_nats = parse_finite_f64(raw_key, val)?,
+            "single_char_polish" => self.single_char_polish = parse_bool(raw_key, val)?,
+            "single_char_lm_weight" => {
+                self.single_char_lm_weight = parse_finite_f64(raw_key, val)?;
+            }
+            "single_char_occ_weight" => {
+                self.single_char_occ_weight = parse_finite_f64(raw_key, val)?;
+            }
+            "single_char_keys_weight" => {
+                self.single_char_keys_weight = parse_finite_f64(raw_key, val)?;
+            }
+            "homophone_polish" => self.homophone_polish = parse_bool(raw_key, val)?,
+            "homophone_polish_min_chars" => {
+                self.homophone_polish_min_chars = parse_usize(raw_key, val)?;
+            }
+            "homophone_polish_pos" => self.homophone_polish_pos = parse_usize(raw_key, val)?,
+            "homophone_polish_per_pos" => {
+                self.homophone_polish_per_pos = parse_usize(raw_key, val)?;
+            }
+            "homophone_polish_margin" => {
+                self.homophone_polish_margin = parse_finite_f64(raw_key, val)?;
+            }
+
+            // v0.7.0 upgrades
+            "bpe_token_healing" => self.bpe_token_healing = parse_bool(raw_key, val)?,
+            "context_english_boost" => self.context_english_boost = parse_bool(raw_key, val)?,
+            "surprise_typo_rescue" => self.surprise_typo_rescue = parse_bool(raw_key, val)?,
+            "surprise_fuzzy_threshold" => {
+                self.surprise_fuzzy_threshold = parse_finite_f64(raw_key, val)?;
+            }
+            "fuzzy_surprise_penalty" => {
+                self.fuzzy_surprise_penalty = parse_finite_f64(raw_key, val)?;
+            }
+            "exact_syllable_prior" => self.exact_syllable_prior = parse_bool(raw_key, val)?,
+            "mixed_tone_part_penalty" => {
+                self.mixed_tone_part_penalty = parse_finite_f64(raw_key, val)?;
+            }
+            "mixed_tone_first_penalty" => {
+                self.mixed_tone_first_penalty = parse_finite_f64(raw_key, val)?;
+            }
+
+            _ => return Err(format!("unknown tuning override key: `{raw_key}`")),
+        }
+        Ok(())
+    }
+
+    fn apply_engine_entry(&mut self, raw_key: &str, val: &Value) -> Result<(), String> {
+        let key = raw_key.to_ascii_lowercase();
+        match key.as_str() {
+            "weights" | "mixture_weights" => self.mixture_weights = parse_weights(raw_key, val)?,
+            "exact_top" => self.exact_top = parse_opt_usize(raw_key, val)?,
+            "prefix_budget" => self.prefix_budget = parse_opt_usize(raw_key, val)?,
+            "quantize_bits" => self.quantize_bits = parse_opt_usize(raw_key, val)?,
+            "mlx_cache_mb" => self.mlx_cache_mb = parse_usize(raw_key, val)?,
+            // Non-Tuning Engine kwargs passed via `evals/typing_eval.py --override`:
+            // accepted here (validated for type) so callers can pass the full override JSON.
+            "top_k" => {
+                let _ = parse_usize(raw_key, val)?;
+            }
+            "swaps" | "fuzzy" | "ngram_fusion" | "use_lm" => {
+                let _ = parse_bool(raw_key, val)?;
+            }
+            _ => return self.apply_const_entry(raw_key, val),
+        }
+        Ok(())
+    }
+
+    /// Apply JSON overrides matching `evals/typing_eval.py --override` and
+    /// `evals/rust_engine.py` (`{"const": {...}, "engine": {...}}`), as well as
+    /// flat `UPPER_SNAKE_CASE` / `lower_snake_case` keys.
+    ///
+    /// Atomic: on any parse or validation error, `self` is left unchanged.
+    pub fn apply_overrides_json(&mut self, json: &str) -> Result<(), String> {
+        let parsed: Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid overrides JSON: {e}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "overrides JSON must be a JSON object".to_string())?;
+
+        let mut next = self.clone();
+        for (key, val) in obj {
+            match key.as_str() {
+                "const" => {
+                    let const_obj = val
+                        .as_object()
+                        .ok_or_else(|| "`const` override section must be a JSON object".to_string())?;
+                    for (k, v) in const_obj {
+                        next.apply_const_entry(k, v)?;
+                    }
+                }
+                "engine" => {
+                    let engine_obj = val
+                        .as_object()
+                        .ok_or_else(|| "`engine` override section must be a JSON object".to_string())?;
+                    for (k, v) in engine_obj {
+                        next.apply_engine_entry(k, v)?;
+                    }
+                }
+                _ => next.apply_const_entry(key, val)?,
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_overrides_json_nested_and_flat() {
+        let mut t = Tuning::default();
+        t.apply_overrides_json(
+            r#"{
+                "const": {
+                    "NGRAM_NBEST": 20,
+                    "PREFIX_LATTICE": false,
+                    "LM_BEAM_ABBREVIATED": 16,
+                    "exact_top": null,
+                    "v03_lgbm_weight": 0.12
+                },
+                "engine": {
+                    "weights": [0.5, 0.2, 0.3],
+                    "top_k": 80,
+                    "swaps": true
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(t.ngram_nbest, 20);
+        assert!(!t.prefix_lattice);
+        assert_eq!(t.lm_beam_abbreviated, Some(16));
+        assert_eq!(t.exact_top, None);
+        assert!((t.v03_lgbm_weight - 0.12).abs() < 1e-12);
+        assert_eq!(t.mixture_weights, (0.5, 0.2, 0.3));
+
+        // Flat UPPER_SNAKE_CASE and lower_snake_case keys
+        t.apply_overrides_json(r#"{"RIGHT_LM_TOP": 4, "homophone_polish_margin": 1.25}"#)
+            .unwrap();
+        assert_eq!(t.right_lm_top, 4);
+        assert!((t.homophone_polish_margin - 1.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_apply_overrides_json_rejects_bad_keys_and_is_atomic() {
+        let mut t = Tuning::default();
+        let orig_nbest = t.ngram_nbest;
+        let err = t
+            .apply_overrides_json(r#"{"const": {"NGRAM_NBEST": 99, "NO_SUCH_KEY": 1}}"#)
+            .unwrap_err();
+        assert!(err.contains("NO_SUCH_KEY"));
+        // Atomic rollback: NGRAM_NBEST must not have been mutated.
+        assert_eq!(t.ngram_nbest, orig_nbest);
+
+        assert!(t.apply_overrides_json(r#"{"engine": {"weights": [0.5, 0.5]}}"#).is_err());
+        assert!(t.apply_overrides_json("[]").is_err());
+        assert!(t.apply_overrides_json("{bad json").is_err());
+    }
+
+    #[test]
+    fn test_env_f64_rejects_non_finite() {
+        // Test parsing helper logic directly via env var unique to this test.
+        let key = "ZHIYIN_TEST_ENV_F64_NON_FINITE";
+        std::env::set_var(key, "NaN");
+        assert_eq!(env_f64(key, 1.5), 1.5);
+        std::env::set_var(key, "inf");
+        assert_eq!(env_f64(key, 1.5), 1.5);
+        std::env::set_var(key, "-infinity");
+        assert_eq!(env_f64(key, 1.5), 1.5);
+        std::env::set_var(key, "2.25");
+        assert_eq!(env_f64(key, 1.5), 2.25);
+        std::env::remove_var(key);
     }
 }

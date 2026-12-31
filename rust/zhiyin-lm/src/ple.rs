@@ -10,11 +10,177 @@
 //! - `trim()` issues `madvise(MADV_DONTNEED)` on the 16 KiB-aligned hash table region.
 //! - Strict header/bounds validation verified by `#[cfg(kani)]` proof harnesses.
 
+use std::ffi::c_void;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const PAGE_READONLY: u32 = 0x02;
+    pub const FILE_MAP_READ: u32 = 0x0004;
+
+    extern "system" {
+        pub fn CreateFileMappingW(
+            hFile: Handle,
+            lpFileMappingAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> Handle;
+
+        pub fn MapViewOfFile(
+            hFileMappingObject: Handle,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+
+        pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+        pub fn CloseHandle(hObject: Handle) -> i32;
+    }
+}
+
+/// Cross-platform read-only file mapping (`mmap` on Unix, `MapViewOfFile` on Windows).
+pub(crate) struct ReadOnlyMmap {
+    ptr: *mut c_void,
+    len: usize,
+    page_size: usize,
+}
+
+// SAFETY: `ptr` is a read-only mapping owned exclusively by `ReadOnlyMmap` until Drop.
+unsafe impl Send for ReadOnlyMmap {}
+unsafe impl Sync for ReadOnlyMmap {}
+
+impl Drop for ReadOnlyMmap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            #[cfg(unix)]
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+            #[cfg(windows)]
+            unsafe {
+                win32::UnmapViewOfFile(self.ptr as *const c_void);
+            }
+            self.ptr = ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+impl ReadOnlyMmap {
+    #[cfg(unix)]
+    pub(crate) fn from_file(file: &File, file_len: usize) -> io::Result<Self> {
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let page_size = unsafe {
+            let ps = libc::sysconf(libc::_SC_PAGESIZE);
+            if ps > 0 { ps as usize } else { 16384 }
+        };
+        Ok(Self {
+            ptr: ptr.cast(),
+            len: file_len,
+            page_size,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_file(file: &File, file_len: usize) -> io::Result<Self> {
+        unsafe {
+            let mapping = win32::CreateFileMappingW(
+                file.as_raw_handle(),
+                ptr::null(),
+                win32::PAGE_READONLY,
+                0,
+                0,
+                ptr::null(),
+            );
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let ptr = win32::MapViewOfFile(mapping, win32::FILE_MAP_READ, 0, 0, file_len);
+            win32::CloseHandle(mapping);
+            if ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                ptr,
+                len: file_len,
+                page_size: 4096,
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub(crate) fn advise_random(&self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::madvise(self.ptr.cast(), self.len, libc::MADV_RANDOM);
+        }
+    }
+
+    pub(crate) fn advise_dontneed_range(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        if offset < self.len && len > 0 {
+            let clamped = len.min(self.len - offset);
+            unsafe {
+                let addr = (self.ptr as usize + offset) as *mut libc::c_void;
+                libc::madvise(addr, clamped, libc::MADV_DONTNEED);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+
+    pub(crate) fn advise_willneed_range(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        if offset < self.len && len > 0 {
+            let clamped = len.min(self.len - offset);
+            unsafe {
+                let addr = (self.ptr as usize + offset) as *mut libc::c_void;
+                libc::madvise(addr, clamped, libc::MADV_WILLNEED);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+}
 
 pub const ZYPLE_MAGIC: [u8; 8] = *b"ZYPLE001";
 pub const ZYPLE_VERSION: u32 = 1;
@@ -319,9 +485,7 @@ pub fn hash_3gram_bucket(t0: i64, t1: i64, t2: i64, has_gp: bool, head: usize, b
 /// Read-only `mmap` wrapper over a `ZYPLE001` file plus pre-converted small projection matrices.
 pub struct PleTable {
     header: PleHeader,
-    mmap_ptr: *mut libc::c_void,
-    mmap_len: usize,
-    page_size: usize,
+    mmap: ReadOnlyMmap,
     // Small projection matrices stored as f32 (total ~450 KB for Tone, ~1.1 MB for Motif).
     w_q: Vec<f32>, // [gate_dim, hidden_dim]
     w_k: Vec<f32>, // [gate_dim, ple_dim]
@@ -329,22 +493,6 @@ pub struct PleTable {
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     gate_scale: f32,
-}
-
-// SAFETY: `mmap_ptr` is a read-only mapping owned exclusively by `PleTable` until Drop.
-unsafe impl Send for PleTable {}
-unsafe impl Sync for PleTable {}
-
-impl Drop for PleTable {
-    fn drop(&mut self) {
-        if !self.mmap_ptr.is_null() && self.mmap_len > 0 {
-            unsafe {
-                libc::munmap(self.mmap_ptr, self.mmap_len);
-            }
-            self.mmap_ptr = ptr::null_mut();
-            self.mmap_len = 0;
-        }
-    }
 }
 
 impl PleTable {
@@ -357,36 +505,13 @@ impl PleTable {
             return Err(PleError::InvalidHeader("file smaller than header"));
         }
 
-        let mmap_ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                file_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if mmap_ptr == libc::MAP_FAILED {
-            return Err(PleError::Io(io::Error::last_os_error().to_string()));
-        }
-
+        let mmap = ReadOnlyMmap::from_file(&file, file_len)?;
         // Advise random access on the whole mapping so the OS never speculatively readaheads
         // adjacent hash buckets into resident memory.
-        unsafe {
-            libc::madvise(mmap_ptr, file_len, libc::MADV_RANDOM);
-        }
+        mmap.advise_random();
 
-        let slice = unsafe { std::slice::from_raw_parts(mmap_ptr as *const u8, file_len) };
-        let header = match PleHeader::parse_and_validate(slice, file_len) {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe {
-                    libc::munmap(mmap_ptr, file_len);
-                }
-                return Err(e);
-            }
-        };
+        let slice = mmap.as_bytes();
+        let header = PleHeader::parse_and_validate(slice, file_len)?;
 
         let gate_dim = header.gate_dim as usize;
         let hidden_dim = header.hidden_dim as usize;
@@ -422,26 +547,19 @@ impl PleTable {
         let q_norm = read_f32_vec(&mut cursor, gate_dim);
         let k_norm = read_f32_vec(&mut cursor, gate_dim);
 
-        let page_size = unsafe {
-            let ps = libc::sysconf(libc::_SC_PAGESIZE);
-            if ps > 0 { ps as usize } else { 16384 }
-        };
+        let page_size = mmap.page_size();
 
         // Release header/projection pages from page cache now that weights are in RAM.
         let proj_page_end = (header.tables_offset as usize) & !(page_size - 1);
         if proj_page_end >= page_size {
-            unsafe {
-                libc::madvise(mmap_ptr, proj_page_end, libc::MADV_DONTNEED);
-            }
+            mmap.advise_dontneed_range(0, proj_page_end);
         }
 
         let gate_scale = (gate_dim as f32).powf(-0.5);
 
         Ok(Self {
             header,
-            mmap_ptr,
-            mmap_len: file_len,
-            page_size,
+            mmap,
             w_q,
             w_k,
             w_v,
@@ -468,20 +586,17 @@ impl PleTable {
 
     #[inline]
     fn mapped_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.mmap_ptr as *const u8, self.mmap_len) }
+        self.mmap.as_bytes()
     }
 
     /// Advise the OS to drop clean resident pages for the hash tables region (`MADV_DONTNEED`).
     pub fn trim(&self) {
-        let base = self.mmap_ptr as usize;
         let tables_off = self.header.tables_offset as usize;
-        let page_mask = self.page_size - 1;
+        let page_mask = self.mmap.page_size() - 1;
         let start_off = (tables_off + page_mask) & !page_mask;
-        if start_off < self.mmap_len {
-            let len = self.mmap_len - start_off;
-            unsafe {
-                libc::madvise((base + start_off) as *mut libc::c_void, len, libc::MADV_DONTNEED);
-            }
+        if start_off < self.mmap.len() {
+            self.mmap
+                .advise_dontneed_range(start_off, self.mmap.len() - start_off);
         }
     }
 
@@ -543,9 +658,9 @@ impl PleTable {
         reqs.sort_unstable_by_key(|r| r.0);
 
         // Coalesce touched pages and issue MADV_WILLNEED for batches with multiple lookups.
-        let page_size = self.page_size;
+        let page_size = self.mmap.page_size();
         let row_stride = self.header.row_stride as usize;
-        let base_addr = self.mmap_ptr as usize;
+        let mmap_len = self.mmap.len();
         if reqs.len() > 1 {
             let mut cur_start: Option<usize> = None;
             let mut cur_end: usize = 0;
@@ -563,15 +678,9 @@ impl PleTable {
                         }
                     }
                     Some(s) => {
-                        let clamped_end = cur_end.min(self.mmap_len);
+                        let clamped_end = cur_end.min(mmap_len);
                         if clamped_end > s {
-                            unsafe {
-                                libc::madvise(
-                                    (base_addr + s) as *mut libc::c_void,
-                                    clamped_end - s,
-                                    libc::MADV_WILLNEED,
-                                );
-                            }
+                            self.mmap.advise_willneed_range(s, clamped_end - s);
                         }
                         cur_start = Some(p_start);
                         cur_end = p_end;
@@ -579,15 +688,9 @@ impl PleTable {
                 }
             }
             if let Some(s) = cur_start {
-                let clamped_end = cur_end.min(self.mmap_len);
+                let clamped_end = cur_end.min(mmap_len);
                 if clamped_end > s {
-                    unsafe {
-                        libc::madvise(
-                            (base_addr + s) as *mut libc::c_void,
-                            clamped_end - s,
-                            libc::MADV_WILLNEED,
-                        );
-                    }
+                    self.mmap.advise_willneed_range(s, clamped_end - s);
                 }
             }
         }

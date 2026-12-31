@@ -15,6 +15,7 @@ for p in (str(ROOT / "zhiyin"), str(ROOT / "ime")):
 
 import engine as eg  # noqa: E402
 from engine.mixed import (  # noqa: E402
+    _casing_options,
     cjk_runs,
     is_mixed_cjk_latin,
     join_pangu,
@@ -46,6 +47,15 @@ class TestMixedHelpers(unittest.TestCase):
         self.assertFalse(is_mixed_cjk_latin("今天天氣真好"))
         self.assertFalse(is_mixed_cjk_latin("git status"))
         self.assertEqual(cjk_runs("這段 code 有 bug"), ["這段", "有"])
+
+    def test_casing_options_alnum_with_alpha(self):
+        # Regression guard for _ALNUM_WITH_ALPHA_RE in _casing_options()
+        base = {"locked_case": False, "personal_forms": {}, "ctx_forms": {}}
+        self.assertEqual(_casing_options({**base, "raw": "m4"}), ["m4", "M4"])
+        self.assertEqual(_casing_options({**base, "raw": "q3"}), ["q3", "Q3"])
+        self.assertEqual(_casing_options({**base, "raw": "gpt4"}), ["gpt4", "Gpt4", "GPT4"])
+        self.assertEqual(_casing_options({**base, "raw": "500mg"}), ["500mg", "500MG"])
+        self.assertEqual(_casing_options({**base, "raw": "v0.4.0"}), ["v0.4.0"])
 
 
 class TestMixedEngineNoLM(unittest.TestCase):
@@ -99,14 +109,16 @@ class TestMixedEngineNoLM(unittest.TestCase):
             self.assertTrue(any(expected_en in w for w, _ in cands), f"{raw} -> {cands}")
 
     def test_universal_structural_and_non_zhuyin_symbols(self):
-        # snake_case, email, version, dotted filename
+        # snake_case, email, version, dotted filename, lowercase alnum casing options
         for raw, expected in [
             ("5k42j04 snake_case", "snake_case"),
             ("ru42l4 matt@gmail.com", "matt@gmail.com"),
             ("183 v0.4.0 2k7 llama.cpp", "v0.4.0"),
+            ("ji3m/4 k8s 1j4gj3", "k8s"),
+            ("a93 b12", "b12"),
         ]:
             cands = mixed_candidates(self.eng, raw)
-            self.assertTrue(any(expected in w for w, _ in cands), f"{raw} -> {cands}")
+            self.assertTrue(any(expected.lower() in w.lower() for w, _ in cands), f"{raw} -> {cands}")
 
     def test_open_vocabulary_non_dictionary_words(self):
         # Words not in standard English dictionaries: figma, valorant, omakase

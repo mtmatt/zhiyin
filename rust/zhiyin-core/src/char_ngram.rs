@@ -32,10 +32,14 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ffi::c_void;
 use std::fmt;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 use std::slice;
@@ -214,9 +218,40 @@ impl Layout {
     }
 }
 
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const PAGE_READONLY: u32 = 0x02;
+    pub const FILE_MAP_READ: u32 = 0x0004;
+
+    extern "system" {
+        pub fn CreateFileMappingW(
+            hFile: Handle,
+            lpFileMappingAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> Handle;
+
+        pub fn MapViewOfFile(
+            hFileMappingObject: Handle,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+
+        pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+        pub fn CloseHandle(hObject: Handle) -> i32;
+    }
+}
+
 /// A read-only mapping of a whole file.
 struct Mmap {
-    ptr: *mut libc::c_void,
+    ptr: *mut c_void,
     len: usize,
 }
 
@@ -225,9 +260,11 @@ unsafe impl Send for Mmap {}
 unsafe impl Sync for Mmap {}
 
 impl Mmap {
+    #[cfg(unix)]
     fn open(path: &Path) -> Result<Self, NgramError> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| NgramError::Invalid("file too large for address space"))?;
         // mmap refuses a length of 0.
         ensure(len >= ZYNG_HEADER_SIZE, "smaller than its header")?;
         // SAFETY: a new mapping of an open file; the result is checked.
@@ -244,25 +281,70 @@ impl Mmap {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error().into());
         }
-        Ok(Self { ptr, len })
+        Ok(Self {
+            ptr: ptr.cast(),
+            len,
+        })
     }
 
-    /// `advice` must keep the contents: MADV_RANDOM, or MADV_DONTNEED, after
-    /// which the pages of a read-only file mapping can be read again.
-    fn advise(&self, advice: libc::c_int) {
+    #[cfg(windows)]
+    fn open(path: &Path) -> Result<Self, NgramError> {
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| NgramError::Invalid("file too large for address space"))?;
+        ensure(len >= ZYNG_HEADER_SIZE, "smaller than its header")?;
+        // SAFETY: valid open file handle; handles and view are checked and closed/unmapped cleanly.
+        unsafe {
+            let mapping = win32::CreateFileMappingW(
+                file.as_raw_handle(),
+                ptr::null(),
+                win32::PAGE_READONLY,
+                0,
+                0,
+                ptr::null(),
+            );
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            let ptr = win32::MapViewOfFile(mapping, win32::FILE_MAP_READ, 0, 0, len);
+            win32::CloseHandle(mapping);
+            if ptr.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(Self { ptr, len })
+        }
+    }
+
+    fn advise_random(&self) {
+        #[cfg(unix)]
         // SAFETY: the range is this mapping. A failure costs memory or speed,
         // not correctness, so it is ignored.
         unsafe {
-            libc::madvise(self.ptr, self.len, advice);
+            libc::madvise(self.ptr.cast(), self.len, libc::MADV_RANDOM);
+        }
+    }
+
+    fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        // SAFETY: the range is this mapping. MADV_DONTNEED on a read-only
+        // file mapping allows pages to be faulted back from disk as needed.
+        unsafe {
+            libc::madvise(self.ptr.cast(), self.len, libc::MADV_DONTNEED);
         }
     }
 }
 
 impl Drop for Mmap {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: mapped by `open`, and nothing borrows it any more.
         unsafe {
-            libc::munmap(self.ptr, self.len);
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+        #[cfg(windows)]
+        // SAFETY: mapped by `open`, and nothing borrows it any more.
+        unsafe {
+            win32::UnmapViewOfFile(self.ptr as *const c_void);
         }
     }
 }
@@ -471,7 +553,7 @@ impl CharNgramTable {
         let table = Self::from_image(Image::Mapped(Mmap::open(path.as_ref())?))?;
         // Only now: the check reads the file from end to end.
         if let Image::Mapped(map) = &table.image {
-            map.advise(libc::MADV_RANDOM);
+            map.advise_random();
         }
         table.trim();
         Ok(table)
@@ -509,6 +591,12 @@ impl CharNgramTable {
             strictly_ascending(self.chars()),
             "chars not in ascending order",
         )?;
+        ensure(
+            self.chars()
+                .iter()
+                .all(|&code| char::from_u32(code).is_some()),
+            "chars contains invalid Unicode scalar value",
+        )?;
         let counted: u64 = self
             .char_counts()
             .iter()
@@ -527,6 +615,10 @@ impl CharNgramTable {
         ensure(
             starts[starts.len() - 1] as usize == nexts.len(),
             "starts does not end at n_nexts",
+        )?;
+        ensure(
+            nexts.iter().all(|&code| char::from_u32(code).is_some()),
+            "nexts contains invalid Unicode scalar value",
         )?;
         for bounds in starts.windows(2) {
             let row = nexts
@@ -547,7 +639,7 @@ impl CharNgramTable {
     /// in memory.
     pub fn trim(&self) {
         if let Image::Mapped(map) = &self.image {
-            map.advise(libc::MADV_DONTNEED);
+            map.advise_dontneed();
         }
     }
 
@@ -1745,6 +1837,22 @@ mod tests {
             (
                 "starts out of order or range",
                 Box::new(|b| set(b, layout.starts.offset + 4, &u32::MAX.to_le_bytes())),
+            ),
+            (
+                "chars contains invalid Unicode scalar value",
+                Box::new(|b| set(b, layout.chars.offset + 5 * 4, &0xD800u32.to_le_bytes())),
+            ),
+            (
+                "chars contains invalid Unicode scalar value",
+                Box::new(|b| set(b, layout.chars.offset + 5 * 4, &0x11_0000u32.to_le_bytes())),
+            ),
+            (
+                "nexts contains invalid Unicode scalar value",
+                Box::new(|b| set(b, layout.nexts.offset + 6 * 4, &0xDFFFu32.to_le_bytes())),
+            ),
+            (
+                "nexts contains invalid Unicode scalar value",
+                Box::new(|b| set(b, layout.nexts.offset + 6 * 4, &0x20_0000u32.to_le_bytes())),
             ),
         ];
         for (what, damage) in cases {
