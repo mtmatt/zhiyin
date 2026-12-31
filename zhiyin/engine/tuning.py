@@ -405,3 +405,27 @@ HOMOPHONE_POLISH_MIN_CHARS = 6
 HOMOPHONE_POLISH_POS = 5
 HOMOPHONE_POLISH_PER_POS = 3
 HOMOPHONE_POLISH_MARGIN = 0.8
+
+# ------------------------------------------------------------ v0.7.0 upgrades (ablatable)
+
+# Pillar 1: Exact Bayes BPE cross-commit token healing when context ends on a
+# CJK token that merges with the candidate into a multi-char BPE token
+# (e.g. 眼+睛 -> [眼睛], 同+時 -> [同時], 為+重 -> [為重]).
+BPE_TOKEN_HEALING = True
+
+# Pillar 2: Context-aware short English boost (allow curated English words at
+# cost 0 when context ends in space/ASCII even if Zhuyin collides, support
+# `--flag` CLI flags, and keep low-cost ASCII escape hatch).
+CONTEXT_ENGLISH_BOOST = True
+
+# Pillar 3: Surprise-gated adjacent-key typo rescue (fuzzy.py) and cross-boundary
+# initial-final reorder rescue (reorder.py, e.g. ㄗㄇㄣ -> 怎麼, ㄩㄑㄝㄕㄇㄣ -> 缺什麼).
+SURPRISE_TYPO_RESCUE = True
+SURPRISE_FUZZY_THRESHOLD = -5.8
+FUZZY_SURPRISE_PENALTY = 5.5
+
+# Pillar 5: Exact-syllable vs partial-abbreviation prior calibration on mixed
+# partial-tone inputs (ㄋㄧㄍㄞˇㄏㄠ -> 你改好 vs 年改好, ㄉㄧˋㄙㄗㄨ -> 第四組 vs 第三組).
+EXACT_SYLLABLE_PRIOR = True
+MIXED_TONE_PART_PENALTY = 1.2
+MIXED_TONE_FIRST_PENALTY = 0.7

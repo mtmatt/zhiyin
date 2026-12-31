@@ -456,12 +456,13 @@ final class ZhiyinInputController: IMKInputController {
             return true
         }
 
-        // Non-Zhuyin technical symbols (`_`, `@`, and `:` inside an active
+        // Non-Zhuyin technical symbols (`_`, and `:` inside an active
         // space-delimited Latin/numeric token) while composing stay inside the
-        // unified buffer for mixed code-switching (`snake_case`, `matt@gmail.com`,
-        // `https://...`), without stealing full-width `：` after pure Chinese.
+        // unified buffer for mixed code-switching (`snake_case`, `https://...`),
+        // without stealing full-width `：` after pure Chinese OR hijacking
+        // `shiftDigits` (`!`, `@`, `#`, `$` = Shift+1..4 candidate picks).
         if composing, chars.count == 1, symbols.count < maxSymbols,
-           chars == "_" || chars == "@" || (chars == ":" && rawKeys.contains(" ")) {
+           chars == "_" || (chars == ":" && rawKeys.contains(" ")) {
             symbols.insert(chars, at: cursor)
             rawKeys.insert(chars, at: cursor)
             cursor += 1

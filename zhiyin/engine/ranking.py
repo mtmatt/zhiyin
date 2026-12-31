@@ -786,8 +786,27 @@ class Ranking:
         if not spellings:
             return ranked
         cw = tuning.COMMIT_WEIGHT
-        for v, lp in zip(spellings, self.scores.commit_logps(spellings)):
+        cjk_spellings = (
+            [v for v in spellings if v and "\u3400" <= v[-1] <= "\u9fff"]
+            if getattr(tuning, "CONTEXT_ENGLISH_BOOST", False)
+            else spellings
+        )
+        if not cjk_spellings:
+            return ranked
+        cjk_lps = self.scores.commit_logps(cjk_spellings)
+        for v, lp in zip(cjk_spellings, cjk_lps):
             self._commit_bonus[v] = cw * lp
+        if len(cjk_spellings) < len(spellings):
+            # ASCII/English candidates were never followed by <|commit|> in
+            # training (-20 nats); give them the batch's median CJK commit lp
+            # so <|commit|> stays neutral between Chinese and English.
+            sorted_lps = sorted(cjk_lps)
+            med_lp = sorted_lps[len(sorted_lps) // 2]
+            cjk_set = set(cjk_spellings)
+            for v in spellings:
+                if v not in cjk_set:
+                    self._commit_bonus[v] = cw * med_lp
+                    self.scores._commit[v] = med_lp
         try:
             keys = {w: self.key(w, bounds=False) for w in head}
             return sorted(head, key=keys.__getitem__, reverse=True) + rest

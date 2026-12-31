@@ -230,7 +230,56 @@ def _cross_boundary_tone_swaps(symbols, lexicon, limit=3):
     return out
 
 
-def reorder_variants(symbols, lexicon, limit=4):
+def _cross_boundary_final_swaps(symbols, lexicon, limit=3):
+    """Catch a final that slipped past the next syllable's initial when the
+    user typed an abbreviated trailing syllable (e.g. ㄗㄇㄣ -> ㄗㄣㄇ 怎麼,
+    ㄩㄑㄝㄕㄇㄣ -> ㄑㄩㄝㄕㄣㄇ 缺什麼).
+
+    Strictly gated to `(prev_init_or_med, initial, final)` patterns where
+    moving `final` left completes a valid toneless syllable in `plain_syls`.
+    """
+    n = len(symbols)
+    if n < 3 or not all(s in KEY_OF for s in symbols):
+        return []
+    toned_syls, plain_syls, prefixes = _syllable_tables(lexicon)
+    cats = [category(s) for s in symbols]
+    valid = lexicon.syllable_subseqs
+    out = []
+    seen = set()
+    for i in range(1, n - 1):
+        if cats[i] == 0 and cats[i + 1] == 2 and cats[i - 1] in (0, 1):
+            # Check that pulling symbols[i+1] left forms a valid plain syllable
+            cand_syl = symbols[i - 1] + symbols[i + 1]
+            cand_syl2 = (symbols[i - 2] + cand_syl) if (i >= 2 and cats[i - 2] == 0 and cats[i - 1] == 1) else ""
+            if cand_syl not in plain_syls and cand_syl2 not in plain_syls:
+                continue
+            swapped = symbols[:i] + [symbols[i + 1], symbols[i]] + symbols[i + 2 :]
+            # First try canonicalizing any remaining intra-syllable reorder
+            # (e.g. ㄩㄑㄝㄕㄣㄇ -> ㄑㄩㄝ ㄕㄣ ㄇ).
+            canon_hits = canonicalize_syllables(swapped, lexicon, limit=2)
+            for groups, reord, invs, rmask in canon_hits:
+                if groups not in seen:
+                    seen.add(groups)
+                    out.append((groups, reord + 1, invs + 1, rmask))
+                    if len(out) >= limit:
+                        return out
+            # Otherwise segment `swapped` directly with valid syllable subseqs.
+            for groups, split_cost in segmentations(swapped, limit=8, valid_groups=valid):
+                if split_cost > 0 or groups in seen:
+                    continue
+                if all(
+                    (g in toned_syls) if has_tone(g) else (g in plain_syls or len(g) == 1)
+                    for g in groups
+                ):
+                    seen.add(groups)
+                    out.append((groups, 1, 1, (False,) * len(groups)))
+                    break
+            if len(out) >= limit:
+                break
+    return out
+
+
+def reorder_variants(symbols, lexicon, limit=4, include_final_swaps=False):
     """Top canonical Zhuyin syllable reorderings for `symbols`."""
     variants = canonicalize_syllables(symbols, lexicon, limit=limit)
     seen = {g for g, *_ in variants}
@@ -240,6 +289,18 @@ def reorder_variants(symbols, lexicon, limit=4):
             variants.append(item)
             if len(variants) >= limit:
                 break
+    if include_final_swaps and getattr(tuning, "SURPRISE_TYPO_RESCUE", False):
+        # Strictly gated to high-surprise or cost>0 rescues (never called from
+        # candidates._add_swapped) so fluent / no_ctx inputs pay 0 ms overhead.
+        extra = sorted(_cross_boundary_final_swaps(symbols, lexicon, limit=4), key=lambda x: (len(x[0]), x[1], x[2]))
+        added = 0
+        for item in extra:
+            if item[0] not in seen:
+                seen.add(item[0])
+                variants.append(item)
+                added += 1
+                if added >= 2:
+                    break
     return variants
 
 
@@ -353,18 +414,23 @@ def rescue(engine, symbols, ranked, costs):
     lexicon = engine.lexicon
     first_cost = costs.get(first, 1)
     if (
-        (first_cost == 0 and first in lexicon.readings and lexicon.occ.get(first, 0) >= tuning.SWAP_RESCUE_GATE_OCC)
-        or engine.personal.uni.get(first, 0) > 0
+        engine.personal.uni.get(first, 0) > 0
         or first in engine.copied.active()
         or (first.isascii() and any(ch.isalpha() for ch in first))
     ):
         return ranked, False
 
-    # Fast early-exit BEFORE reorder_variants() + extra LM pass: if `first` is
-    # already a fluent cost-0 multi-character Chinese sentence (avg LM logp >
-    # -4.2 nats/char), every key is cleanly explained and no reordered phrase
-    # should hijack it or waste a 20-40 ms GPU pass on every keystroke.
     known_first = engine.scores.exact.get(first)
+    common_lex = first_cost == 0 and first in lexicon.readings and lexicon.occ.get(first, 0) >= tuning.SWAP_RESCUE_GATE_OCC
+    high_surprise = (
+        getattr(tuning, "SURPRISE_TYPO_RESCUE", False)
+        and bool(engine.context.strip())
+        and known_first is not None
+        and len(first) >= 2
+        and (known_first / len(first)) < getattr(tuning, "SURPRISE_FUZZY_THRESHOLD", -5.8)
+    )
+    if common_lex and not high_surprise:
+        return ranked, False
     first_is_cjk = bool(first) and all(cs.is_cjk(ch) for ch in first)
     if (
         first_cost == 0
@@ -375,18 +441,26 @@ def rescue(engine, symbols, ranked, costs):
     ):
         return ranked, False
 
-    variants = reorder_variants(symbols, lexicon)
+    variants = reorder_variants(
+        symbols, lexicon, include_final_swaps=(high_surprise or first_cost > 0)
+    )
     if not variants:
         return ranked, False
 
-    # Gather candidate -> (best variant_typed, best groups) across variants.
+    # Gather candidate -> (best variant_typed, best groups) across variants,
+    # budgeting multi-syllable variants so later distinct parses aren't starved
+    # while letting single-syllable variants fill their full homophone pool.
     cand_info = {}
+    multi_cap = max(4, tuning.SWAP_RESCUE_MAX_CANDS // max(1, len(variants)))
     for groups, reord, _, rmask in variants:
         variant_typed = "".join(groups)
+        per_var = tuning.SWAP_RESCUE_MAX_CANDS if len(groups) == 1 else multi_cap
+        added_v = 0
         for word in _candidates_for_groups(engine, groups, rmask=rmask):
             if word not in cand_info:
                 cand_info[word] = (variant_typed, groups, reord)
-            if len(cand_info) >= tuning.SWAP_RESCUE_MAX_CANDS:
+                added_v += 1
+            if added_v >= per_var or len(cand_info) >= tuning.SWAP_RESCUE_MAX_CANDS:
                 break
         if len(cand_info) >= tuning.SWAP_RESCUE_MAX_CANDS:
             break
@@ -431,7 +505,7 @@ def rescue(engine, symbols, ranked, costs):
     # - Cost>=1 fallback that IS a lexicon word (e.g. 其 on ㄧㄐˉ, 研究 on ㄧㄢㄐˋ):
     #   must beat its reading-prior-adjusted score by 1.5 nats.
     if first_cost == 0:
-        margin = tuning.SWAP_RESCUE_PENALTY
+        margin = getattr(tuning, "FUZZY_SURPRISE_PENALTY", 5.5) if common_lex else tuning.SWAP_RESCUE_PENALTY
     elif first in lexicon.readings:
         margin = 1.5
     else:

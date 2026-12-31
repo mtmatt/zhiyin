@@ -5,6 +5,7 @@ import InputMethodKit
 final class EngineClient {
     static let shared = EngineClient()
     private(set) var sent = [[String: Any]]()
+    var mockCandidates = ["我"]
     func send(_ object: [String: Any]) { sent.append(object) }
     func startServerIfNeeded() {}
     private var generation = 0
@@ -14,7 +15,7 @@ final class EngineClient {
     }
     func request(_ object: [String: Any], generation: Int, completion: ([String: Any]?) -> Void) {
         send(object)
-        completion(["candidates": ["我"]])
+        completion(["candidates": mockCandidates])
     }
     func waitOrRequestSync(_ object: [String: Any], generation: Int) -> [String: Any]? {
         fatalError("The test client answers immediately")
@@ -267,4 +268,18 @@ for first in primaryMarks {
     precondition(choices.first?.text == first && choices.count <= 9)
     precondition(choices.allSatisfy { !$0.name.isEmpty && $0.name != $0.text })
 }
+// Shift+1..4 (!/@/#/$) must always pick candidates 1..4 during composition
+// (never insert `@` into the composing Zhuyin buffer).
+EngineClient.shared.mockCandidates = ["疊", "跌", "蝶", "碟"]
+for (key, code, want) in [("!", UInt16(18), "疊"), ("@", UInt16(19), "跌"), ("#", UInt16(20), "蝶"), ("$", UInt16(21), "碟")] {
+    document.text = ""
+    press("2", code: 19)
+    press("u", code: 32)
+    press(",", code: 43)
+    expect("", marked: "ㄉㄧㄝ")
+    press(key, code: code, flags: .shift)
+    expect(want)
+}
+EngineClient.shared.mockCandidates = ["我"]
+
 print("OK")

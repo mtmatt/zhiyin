@@ -104,6 +104,9 @@ class Tokenizer:
     def encode(self, text, add_special_tokens=True):
         return self._tok.encode(text, add_special_tokens=add_special_tokens).ids
 
+    def decode(self, ids):
+        return self._tok.decode(ids, skip_special_tokens=False)
+
     def convert_ids_to_tokens(self, token_id):
         return self._tok.id_to_token(token_id)
 
@@ -195,6 +198,18 @@ class ContextLM:
         self._space_tok_ids = self._find_space_tok_ids()
         self._ple = self._load_ple_layer0(model_id)
         self._ctx_tail = []  # last up to 2 context token IDs for Layer-0 PLE tree lookup
+        self.tail_healing = False  # enabled by LmScores when tuning.BPE_TOKEN_HEALING is True
+        self._prev_last_lp_np = None
+        self._prev_ctx_tail = []
+        self._prev_prefix_lp = {}
+        self._last_tok_id = None
+        self._last_tok_text = ""
+        self._tail_logz = 0.0
+        self._tail_unmerged_shift = 0.0
+        self._tail_ready_for = None  # (last_tok_id, id(_prev_last_lp_np), _pending_space)
+        self._cjk_prefix_map = None
+        self._cjk_id_to_text = None
+        self._heal_cache = {}
         self._init_tree_kernel()
 
     def _load_ple_layer0(self, model_id):
@@ -378,6 +393,84 @@ class ContextLM:
         """Tokenize candidate `phrase`, prepending the pending trailing space if active."""
         return self.encode(" " + phrase) if self._pending_space else self.encode(phrase)
 
+    def _ensure_cjk_prefix_map(self):
+        """Lazily map every CJK vocab token that is a strict prefix of at least
+        one longer CJK vocab token to the sorted array of all vocab token IDs
+        starting with it (including itself). Built once (~30 ms)."""
+        if self._cjk_prefix_map is not None:
+            return
+        vocab_size = len(self.tokenizer.get_vocab())
+        id_to_text = {}
+        by_prefix = {}
+        for tid in range(vocab_size):
+            s = self.tokenizer.decode([tid])
+            if s and all(0x4E00 <= ord(c) <= 0x9FFF for c in s):
+                id_to_text[tid] = s
+                if len(s) >= 2:
+                    for k in range(1, len(s)):
+                        by_prefix.setdefault(s[:k], []).append(tid)
+        text_to_id = {s: tid for tid, s in id_to_text.items()}
+        np = self.np
+        prefix_map = {}
+        for p, tids in by_prefix.items():
+            pid = text_to_id.get(p)
+            if pid is not None:
+                prefix_map[p] = np.array(sorted(set(tids + [pid])), dtype=np.int32)
+        self._cjk_id_to_text = id_to_text
+        self._cjk_prefix_map = prefix_map
+
+    def tail_heal_active(self):
+        """True when exact Bayes BPE cross-commit token healing is active for
+        the current context tail."""
+        if (
+            not self.tail_healing
+            or self._pending_space
+            or self._last_tok_id is None
+            or self._prev_last_lp_np is None
+            or self._off < 2
+            or self._tree_fn is None
+            or self._k_buf is None
+        ):
+            return False
+        state = (self._last_tok_id, id(self._prev_last_lp_np), self._pending_space)
+        if self._tail_ready_for != state:
+            self._ensure_cjk_prefix_map()
+            self._tail_ready_for = state
+            self._heal_cache.clear()
+            self._prev_prefix_lp.clear()
+            text = self._cjk_id_to_text.get(self._last_tok_id, "")
+            ids = self._cjk_prefix_map.get(text) if text else None
+            if ids is None:
+                self._last_tok_text = ""
+                self._tail_logz = 0.0
+                self._tail_unmerged_shift = 0.0
+            else:
+                lp_prev = self._prev_last_lp_np
+                if int(ids[-1]) >= len(lp_prev):
+                    ids = ids[ids < len(lp_prev)]
+                vals = lp_prev[ids].astype(self.np.float64)
+                m = float(vals.max())
+                logz = m + math.log(float(self.np.exp(vals - m).sum()))
+                self._last_tok_text = text
+                self._tail_logz = logz
+                self._tail_unmerged_shift = float(lp_prev[self._last_tok_id]) - logz
+        return bool(self._last_tok_text)
+
+    def _healed_cand(self, phrase):
+        """(is_merged, token_ids) for `phrase` when tail_heal_active() is True.
+        If `self._last_tok_text + phrase` merges across the boundary into a
+        different leading token, returns `(True, merged_ids)`; otherwise
+        `(False, encode_cand(phrase))`."""
+        entry = self._heal_cache.get(phrase)
+        if entry is None:
+            merged = self.encode(self._last_tok_text + phrase) if phrase else []
+            if merged and merged[0] != self._last_tok_id:
+                entry = (True, merged)
+            else:
+                entry = (False, self.encode_cand(phrase))
+            self._heal_cache[phrase] = entry
+        return entry
+
     def _init_tree_kernel(self):
         """Compile a single-pass batch=1 tree-attention kernel if the model
         uses standard Qwen/Llama-style layers with non-traditional RoPE."""
@@ -466,6 +559,7 @@ class ContextLM:
 
     def clear_prefix_cache(self):
         self._prefix_lp.clear()
+        self._prev_prefix_lp.clear()
 
     def _sync_ctx_buffers(self):
         """Expose fixed-capacity KV views (128, 256, ...) so mx.compile never
@@ -494,7 +588,14 @@ class ContextLM:
 
         self.cache = make_prompt_cache(self.model)
         self._prefix_lp.clear()
+        self._prev_prefix_lp.clear()
+        self._heal_cache.clear()
         self._ctx_tail = []
+        self._prev_last_lp_np = None
+        self._prev_ctx_tail = []
+        self._last_tok_id = None
+        self._last_tok_text = ""
+        self._tail_ready_for = None
         can_heal = len(self._space_tok_ids) > 0
         if can_heal and text and text.endswith(" ") and len(text) >= 2 and _healable_prev(text[-2]):
             self._pending_space = True
@@ -540,6 +641,11 @@ class ContextLM:
 
     def _feed_ids(self, ids):
         self._prefix_lp.clear()
+        self._prev_prefix_lp.clear()
+        self._heal_cache.clear()
+        self._tail_ready_for = None
+        prev_lp_before = self._last_lp_np
+        prev_tail_before = list(self._ctx_tail)
         if self._ple is not None:
             np = self.np
             n = len(ids)
@@ -557,13 +663,20 @@ class ContextLM:
         else:
             h = self.model.model(self.mx.array([ids]), cache=self.cache)
         lp = self._log_softmax(self._head(h[0, -1]))
+        lp_prev = self._log_softmax(self._head(h[0, -2])) if len(ids) >= 2 else None
+        self._prev_ctx_tail = (prev_tail_before + list(ids[:-1]))[-2:] if len(ids) >= 2 else prev_tail_before
         self._sync_ctx_buffers()
+        to_eval = [lp]
+        if lp_prev is not None:
+            to_eval.append(lp_prev)
         if self._k_buf is not None:
-            self.mx.eval(lp, *self._k_buf, *self._v_buf)
-        else:
-            self.mx.eval(lp)
+            to_eval.extend(self._k_buf)
+            to_eval.extend(self._v_buf)
+        self.mx.eval(*to_eval)
         self.last_logprobs = lp
         self._last_lp_np = self.np.array(lp, copy=False)
+        self._prev_last_lp_np = self.np.array(lp_prev, copy=False) if lp_prev is not None else prev_lp_before
+        self._last_tok_id = int(ids[-1])
         self._update_space_logz()
 
     def warmup_tree(self, buckets=(8, 16, 32)):
@@ -608,12 +721,14 @@ class ContextLM:
             out.append(kc)
         return out
 
-    def _eval_prefixes(self, prefixes):
+    def _eval_prefixes(self, prefixes, *, use_prev=False):
         """Run one compiled batch=1 tree-attention pass for every prefix in
-        `prefixes` not yet cached in `_prefix_lp` (plus any required ancestors).
+        `prefixes` not yet cached in `_prefix_lp` (or `_prev_prefix_lp` when
+        `use_prev=True` for BPE cross-commit token healing).
         Returns the number of trie nodes evaluated on GPU."""
+        pfx_cache = self._prev_prefix_lp if use_prev else self._prefix_lp
         # A prefix may outlive an ancestor in the cache; scoring reads both.
-        missing = [p for p in prefixes if any(p[:d] not in self._prefix_lp for d in range(1, len(p) + 1))]
+        missing = [p for p in prefixes if any(p[:d] not in pfx_cache for d in range(1, len(p) + 1))]
         if not missing:
             return 0
         nodes = []
@@ -626,7 +741,7 @@ class ContextLM:
                     nodes.append(anc)
         M = len(nodes)
         M_pad = next((b for b in self._TREE_BUCKETS if b >= M), ((M + 31) // 32) * 32)
-        off = self._off
+        off = (self._off - 1) if use_prev else self._off
         cap = self._k_cap
         np = self.np
         mx = self.mx
@@ -656,7 +771,7 @@ class ContextLM:
             t2 = np.zeros(M_pad, dtype=np.int64)
             has_p = np.zeros(M_pad, dtype=bool)
             has_gp = np.zeros(M_pad, dtype=bool)
-            tail = self._ctx_tail
+            tail = self._prev_ctx_tail if use_prev else self._ctx_tail
             lt = len(tail)
             for i, p in enumerate(nodes):
                 lp_len = len(p)
@@ -688,17 +803,17 @@ class ContextLM:
         # Keep cache bounded without ever evicting nodes needed by this call:
         # the new ones and every requested prefix with its ancestors, cached
         # or not.
-        overflow = len(self._prefix_lp) + M - self._MAX_PREFIX_CACHE
+        overflow = len(pfx_cache) + M - self._MAX_PREFIX_CACHE
         if overflow > 0:
             keep = set(nodes) | {p[:d] for p in prefixes for d in range(1, len(p) + 1)}
-            for k in list(self._prefix_lp):
+            for k in list(pfx_cache):
                 if overflow <= 0:
                     break
                 if k not in keep:
-                    del self._prefix_lp[k]
+                    del pfx_cache[k]
                     overflow -= 1
         for i, p in enumerate(nodes):
-            self._prefix_lp[p] = lp_np[i]
+            pfx_cache[p] = lp_np[i]
         return M
 
     def precompute_tokens(self, token_ids):
@@ -728,9 +843,18 @@ class ContextLM:
         lp0 = self._last_lp_np
         if lp0 is None or self._tree_fn is None:
             return None, False
-        s = self.encode_cand(phrase)
-        sc = float(lp0[s[0]]) - self._space_logz
-        pfx = self._prefix_lp
+        if self.tail_heal_active():
+            merged, s = self._healed_cand(phrase)
+            if merged:
+                sc = float(self._prev_last_lp_np[s[0]]) - self._tail_logz
+                pfx = self._prev_prefix_lp
+            else:
+                sc = float(lp0[s[0]]) - self._space_logz + self._tail_unmerged_shift
+                pfx = self._prefix_lp
+        else:
+            s = self.encode_cand(phrase)
+            sc = float(lp0[s[0]]) - self._space_logz
+            pfx = self._prefix_lp
         exact = True
         for d in range(1, len(s)):
             dist = pfx.get(tuple(s[:d]))
@@ -746,17 +870,29 @@ class ContextLM:
                 exact = False
         return sc, exact
 
-    def score_cached(self, phrases, commit_weight=0.0):
+    def score_cached(self, phrases, commit_weight=0.0, heal=False):
         """Exact log P(phrase | context) for phrases whose prefixes are already
-        in `_prefix_lp` (pure CPU lookup, zero GPU work)."""
+        in `_prefix_lp` (or `_prev_prefix_lp` when `heal=True`; pure CPU lookup,
+        zero GPU work)."""
         lp0 = self._last_lp_np
-        pfx = self._prefix_lp
+        pfx_cur = self._prefix_lp
         logz = self._space_logz
         cid = self.commit_token_id if commit_weight else None
+        use_heal = heal and self.tail_heal_active()
         out = []
         for phrase in phrases:
-            s = self.encode_cand(phrase)
-            sc = float(lp0[s[0]]) - logz
+            if use_heal:
+                merged, s = self._healed_cand(phrase)
+                if merged:
+                    sc = float(self._prev_last_lp_np[s[0]]) - self._tail_logz
+                    pfx = self._prev_prefix_lp
+                else:
+                    sc = float(lp0[s[0]]) - logz + self._tail_unmerged_shift
+                    pfx = pfx_cur
+            else:
+                s = self.encode_cand(phrase)
+                sc = float(lp0[s[0]]) - logz
+                pfx = pfx_cur
             for d in range(1, len(s)):
                 sc += float(pfx[tuple(s[:d])][s[d]])
             if cid is not None:
@@ -831,9 +967,25 @@ class ContextLM:
         cw = commit_weight if (commit_weight and self.commit_token_id is not None) else 0.0
         if self._tree_fn is None or self._k_buf is None:
             return self._score_tree_fallback(phrases)
+        extra = 1 if cw else 0
+        if self.tail_heal_active():
+            needed_cur, seen_cur = [], set()
+            needed_prev, seen_prev = [], set()
+            for phrase in phrases:
+                merged, s = self._healed_cand(phrase)
+                target_list, target_seen = (needed_prev, seen_prev) if merged else (needed_cur, seen_cur)
+                for d in range(1, len(s) + extra):
+                    p = tuple(s[:d])
+                    if p not in target_seen:
+                        target_seen.add(p)
+                        target_list.append(p)
+            if needed_cur:
+                self._eval_prefixes(needed_cur)
+            if needed_prev:
+                self._eval_prefixes(needed_prev, use_prev=True)
+            return self.score_cached(phrases, commit_weight=cw, heal=True)
         needed = []
         seen = set()
-        extra = 1 if cw else 0
         for phrase in phrases:
             s = self.encode_cand(phrase)
             for d in range(1, len(s) + extra):
@@ -852,6 +1004,21 @@ class ContextLM:
         exact for a one-token phrase and an upper bound of score() for longer
         ones, since each further token only lowers it.
         """
+        if self.tail_heal_active():
+            lp0 = self._last_lp_np
+            lp_prev = self._prev_last_lp_np
+            logz = self._space_logz
+            t_logz = self._tail_logz
+            t_shift = self._tail_unmerged_shift
+            firsts, lens = [], []
+            for p in phrases:
+                merged, s = self._healed_cand(p)
+                if merged:
+                    firsts.append(float(lp_prev[s[0]]) - t_logz)
+                else:
+                    firsts.append(float(lp0[s[0]]) - logz + t_shift)
+                lens.append(len(s))
+            return firsts, lens
         seqs = [self.encode_cand(p) for p in phrases]
         if self._last_lp_np is not None:
             firsts = self._last_lp_np[[s[0] for s in seqs]].tolist()

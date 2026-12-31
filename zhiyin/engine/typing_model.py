@@ -150,9 +150,19 @@ class TypingModel:
 
     def prior_logp(self, word, typed):
         """READING_PRIOR_WEIGHT · the reading prior of the readings the keys
-        `typed` spell for the word; 0 when no reading spells them."""
+        `typed` spell for the word; 0 when no reading spells them. Under
+        EXACT_SYLLABLE_PRIOR, also penalize partial/first-only abbreviations
+        when mixed partial-tone keys match exact syllables."""
         alignment = self.alignment(word, typed)
-        return 0.0 if alignment is None else tuning.READING_PRIOR_WEIGHT * alignment.prior
+        if alignment is None:
+            return 0.0
+        sc = tuning.READING_PRIOR_WEIGHT * alignment.prior
+        if getattr(tuning, "EXACT_SYLLABLE_PRIOR", False):
+            if alignment.part:
+                sc -= getattr(tuning, "MIXED_TONE_PART_PENALTY", 1.2) * alignment.part
+            if alignment.first_only:
+                sc -= getattr(tuning, "MIXED_TONE_FIRST_PENALTY", 0.7) * alignment.first_only
+        return sc
 
     def alignment(self, word, typed):
         """The Alignment of the keys `typed` that P(keys | word) takes, or

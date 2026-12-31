@@ -31,10 +31,15 @@ class LmScores:
         w = tuning.COMMIT_WEIGHT
         return w if (w and getattr(self.lm, "commit_token_id", None) is not None) else 0.0
 
+    def _sync_tail_healing(self):
+        if hasattr(self.lm, "tail_healing"):
+            self.lm.tail_healing = bool(tuning.BPE_TOKEN_HEALING)
+
     def look_up(self, words):
         """Give each word a score or a bound, without a pass: the first
         token's log-probability is exact for a word of one token (unless
         COMMIT_WEIGHT scores <|commit|> after it), a bound for the rest."""
+        self._sync_tail_healing()
         t = time.perf_counter()
         cw = self._commit_weight()
         new = [w for w in words if w not in self.exact and w not in self.bounds]
@@ -71,6 +76,7 @@ class LmScores:
 
     def of(self, words):
         """{word: log P(word | context)}, not remembered; one pass at most."""
+        self._sync_tail_healing()
         t = time.perf_counter()
         cw = self._commit_weight()
         scores = dict(zip(words, self.lm.score_tree(words, cw) if cw else self.lm.score_tree(words))) if words else {}
@@ -79,17 +85,28 @@ class LmScores:
 
     def first_logp(self, word):
         """The log-probability of the word's first token."""
+        self._sync_tail_healing()
+        if getattr(self.lm, "tail_heal_active", lambda: False)():
+            return self.lm.first_token([word])[0][0]
         return float(self.lm._last_lp_np[self.lm.encode_cand(word)[0]]) - self.lm._space_logz
 
     # ------------------------------------------------------------ what a pass costs
 
     def prefixes(self, word):
         """The token prefixes a pass must evaluate to score `word`."""
+        self._sync_tail_healing()
+        if getattr(self.lm, "tail_heal_active", lambda: False)():
+            merged, ids = self.lm._healed_cand(word)
+            end = len(ids) + (1 if self._commit_weight() else 0)
+            tag = "prev" if merged else "cur"
+            return {(tag, tuple(ids[:d])) for d in range(1, end)}
         ids = self.lm.encode_cand(word)
         end = len(ids) + (1 if self._commit_weight() else 0)
         return {tuple(ids[:d]) for d in range(1, end)}
 
     def evaluated(self, prefix):
+        if isinstance(prefix, tuple) and len(prefix) == 2 and prefix[0] in ("prev", "cur"):
+            return prefix[1] in (self.lm._prev_prefix_lp if prefix[0] == "prev" else self.lm._prefix_lp)
         return prefix in self.lm._prefix_lp
 
     def fit(self, words, budget):
@@ -113,16 +130,34 @@ class LmScores:
         is never tried. Without a tree pass (no context fed yet: rare), the
         LM's score of each word with `right`, tokenized together, less the
         word's alone, which costs two passes."""
+        self._sync_tail_healing()
         t = time.perf_counter()
         lm = self.lm
         new = [w for w in dict.fromkeys(words) if (w, right) not in self._right]
         if new and lm.has_tree_kernel():
             tail = lm.encode(right)
-            ids = {w: lm.encode_cand(w) + tail for w in new}
-            steps = {w: range(len(s) - len(tail), len(s)) for w, s in ids.items()}
-            lm._eval_prefixes(list(dict.fromkeys(tuple(ids[w][:d]) for w in new for d in steps[w])))
-            for w, s in ids.items():
-                self._right[w, right] = sum(float(lm._prefix_lp[tuple(s[:d])][s[d]]) for d in steps[w])
+            heal = getattr(lm, "tail_heal_active", lambda: False)()
+            if heal:
+                cur_ids, prev_ids = {}, {}
+                for w in new:
+                    merged, base_ids = lm._healed_cand(w)
+                    (prev_ids if merged else cur_ids)[w] = base_ids + tail
+                if cur_ids:
+                    cur_steps = {w: range(len(s) - len(tail), len(s)) for w, s in cur_ids.items()}
+                    lm._eval_prefixes(list(dict.fromkeys(tuple(cur_ids[w][:d]) for w in cur_ids for d in cur_steps[w])))
+                    for w, s in cur_ids.items():
+                        self._right[w, right] = sum(float(lm._prefix_lp[tuple(s[:d])][s[d]]) for d in cur_steps[w])
+                if prev_ids:
+                    prev_steps = {w: range(len(s) - len(tail), len(s)) for w, s in prev_ids.items()}
+                    lm._eval_prefixes(list(dict.fromkeys(tuple(prev_ids[w][:d]) for w in prev_ids for d in prev_steps[w])), use_prev=True)
+                    for w, s in prev_ids.items():
+                        self._right[w, right] = sum(float(lm._prev_prefix_lp[tuple(s[:d])][s[d]]) for d in prev_steps[w])
+            else:
+                ids = {w: lm.encode_cand(w) + tail for w in new}
+                steps = {w: range(len(s) - len(tail), len(s)) for w, s in ids.items()}
+                lm._eval_prefixes(list(dict.fromkeys(tuple(ids[w][:d]) for w in new for d in steps[w])))
+                for w, s in ids.items():
+                    self._right[w, right] = sum(float(lm._prefix_lp[tuple(s[:d])][s[d]]) for d in steps[w])
         elif new:
             both = lm.score_tree([w + right for w in new])
             for w, logp, word_logp in zip(new, both, lm.score_tree(new)):
@@ -136,16 +171,34 @@ class LmScores:
         cid = getattr(self.lm, "commit_token_id", None)
         if cid is None:
             return [0.0 for _ in words]
+        self._sync_tail_healing()
         t = time.perf_counter()
         lm = self.lm
         new = [w for w in dict.fromkeys(words) if w not in self._commit]
         if new and lm.has_tree_kernel():
-            ids = {w: tuple(lm.encode_cand(w)) for w in new}
-            seqs = [seq for seq in dict.fromkeys(ids.values()) if seq]
-            if seqs:
-                lm._eval_prefixes(seqs)
-            for w, seq in ids.items():
-                self._commit[w] = float(lm._prefix_lp[seq][cid]) if seq else float(lm._last_lp_np[cid])
+            heal = getattr(lm, "tail_heal_active", lambda: False)()
+            if heal:
+                cur_ids, prev_ids = {}, {}
+                for w in new:
+                    merged, s = lm._healed_cand(w)
+                    (prev_ids if merged else cur_ids)[w] = tuple(s)
+                cur_seqs = [seq for seq in dict.fromkeys(cur_ids.values()) if seq]
+                if cur_seqs:
+                    lm._eval_prefixes(cur_seqs)
+                prev_seqs = [seq for seq in dict.fromkeys(prev_ids.values()) if seq]
+                if prev_seqs:
+                    lm._eval_prefixes(prev_seqs, use_prev=True)
+                for w, seq in cur_ids.items():
+                    self._commit[w] = float(lm._prefix_lp[seq][cid]) if seq else float(lm._last_lp_np[cid])
+                for w, seq in prev_ids.items():
+                    self._commit[w] = float(lm._prev_prefix_lp[seq][cid]) if seq else float(lm._prev_last_lp_np[cid])
+            else:
+                ids = {w: tuple(lm.encode_cand(w)) for w in new}
+                seqs = [seq for seq in dict.fromkeys(ids.values()) if seq]
+                if seqs:
+                    lm._eval_prefixes(seqs)
+                for w, seq in ids.items():
+                    self._commit[w] = float(lm._prefix_lp[seq][cid]) if seq else float(lm._last_lp_np[cid])
         elif new:
             for w, total, raw in zip(new, lm.score_tree(new, 1.0), lm.score_tree(new)):
                 self._commit[w] = total - raw

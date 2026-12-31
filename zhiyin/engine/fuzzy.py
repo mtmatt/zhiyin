@@ -2,6 +2,7 @@
 finds them far likelier than anything the keys spell."""
 
 from . import tuning
+from .joining import join_by_frequency
 from .zhuyin import INITIALS, KEY_OF, category, segmentations
 
 _KEY_ROWS = ("1234567890-", "qwertyuiop", "asdfghjkl;", "zxcvbnm,./")
@@ -34,13 +35,13 @@ NEIGHBORS = _neighbors()
 def rescue(engine, symbols, ranked, costs=None):
     """`ranked`, with the words one key away in front that beat its first by
     FUZZY_PENALTY nats of LM score. Nothing to rescue when the first is a
-    common lexicon word, a fluent cost-0 multi-char sentence, one the user
+    common lexicon word (unless high-surprise in context under
+    SURPRISE_TYPO_RESCUE), a fluent cost-0 multi-char sentence, one the user
     committed before, or a copied one."""
     first = ranked[0]
     lexicon = engine.lexicon
     if (
         len(symbols) > 24
-        or (first in lexicon.readings and lexicon.occ.get(first, 0) >= tuning.FUZZY_GATE_OCC)
         or engine.personal.uni.get(first, 0) > 0
         or first in engine.copied.active()
         or (first.isascii() and any(ch.isalpha() for ch in first))
@@ -55,21 +56,34 @@ def rescue(engine, symbols, ranked, costs=None):
         and (known / len(first)) > -4.2
     ):
         return ranked
-    words = _words_near(engine, symbols, exclude=ranked[:4])
+    common_lex = first in lexicon.readings and lexicon.occ.get(first, 0) >= tuning.FUZZY_GATE_OCC
+    high_surprise = (
+        getattr(tuning, "SURPRISE_TYPO_RESCUE", False)
+        and bool(engine.context.strip())
+        and known is not None
+        and len(first) >= 2
+        and (known / len(first)) < getattr(tuning, "SURPRISE_FUZZY_THRESHOLD", -5.8)
+    )
+    if common_lex and not high_surprise:
+        return ranked
+    words = _words_near(engine, symbols, exclude=ranked[:4], allow_joins=high_surprise)
     if not words:
         return ranked
     logps = engine.scores.of(words if known is not None else words + [first])
     to_beat = logps[first] if known is None else known
-    rescued = sorted((w for w in words if logps[w] - tuning.FUZZY_PENALTY > to_beat), key=lambda w: -logps[w])
+    penalty = getattr(tuning, "FUZZY_SURPRISE_PENALTY", 5.5) if (common_lex or high_surprise) else tuning.FUZZY_PENALTY
+    rescued = sorted((w for w in words if logps[w] - penalty > to_beat), key=lambda w: -logps[w])
     return rescued + [w for w in ranked if w not in rescued]
 
 
-def _words_near(engine, symbols, exclude):
-    """Up to FUZZY_MAX_CANDS lexicon words of 2+ characters that some variant
-    of the symbols types in order, the most used first."""
+def _words_near(engine, symbols, exclude, allow_joins=False):
+    """Up to FUZZY_MAX_CANDS lexicon words (and short 2-word joins when
+    `allow_joins` is True) of 2+ characters that some variant of the symbols
+    types in order, the most used first."""
     lexicon, uni = engine.lexicon, engine.personal.uni
     valid = lexicon.syllable_subseqs
     counts = {}
+    can_join = allow_joins and len(symbols) <= 8
     for variant in _variants(symbols):
         for groups, split_cost in segmentations(variant, limit=16, valid_groups=valid):
             if split_cost > 0 or len(groups) < 2:
@@ -79,7 +93,16 @@ def _words_near(engine, symbols, exclude):
                     continue
                 corpus, own = lexicon.occ.get(word, 0), uni.get(word, 0)
                 if corpus >= tuning.FUZZY_MIN_OCC or own > 0:
-                    counts[word] = corpus + own * tuning.FUZZY_PERSONAL_WEIGHT
+                    counts[word] = max(counts.get(word, 0), corpus + own * tuning.FUZZY_PERSONAL_WEIGHT)
+            if can_join and len(groups) <= 4:
+                added_j = 0
+                for text, _, quality in join_by_frequency(lexicon, groups):
+                    if quality or text in exclude or text in counts:
+                        continue
+                    counts[text] = max(counts.get(text, 0), tuning.FUZZY_MIN_OCC)
+                    added_j += 1
+                    if added_j >= 2:
+                        break
     return sorted(counts, key=lambda w: -counts[w])[:tuning.FUZZY_MAX_CANDS]
 
 

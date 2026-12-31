@@ -569,10 +569,15 @@ def match_english_string(engine, symbols, splits, has_lexicon_word: bool) -> lis
                 return []
         return _format_english_candidates(raw, engine)
 
-    # 2) Leading filesystem path: /opt/zhiyin or ./install.sh
+    # 2) Leading filesystem path (/opt/zhiyin, ./install.sh) or long CLI flag (--cask, --help)
     if raw.startswith("/") or raw.startswith("./"):
         body = raw[1:] if raw.startswith("/") else raw[2:]
         if len(body) >= 1 and re.fullmatch(r"[a-z][a-z0-9._/-]*", body):
+            return [(raw, -1.0)]
+        return []
+    if getattr(tuning, "CONTEXT_ENGLISH_BOOST", False) and raw.startswith("--"):
+        # `--` is `ㄦㄦ` in Dachen (never valid Chinese); allow `--flag` CLI tokens.
+        if len(raw) >= 4 and re.fullmatch(r"--[a-z][a-z0-9-]*", raw):
             return [(raw, -1.0)]
         return []
 

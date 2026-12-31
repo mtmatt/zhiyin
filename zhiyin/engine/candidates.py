@@ -5,7 +5,7 @@ import math
 from char_ngram import toneless
 
 from . import tuning
-from .english import is_known_english_word, match_english_string
+from .english import PHRASE_BASE_WORDS, is_known_english_word, match_english_string
 from .joining import JoinJob, join_by_frequency
 from .mixed import mixed_candidates, symbols_to_raw_keys
 from .reorder import reorder_variants
@@ -280,12 +280,20 @@ class CandidateSearch:
         if term:
             self.costs[term] = -1 if len(letters) >= 3 else 0
         elif (
-            tuning.ENGLISH_FALLBACK and not spelled_word
+            tuning.ENGLISH_FALLBACK
             and len(letters) >= 3 and letters.isalpha()
-            and is_known_english_word(letters, self.engine.english_dict)
             and letters not in self.costs
         ):
-            self.costs[letters] = 0
+            ctx = self.engine.context
+            ctx_en = bool(ctx) and (ctx[-1] in " /(-[=" or ("A" <= ctx[-1] <= "Z") or ("a" <= ctx[-1] <= "z"))
+            if not spelled_word and is_known_english_word(letters, self.engine.english_dict):
+                self.costs[letters] = 0
+            elif getattr(tuning, "CONTEXT_ENGLISH_BOOST", False) and letters in PHRASE_BASE_WORDS:
+                # Pillar 2: When left context signals English (trailing space / ASCII)
+                # or on 4+ letter keys that have no whole-syllable Chinese parse,
+                # allow curated English words to compete at cost 0 (LM decides).
+                if ctx_en or (len(letters) >= 4 and self.abbreviated):
+                    self.costs[letters] = 0
 
     def _add_copied(self):
         for word, cost in self.engine.copied.matches(self.splits).items():
