@@ -109,12 +109,15 @@ pub fn load_parts(
     Ok(build_parts(Arc::new(table), lexicon, tuning))
 }
 
-/// `log Σ exp(x)` over `xs`, without overflow.
+/// `log Σ exp(x)` over `xs`, without overflow; -∞ of none.
 pub fn logsumexp(xs: &[f64]) -> f64 {
     let m = xs
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, |a, b| if b > a { b } else { a });
+    if !m.is_finite() {
+        return m; // ∞ - ∞ below would be NaN
+    }
     let sum: f64 = xs.iter().map(|&x| (x - m).exp()).sum();
     m + sum.ln()
 }
@@ -158,11 +161,21 @@ impl NgramFusion {
         self.has_context
     }
 
+    /// Forget the scores. `aggressive`: also what is remembered for typed keys, and
+    /// give back the memory of it all and of the table's file.
     pub fn trim(&mut self, aggressive: bool) {
-        self.logps.clear();
-        self.right_logps.clear();
         if aggressive {
+            self.logps = HashMap::new();
+            self.right_logps = HashMap::new();
+            self.lattice.trim();
+            if let Some(lattice) = self.prefix_lattice.as_mut() {
+                lattice.trim();
+            }
+            self.typing.trim();
             self.ngram.trim();
+        } else {
+            self.logps.clear();
+            self.right_logps.clear();
         }
     }
 
@@ -347,6 +360,9 @@ impl NgramFusion {
             return adjust_map;
         }
         let shift = logsumexp(&known_lps) - logsumexp(&known_adj);
+        if !shift.is_finite() {
+            return adjust_map; // all known are impossible: there is no scale to keep
+        }
         for (_, v) in adjust_map.iter_mut() {
             *v += shift;
         }
@@ -423,6 +439,11 @@ mod tests {
     fn test_logsumexp_and_variant_groups_and_context() {
         let lse = logsumexp(&[-1000.0, -1000.0]);
         assert!((lse - (-1000.0 + 2.0f64.ln())).abs() < 1e-12);
+        let (inf, never) = (f64::INFINITY, f64::NEG_INFINITY);
+        assert_eq!(logsumexp(&[]), never);
+        assert_eq!(logsumexp(&[never, never]), never);
+        assert_eq!(logsumexp(&[never, -2.0]), -2.0);
+        assert_eq!(logsumexp(&[inf, -2.0]), inf);
 
         let chars = ['裡' as u32, '里' as u32, '面' as u32];
         let mut sorted: Vec<(u32, u32)> = vec![

@@ -3,11 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
-use zhiyin_lm::backend::{BackendConfig, BackendMode, LlamaBackend, LmBackend, DEFAULT_MAX_SEQ};
+use zhiyin_lm::backend::{BackendConfig, BackendMode, LlamaBackend, LmBackend};
 use zhiyin_lm::context_lm::NativeContextLM;
 use zhiyin_lm::tokenizer::BpeTokenizer;
 
 use super::EngineError;
+
+/// A prefix cache of up to so many is an iOS keyboard's, which has no memory for the
+/// usual context and batches either.
+const LOW_MEMORY_PREFIX_CACHE: usize = 64;
 
 /// Where the model runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,15 +68,21 @@ fn check_file(path: &Path) -> Result<(), EngineError> {
     }
 }
 
+fn backend_config(options: &LmOptions, mode: BackendMode) -> BackendConfig {
+    let mut config = BackendConfig::new(&options.gguf, mode);
+    config.ple_path = options.ple.clone();
+    if let Some(threads) = options.threads {
+        config.n_threads = threads;
+    }
+    if (1..=LOW_MEMORY_PREFIX_CACHE).contains(&options.max_prefix_cache) {
+        config.use_low_memory();
+    }
+    config
+}
+
 fn open_backend(options: &LmOptions) -> Result<LlamaBackend, EngineError> {
-    let open = |mode| {
-        let mut config = BackendConfig::new(&options.gguf, mode);
-        config.ple_path = options.ple.clone();
-        if let Some(threads) = options.threads {
-            config.n_threads = threads;
-        }
-        LlamaBackend::open(config).map_err(EngineError::Model)
-    };
+    let open =
+        |mode| LlamaBackend::open(backend_config(options, mode)).map_err(EngineError::Model);
     match options.device {
         LmDevice::Cpu => open(BackendMode::Cpu),
         LmDevice::Metal => open(BackendMode::Metal),
@@ -91,8 +101,35 @@ fn warm_up(lm: &mut NativeContextLM) -> Result<(), String> {
     };
     let mut tokens: Vec<u32> = (0..logps.len() as u32).collect();
     tokens.sort_by(|&a, &b| logps[b as usize].total_cmp(&logps[a as usize]));
-    tokens.truncate((DEFAULT_MAX_SEQ - 1).min(lm.max_prefix_cache));
+    tokens.truncate(lm.backend.tree_limit().min(lm.max_prefix_cache));
     lm.precompute_tokens(&tokens)?;
     lm.clear_prefix_cache();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_prefix_cache_asks_for_little_memory() {
+        let sizes = |max_prefix_cache| {
+            let options = LmOptions {
+                gguf: PathBuf::new(),
+                ple: None,
+                tokenizer: PathBuf::new(),
+                device: LmDevice::Cpu,
+                threads: None,
+                max_prefix_cache,
+            };
+            let config = backend_config(&options, BackendMode::Cpu);
+            (config.n_ctx, config.max_seq, config.n_batch)
+        };
+        for small in [1, 64] {
+            assert_eq!(sizes(small), (256, 17, 17));
+        }
+        for usual in [0, 65, 128, 512] {
+            assert_eq!(sizes(usual), (2048, 65, 65));
+        }
+    }
 }

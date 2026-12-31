@@ -143,10 +143,8 @@ impl Engine {
         };
         let cut = request.get("cut").and_then(Value::as_bool);
         let deleted = request.get("deleted").and_then(Value::as_i64);
-        // As the text sent last, it is no news, whatever was deleted before it.
-        let deleted = deleted.filter(|_| self.last_sent.as_deref() != Some(before));
         self.observe_context(before, cut);
-        self.set_context(before, text(request, "after"), deleted);
+        self.follow_context(before, text(request, "after"), deleted);
     }
 
     fn answer_rank(&mut self, request: &Request) -> Value {

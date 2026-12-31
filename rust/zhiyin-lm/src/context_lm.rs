@@ -113,6 +113,16 @@ fn logsumexp_subset(lp: &[f32], ids: &[u32]) -> Option<f64> {
     Some(max_v + sum.ln())
 }
 
+/// The end of a context's tokens if they are more than `room`: rare characters and
+/// emoji take several each. Then a quarter of the room stays free, for the text
+/// that follows.
+fn end_that_fits(tokens: &[u32], room: usize) -> &[u32] {
+    if tokens.len() <= room {
+        return tokens;
+    }
+    &tokens[tokens.len() - (room - room / 4)..]
+}
+
 /// The distributions after token prefixes. The oldest go first, as from
 /// Python's dict: which are evaluated again, and in which batch, moves the
 /// scores' last bits, so a random order would rank differently from run to run.
@@ -244,10 +254,23 @@ impl NativeContextLM {
         self.prev_prefix_lp.clear();
     }
 
+    /// `Aggressive` also gives back the memory of the caches, and the tables for
+    /// healing, which are made again after the next change of the context.
     pub fn trim(&mut self, level: TrimLevel) {
-        self.prefix_lp.clear();
-        self.prev_prefix_lp.clear();
-        self.heal_cache.clear();
+        match level {
+            TrimLevel::Light => {
+                self.prefix_lp.clear();
+                self.prev_prefix_lp.clear();
+                self.heal_cache.clear();
+            }
+            TrimLevel::Aggressive => {
+                self.prefix_lp = PrefixCache::default();
+                self.prev_prefix_lp = PrefixCache::default();
+                self.heal_cache = HashMap::new();
+                self.cjk_id_to_text = None;
+                self.cjk_prefix_map = None;
+            }
+        }
         self.backend.trim(level);
     }
 
@@ -305,7 +328,9 @@ impl NativeContextLM {
         {
             ids.push(eos);
         }
-        ids.extend_from_slice(&self.tokenizer.encode(body));
+        let body = self.tokenizer.encode(body);
+        let room = self.backend.context_limit().saturating_sub(ids.len());
+        ids.extend_from_slice(end_that_fits(&body, room));
         self.backend.reset(&ids)?;
         self.update_space_logz();
         Ok(())
@@ -804,6 +829,15 @@ impl NativeContextLM {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_too_long_keeps_its_end() {
+        let tokens: Vec<u32> = (0..300).collect();
+        assert_eq!(end_that_fits(&tokens, 300), tokens);
+        assert_eq!(end_that_fits(&tokens, 240), &tokens[120..]);
+        assert_eq!(end_that_fits(&tokens, 1), [299]);
+        assert!(end_that_fits(&tokens, 0).is_empty());
+    }
 
     #[test]
     fn the_oldest_prefixes_go_first() {

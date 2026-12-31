@@ -491,6 +491,11 @@ impl TypingModel {
         &self.toned_prior
     }
 
+    /// Forget the alignments, and give back their memory.
+    pub fn trim(&mut self) {
+        self.alignments = HashMap::new();
+    }
+
     pub fn cached_alignments_len(&self) -> usize {
         self.alignments.len()
     }

@@ -95,6 +95,20 @@ fn a_panic_of_the_lm_leaves_candidates_and_a_degraded_engine() {
     assert_eq!(rank(handle.eng, "ㄇㄊ", None), (ZY_OK, by_frequency, true));
 }
 
+#[test]
+fn a_panic_outside_the_engine_marks_the_last_ranking() {
+    let handle = create("c_panic_outside");
+    let (keys, mut result) = (c("ㄇㄊ"), ptr::null());
+    unsafe {
+        zy_engine_rank(handle.eng, keys.as_ptr(), ptr::null(), &mut result);
+        assert!(!(*result).degraded);
+        let status = with_engine(handle.eng, |_| panic!("not caught by the engine"));
+        assert_eq!(status, ZY_ERR_DEGRADED);
+        assert!((*result).degraded && zy_engine_is_degraded(handle.eng));
+        assert_eq!(text(*(*result).candidates), "明天");
+    }
+}
+
 /// An LM that panics from now on.
 fn attach_panicking_lm(handle: &Handle) {
     let watch = Watch::default();
@@ -295,6 +309,33 @@ fn functions_and_requests_share_the_context() {
         let state = (*handle.eng).engine.state();
         assert_eq!(state["counts"]["english"], json!({"rust": {"Rust": 1}}));
         assert_eq!(state["context"], "用 Rust 寫");
+    }
+}
+
+/// Deleting keys are news once: with the same text again, they say nothing.
+#[test]
+fn deleted_counts_alike_in_functions_and_requests() {
+    let (before, word) = (c("我們"), c("明天"));
+    let by_function = |eng, deleted| unsafe {
+        zy_engine_set_context(eng, before.as_ptr(), ptr::null(), deleted, -1);
+    };
+    let by_request = |eng, deleted: i32| {
+        let json = json!({"op": "rank", "context": "我們", "deleted": deleted});
+        assert_eq!(request(eng, &json.to_string()).0, ZY_OK);
+    };
+    let ways: [(&str, &dyn Fn(*mut ZyEngine, i32)); 2] =
+        [("function", &by_function), ("request", &by_request)];
+    for (way, tell) in ways {
+        for (told, context) in [(&[0, 2][..], "我們明天"), (&[2], "我們")] {
+            let handle = create(&format!("c_deleted_{way}_{}", told.len()));
+            tell(handle.eng, -1);
+            unsafe { zy_engine_commit(handle.eng, word.as_ptr(), ptr::null()) };
+            for &deleted in told {
+                tell(handle.eng, deleted);
+            }
+            let state = unsafe { (*handle.eng).engine.state() };
+            assert_eq!(state["context"], context, "{way} {told:?}");
+        }
     }
 }
 

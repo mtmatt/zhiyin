@@ -143,6 +143,7 @@ build_target() {
 
   local -a build_targets=(llama ggml ggml-base ggml-cpu)
   local -a expected_libs=(libllama.a libggml.a libggml-base.a libggml-cpu.a)
+  local -a build_info=()
 
   case "$target" in
     macos-metal)
@@ -151,7 +152,13 @@ build_target() {
         -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
         -DGGML_METAL=ON
         -DGGML_METAL_EMBED_LIBRARY=ON
+        # ggml's registry would start Metal in every process that loads a model,
+        # even on the CPU: ~70 MiB, and ~12 s of shaders until macOS has them
+        # cached. Without this define it leaves Metal out, and zhiyin-lm
+        # registers it when it is asked for.
+        -DCMAKE_CXX_FLAGS=-UGGML_USE_METAL
       )
+      build_info+=("metal_registration=on-demand")
       build_targets+=(ggml-metal)
       expected_libs+=(libggml-metal.a)
       ;;
@@ -237,6 +244,8 @@ build_target() {
     echo "commit=$LLAMA_COMMIT"
     echo "repo=$LLAMA_REPO"
     echo "libs=${expected_libs[*]}"
+    # (bash 3.2 calls an empty array unbound.)
+    [ "${#build_info[@]}" -eq 0 ] || printf '%s\n' "${build_info[@]}"
   } > "$odir/BUILD_INFO.txt"
 
   echo "[llama-static] Installed static archives into $odir:"

@@ -942,6 +942,17 @@ impl Lexicon {
         self.matches_version
     }
 
+    /// Give back the memory of what is remembered for typed groups and of the mapped
+    /// pages; both come back as they are used.
+    pub fn trim(&mut self) {
+        *self.memos_mut() = Memos {
+            raw: GroupMemo::new(),
+            scored: GroupMemo::new(),
+        };
+        self.lent_readings = LentReadings::default();
+        self.image.trim();
+    }
+
     /// The personal counts of `words` changed (`None`: any may have).
     pub fn counts_changed(&mut self, words: Option<&[&str]>) {
         self.lent_readings.limit(LENT_LIMIT);

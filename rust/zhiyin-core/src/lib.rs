@@ -36,6 +36,8 @@ mod test_support;
 pub mod tuning;
 pub mod typing_model;
 pub mod v03_ranker;
+#[cfg(windows)]
+mod win32;
 pub mod zhuyin;
 
 use std::ffi::CStr;

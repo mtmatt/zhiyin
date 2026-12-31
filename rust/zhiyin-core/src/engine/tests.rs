@@ -7,6 +7,7 @@ use std::rc::Rc;
 use zhiyin_lm::backend::EvalBase;
 
 use super::*;
+use crate::char_ngram::CharNgramParts;
 use crate::lexicon::zylx;
 use crate::test_support::small::{small_data, FakeLm, TempFolder};
 
@@ -604,6 +605,38 @@ fn an_unloaded_lm_is_no_failure() {
     engine.precompute_after_context();
     engine.precompute_for_symbol('ㄇ');
     engine.precompute_for_candidates(&["明天"]);
+}
+
+/// The table is given once, but what ranks with it goes with each LM.
+#[test]
+fn the_ngram_ranks_with_the_next_lm_too() {
+    let (mut engine, _folder) = engine("engine_ngram_again");
+    let mut chars: Vec<(u32, u32)> =
+        ("明天我們".chars().zip(1..)).map(|(ch, count)| (u32::from(ch), count)).collect();
+    chars.sort_unstable();
+    let (chars, char_counts): (Vec<u32>, Vec<u32>) = chars.into_iter().unzip();
+    let table = CharNgramTable::from_parts(&CharNgramParts {
+        chars: &chars,
+        char_counts: &char_counts,
+        histories: &[],
+        starts: &[0],
+        nexts: &[],
+        next_counts: &[],
+        backoff: 0.4,
+        unseen_count: 0.5,
+    });
+    engine.attach_ngram(Arc::new(table.unwrap()));
+    engine.attach_lm(Watch::default().lm()).unwrap();
+    engine.set_context("我們", None, None);
+    let ranked = rank(&mut engine, "ㄇㄊ");
+
+    engine.trim_hard();
+    assert_eq!(rank(&mut engine, "ㄇㄊ"), ranked);
+    engine.unload_lm();
+    assert!(engine.fusion.is_none() && engine.polish_tables == PolishCharTables::default());
+    engine.attach_lm(Watch::default().lm()).unwrap();
+    assert_eq!(engine.fusion.as_ref().unwrap().left(), "我們");
+    assert_eq!(rank(&mut engine, "ㄇㄊ"), ranked);
 }
 
 // ---------------------------------------------------------------- copied and shown text

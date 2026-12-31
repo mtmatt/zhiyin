@@ -48,6 +48,7 @@ fn find_apple_clang_rt_dir() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(kani)");
+    println!("cargo::rustc-check-cfg=cfg(static_metal)");
     println!("cargo:rerun-if-env-changed=ZHIYIN_LLAMA_STATIC_DIR");
     println!("cargo:rerun-if-env-changed=ZHIYIN_LLAMA_METAL");
 
@@ -119,6 +120,17 @@ fn main() {
         if use_metal {
             if let Some(ref p) = metal_archive {
                 println!("cargo:rerun-if-changed={}", p.display());
+            }
+            println!("cargo::rustc-cfg=static_metal");
+            let build_info = lib_dir.join("BUILD_INFO.txt");
+            println!("cargo:rerun-if-changed={}", build_info.display());
+            let build_info = std::fs::read_to_string(build_info).unwrap_or_default();
+            if !build_info.contains("metal_registration=on-demand") {
+                println!(
+                    "cargo:warning=the archives in {} start Metal even for models on the CPU \
+                     (about 70 MiB, and 12 s the first time); build them again: tools/build_llama_static.sh macos-metal",
+                    lib_dir.display()
+                );
             }
         }
 

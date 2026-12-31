@@ -21,6 +21,9 @@ pub type LlamaSeqId = i32;
 pub const LLAMA_LOAD_MODE_AUTO: c_int = -1;
 pub const LLAMA_LOAD_MODE_MMAP: c_int = 1;
 
+/// `enum ggml_backend_dev_type` in `ggml-backend.h`.
+pub const GGML_BACKEND_DEVICE_TYPE_CPU: c_int = 0;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LlamaModelParams {
@@ -125,6 +128,29 @@ extern "C" {
     fn llama_batch_free(batch: LlamaBatch);
     fn llama_decode(ctx: *mut c_void, batch: LlamaBatch) -> c_int;
     fn llama_get_logits_ith(ctx: *mut c_void, i: c_int) -> *mut c_float;
+    fn ggml_backend_dev_by_type(type_: c_int) -> *mut c_void;
+}
+
+#[cfg(static_metal)]
+extern "C" {
+    fn ggml_backend_metal_reg() -> *mut c_void;
+    fn ggml_backend_register(reg: *mut c_void);
+}
+
+/// Have ggml know the GPU, before the first model on it is loaded.
+///
+/// Our archives (`tools/build_llama_static.sh`) leave Metal out of ggml's registry,
+/// which would otherwise start it, and compile its shaders, for a model on the CPU
+/// too. Any other `libllama` has registered what it has by itself.
+///
+/// No other thread may be using the registry meanwhile, as by loading a model.
+pub fn register_metal() {
+    #[cfg(static_metal)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: ggml's own functions; registering a backend again does nothing.
+        ONCE.call_once(|| unsafe { ggml_backend_register(ggml_backend_metal_reg()) });
+    }
 }
 
 /// Resolved function table for `libllama` (either static or dynamically loaded).
@@ -152,6 +178,9 @@ pub struct LlamaApi {
     pub llama_batch_free: unsafe extern "C" fn(LlamaBatch),
     pub llama_decode: unsafe extern "C" fn(*mut c_void, LlamaBatch) -> c_int,
     pub llama_get_logits_ith: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_float,
+    /// `None` where only `libggml` exports it and the handle of `libllama` does not
+    /// reach it (Windows).
+    pub ggml_backend_dev_by_type: Option<unsafe extern "C" fn(c_int) -> *mut c_void>,
 }
 
 unsafe impl Send for LlamaApi {}
@@ -182,6 +211,7 @@ impl LlamaApi {
             llama_batch_free,
             llama_decode,
             llama_get_logits_ith,
+            ggml_backend_dev_by_type: Some(ggml_backend_dev_by_type),
         })
     }
 }
@@ -301,6 +331,7 @@ impl LlamaApi {
                 llama_batch_free: sym(handle, b"llama_batch_free\0")?,
                 llama_decode: sym(handle, b"llama_decode\0")?,
                 llama_get_logits_ith: sym(handle, b"llama_get_logits_ith\0")?,
+                ggml_backend_dev_by_type: sym(handle, b"ggml_backend_dev_by_type\0").ok(),
             })
         }
     }

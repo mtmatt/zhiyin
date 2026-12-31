@@ -43,6 +43,7 @@ use crate::v03_ranker::V03Ranker;
 use crate::zhuyin::strip_trailing_space_delimiter;
 
 mod lm;
+mod memory;
 mod options;
 pub mod panics;
 mod requests;
@@ -163,6 +164,8 @@ pub struct Engine {
     custom_used: HashMap<String, CustomWord>,
 
     lm: Option<LmState>,
+    /// The n-gram's file, mapped: `fusion` is made from it again for the next LM.
+    ngram: Option<Arc<CharNgramTable>>,
     /// In use only with an LM, whose scores it adjusts.
     fusion: Option<NgramFusion>,
     /// Made with the first LM: nothing else reads them.
@@ -288,6 +291,7 @@ impl Engine {
             packs,
             custom_used: HashMap::new(),
             lm: None,
+            ngram: None,
             fusion: None,
             polish_tables: PolishCharTables::default(),
             last: LastSearch::default(),
@@ -324,6 +328,9 @@ impl Engine {
         if self.polish_tables == PolishCharTables::default() {
             self.polish_tables = warmup_polish_tables(&self.lexicon);
         }
+        if self.fusion.is_none() {
+            self.make_fusion();
+        }
         self.lm = Some(LmState {
             lm,
             scores: LmScores::new(),
@@ -350,10 +357,18 @@ impl Engine {
         if !self.ngram_fusion {
             return;
         }
-        let parts = build_parts(table, &self.lexicon, &self.tuning);
-        let mut fusion = NgramFusion::new(parts, &self.lexicon);
-        fusion.set_context(&self.session.context);
-        self.fusion = Some(fusion);
+        self.ngram = Some(table);
+        self.make_fusion();
+    }
+
+    /// What ranks with the n-gram, if there is one.
+    fn make_fusion(&mut self) {
+        self.fusion = self.ngram.clone().map(|table| {
+            let parts = build_parts(table, &self.lexicon, &self.tuning);
+            let mut fusion = NgramFusion::new(parts, &self.lexicon);
+            fusion.set_context(&self.session.context);
+            fusion
+        });
     }
 
     // ------------------------------------------------------------ failures
@@ -611,23 +626,31 @@ impl Engine {
         }
     }
 
-    /// Also give back the memory of the models' files; they are read again as
-    /// they are used.
+    /// Also give back the memory of it, and of everything else that is made or read
+    /// again as it is used: the caches, and the files of the lexicon and the models.
     pub fn trim_hard(&mut self) {
         self.forget_scores();
         self.lexicon.counts_changed(None);
-        if let Some(state) = &mut self.lm {
-            state.lm.trim(TrimLevel::Aggressive);
-        }
+        self.lexicon.trim();
         if let Some(fusion) = &mut self.fusion {
             fusion.trim(true);
         }
+        if let Some(state) = &mut self.lm {
+            state.joiner.trim();
+            state.scores.shrink();
+            state.precomputer = Precomputer::with_tuning(&self.tuning);
+            state.lm.trim(TrimLevel::Aggressive);
+        }
+        memory::return_freed_pages();
     }
 
-    /// Free the LM, and rank without it until another is attached. No failure:
-    /// the engine is not degraded. The n-gram stays for the next LM.
+    /// Free the LM and what is of use only with one, and rank without it until another
+    /// is attached. No failure: the engine is not degraded. The n-gram's file stays
+    /// mapped for the next LM.
     pub fn unload_lm(&mut self) {
         self.lm = None;
+        self.fusion = None;
+        self.polish_tables = PolishCharTables::default();
         self.trim_hard();
     }
 
@@ -770,6 +793,18 @@ impl Engine {
             self.write_log(json!({"event": "taken_back", "words": taken_back}));
         }
         taken_back
+    }
+
+    /// [`set_context`](Self::set_context) for a front end that sends the text with each
+    /// key: the text sent last is no news, whatever was deleted before it.
+    pub fn follow_context(
+        &mut self,
+        before: &str,
+        after: Option<&str>,
+        deleted: Option<i64>,
+    ) -> Vec<String> {
+        let deleted = deleted.filter(|_| self.last_sent.as_deref() != Some(before));
+        self.set_context(before, after, deleted)
     }
 
     /// Append `entry` and the time to the typing log, if there is one.

@@ -45,6 +45,8 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
+#[cfg(windows)]
+use crate::win32;
 use crate::zhuyin::is_tone;
 
 /// Characters per n-gram: the table holds strings up to this long.
@@ -215,37 +217,6 @@ impl Layout {
             next_counts,
             total_size: end,
         }
-    }
-}
-
-#[cfg(windows)]
-mod win32 {
-    use std::ffi::c_void;
-
-    pub type Handle = *mut c_void;
-    pub const PAGE_READONLY: u32 = 0x02;
-    pub const FILE_MAP_READ: u32 = 0x0004;
-
-    extern "system" {
-        pub fn CreateFileMappingW(
-            hFile: Handle,
-            lpFileMappingAttributes: *const c_void,
-            flProtect: u32,
-            dwMaximumSizeHigh: u32,
-            dwMaximumSizeLow: u32,
-            lpName: *const u16,
-        ) -> Handle;
-
-        pub fn MapViewOfFile(
-            hFileMappingObject: Handle,
-            dwDesiredAccess: u32,
-            dwFileOffsetHigh: u32,
-            dwFileOffsetLow: u32,
-            dwNumberOfBytesToMap: usize,
-        ) -> *mut c_void;
-
-        pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
-        pub fn CloseHandle(hObject: Handle) -> i32;
     }
 }
 
@@ -1169,6 +1140,11 @@ impl Lattice {
         self.beams.clear();
     }
 
+    /// Forget the beams, and give back their memory.
+    fn trim(&mut self) {
+        self.beams = HashMap::new();
+    }
+
     fn history_after(&self, text: &str) -> History {
         History::end_of(&self.left, text)
     }
@@ -1354,6 +1330,11 @@ impl SyllableLattice {
         self.lattice.set_left(left);
     }
 
+    /// Give back the memory of what is remembered for typed keys.
+    pub fn trim(&mut self) {
+        self.lattice.trim();
+    }
+
     /// The best k texts for the toneless symbols `typed`, best first; none
     /// when no text reads them.
     pub fn nbest(&mut self, typed: &str, k: usize) -> Vec<ScoredText> {
@@ -1478,6 +1459,11 @@ impl PrefixLattice {
     /// Read texts as following `left`.
     pub fn set_left(&mut self, left: &str) {
         self.lattice.set_left(left);
+    }
+
+    /// Give back the memory of what is remembered for typed keys.
+    pub fn trim(&mut self) {
+        self.lattice.trim();
     }
 
     /// The best k texts for the toneless symbols `typed`, best first; none

@@ -148,6 +148,14 @@ impl LmScores {
         lm.clear_prefix_cache();
     }
 
+    /// Give back the memory that is not in use.
+    pub fn shrink(&mut self) {
+        self.exact.shrink_to_fit();
+        self.bounds.shrink_to_fit();
+        self.right.shrink_to_fit();
+        self.commit.shrink_to_fit();
+    }
+
     #[inline]
     fn commit_weight(lm: &dyn ContextLm, tuning: &Tuning) -> f64 {
         if tuning.commit_top > 0 {

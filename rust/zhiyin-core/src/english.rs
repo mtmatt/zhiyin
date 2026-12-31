@@ -147,7 +147,7 @@ static I_FOLLOWERS: &[&str] = &[
 /// What `SHORT_TECH_TOKENS` adds to [`SHORT_PHRASE_WORDS`]; see [`is_short_tech_token`].
 #[rustfmt::skip]
 static EXTRA_TECH_TOKENS: &[&str] = &[
-    "ci", "cc", "cs", "db", "ec", "eg", "go", "h", "id", "ie", "io", "ip", "js", "kt", "kv", "ln",
+    "cc", "ci", "cs", "db", "ec", "eg", "go", "h", "id", "ie", "io", "ip", "js", "kt", "kv", "ln",
     "md", "ml", "os", "pi", "pr", "py", "rb", "re", "rg", "rs", "s3", "sh", "ts", "ui", "vi", "vm",
     "xz",
 ];
@@ -190,34 +190,97 @@ const PRE_SPACE_CONTRACTIONS: &[(&str, &str)] = &[
 /// Words after which a final `i` reads as "I".
 const I_LEADS: &[&str] = &["and", "but", "or", "so", "think", "guess", "hope", "know"];
 
-/// An immutable set of words, sorted in one buffer: a system word list of
-/// 200k+ words takes about 3 MB, and prefixes are looked up as fast as words.
+/// Sorted words without duplicates.
+type WordList = &'static [&'static str];
+
+/// An immutable set of words: lists built into the program, searched where they are
+/// (an iOS keyboard has no memory for a copy), and any others. Prefixes are looked up
+/// as fast as words.
 pub struct WordSet {
+    built_in: &'static [WordList],
+    others: SortedWords,
+}
+
+impl WordSet {
+    pub fn new<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::with_others(&[], words)
+    }
+
+    const fn built_in(lists: &'static [WordList]) -> Self {
+        Self {
+            built_in: lists,
+            others: SortedWords::EMPTY,
+        }
+    }
+
+    /// `lists`, and those of `words` that are not in them.
+    fn with_others<'a>(
+        lists: &'static [WordList],
+        words: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut set = Self::built_in(lists);
+        let others = words.into_iter().filter(|word| !set.contains(word));
+        set.others = SortedWords::new(others.collect());
+        set
+    }
+
+    /// Every word once, sorted.
+    #[cfg(test)]
+    fn sorted(&self) -> Vec<&str> {
+        let others = (0..self.others.len()).map(|i| self.others.word(i));
+        let built_in = self.built_in.iter().copied().flatten().copied();
+        let mut words: Vec<&str> = built_in.chain(others).collect();
+        words.sort_unstable();
+        words.dedup();
+        words
+    }
+
+    pub fn contains(&self, word: &str) -> bool {
+        let mut lists = self.built_in.iter();
+        lists.any(|list| list.binary_search(&word).is_ok())
+            || self.others.at_or_after(word) == Some(word)
+    }
+
+    /// Whether some word starts with `prefix`.
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        let first_in = |list: &WordList| {
+            let place = list.partition_point(|&word| word < prefix);
+            list.get(place).copied()
+        };
+        let mut firsts = self.built_in.iter().filter_map(first_in);
+        firsts.any(|word| word.starts_with(prefix))
+            || (self.others.at_or_after(prefix)).is_some_and(|word| word.starts_with(prefix))
+    }
+}
+
+/// Words end to end in one buffer: the 200k+ of a system word list take about 3 MB,
+/// a fifth of what a `HashSet` of them would.
+struct SortedWords {
     text: String,
     /// Where each word ends in `text`.
     ends: Vec<u32>,
 }
 
-impl WordSet {
-    pub fn new<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut sorted: Vec<&str> = words.into_iter().collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut text = String::with_capacity(sorted.iter().map(|w| w.len()).sum());
-        let mut ends = Vec::with_capacity(sorted.len());
-        for word in sorted {
+impl SortedWords {
+    const EMPTY: Self = Self {
+        text: String::new(),
+        ends: Vec::new(),
+    };
+
+    fn new(mut words: Vec<&str>) -> Self {
+        words.sort_unstable();
+        words.dedup();
+        let mut text = String::with_capacity(words.iter().map(|w| w.len()).sum());
+        let mut ends = Vec::with_capacity(words.len());
+        for word in words {
             text.push_str(word);
             ends.push(u32::try_from(text.len()).expect("a word list is under 4 GiB"));
         }
         Self { text, ends }
     }
 
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.ends.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
     }
 
     fn word(&self, i: usize) -> &str {
@@ -238,38 +301,30 @@ impl WordSet {
         }
         (low < self.len()).then(|| self.word(low))
     }
-
-    pub fn contains(&self, word: &str) -> bool {
-        self.at_or_after(word) == Some(word)
-    }
-
-    /// Whether some word starts with `prefix`.
-    pub fn has_prefix(&self, prefix: &str) -> bool {
-        self.at_or_after(prefix)
-            .is_some_and(|w| w.starts_with(prefix))
-    }
 }
 
-fn base_words() -> impl Iterator<Item = &'static str> {
-    [COMMON_ENGLISH_WORDS, DEV_ENGLISH_WORDS, ENGLISH_STOPWORDS]
-        .into_iter()
-        .flatten()
-        .copied()
-}
+static BASE_WORDS: &[WordList] = &[COMMON_ENGLISH_WORDS, DEV_ENGLISH_WORDS, ENGLISH_STOPWORDS];
 
 /// Clean curated vocabulary for multi-word phrase matching (avoids archaic
 /// 3-letter system word list entries like `gup`, `uru`, `cel`).
-pub static PHRASE_BASE_WORDS: LazyLock<WordSet> = LazyLock::new(|| WordSet::new(base_words()));
+pub static PHRASE_BASE_WORDS: WordSet = WordSet::built_in(BASE_WORDS);
 
 /// `_SORTED_PHRASE_WORDS`, for prefixes inside phrases.
-static PHRASE_WORDS: LazyLock<WordSet> =
-    LazyLock::new(|| WordSet::new(base_words().chain(SHORT_PHRASE_WORDS.iter().copied())));
+static PHRASE_WORDS: WordSet = WordSet::built_in(&[
+    COMMON_ENGLISH_WORDS,
+    DEV_ENGLISH_WORDS,
+    ENGLISH_STOPWORDS,
+    SHORT_PHRASE_WORDS,
+]);
 
 /// `_SORTED_TECH_WORDS`, for prefixes inside technical strings.
-pub static TECH_WORDS: LazyLock<WordSet> = LazyLock::new(|| {
-    let short = SHORT_PHRASE_WORDS.iter().chain(EXTRA_TECH_TOKENS);
-    WordSet::new(base_words().chain(short.copied()))
-});
+pub static TECH_WORDS: WordSet = WordSet::built_in(&[
+    COMMON_ENGLISH_WORDS,
+    DEV_ENGLISH_WORDS,
+    ENGLISH_STOPWORDS,
+    SHORT_PHRASE_WORDS,
+    EXTRA_TECH_TOKENS,
+]);
 
 /// `SHORT_TECH_TOKENS`: 1- and 2-letter tokens allowed inside slash/dot/hyphen
 /// compounds or CLI arguments.
@@ -531,17 +586,18 @@ pub fn load_english_dict(path: Option<&Path>) -> Arc<WordSet> {
     let bytes = std::fs::read(path).unwrap_or_default();
     // Invalid UTF-8 is dropped, as by Python's errors="ignore".
     let text: String = bytes.utf8_chunks().map(|chunk| chunk.valid()).collect();
-    let system: Vec<String> = text
-        .split(['\n', '\r'])
-        .map(str::trim)
+    // Lowercase, each word at the place it has in `text`.
+    let lowercase = text.to_ascii_lowercase();
+    let is_end = |c| matches!(c, '\n' | '\r');
+    let system = text
+        .split(is_end)
+        .zip(lowercase.split(is_end))
+        .map(|(word, lowercase)| (word.trim(), lowercase.trim()))
         // Skip capitalized 3-letter proper/archaic entries of BSD web2 (Uru, Ber, Cro).
-        .filter(|w| w.len() >= 4 || (w.len() == 3 && w.bytes().all(|b| b.is_ascii_lowercase())))
-        .filter(|w| w.bytes().all(|b| b.is_ascii_alphabetic()))
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let mut all: Vec<&str> = base_words().collect();
-    all.extend(system.iter().map(String::as_str));
-    let words = Arc::new(WordSet::new(all));
+        .filter(|(w, _)| w.len() >= 4 || (w.len() == 3 && w.bytes().all(|b| b.is_ascii_lowercase())))
+        .filter(|(w, _)| w.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|(_, lowercase)| lowercase);
+    let words = Arc::new(WordSet::with_others(BASE_WORDS, system));
     cache.insert(path.to_path_buf(), Arc::clone(&words));
     words
 }
@@ -1320,8 +1376,9 @@ mod tests {
             ("tech", &TECH_WORDS),
         ] {
             let (count, key) = &FIXTURE.word_lists[name];
+            let words = words.sorted();
             assert_eq!(words.len(), *count, "{name}");
-            assert_eq!(&occurrence_key(&words.text), key, "{name}");
+            assert_eq!(&occurrence_key(&words.concat()), key, "{name}");
         }
     }
 
@@ -1393,7 +1450,7 @@ mod tests {
     #[test]
     fn phrases_work_without_the_system_word_list() {
         let words = load_english_dict(Some(Path::new("/nonexistent/dict/words_win_test")));
-        assert_eq!(words.len(), PHRASE_BASE_WORDS.len());
+        assert!(words.sorted() == PHRASE_BASE_WORDS.sorted());
         assert_kept_as_typed(&[
             "see you tomorrow",
             "it works out of the box",
@@ -1423,6 +1480,29 @@ mod tests {
     }
 
     // ---- word lists
+
+    #[test]
+    fn built_in_lists_are_sorted() {
+        for list in TECH_WORDS.built_in {
+            for pair in list.windows(2) {
+                assert!(pair[0] < pair[1], "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_words_are_not_copied() {
+        let words = load_english_dict(Some(Path::new("/nonexistent/dict/words_not_copied")));
+        for words in [&*words, &PHRASE_BASE_WORDS, &PHRASE_WORDS, &TECH_WORDS] {
+            assert_eq!((words.others.text.capacity(), words.others.ends.capacity()), (0, 0));
+        }
+        let more = WordSet::with_others(BASE_WORDS, ["zoom", "quokka", "hello", "quokka"]);
+        assert_eq!(more.others.text, "quokka");
+        for (word, prefix) in [("quokka", "quok"), ("zoom", "zoo"), ("hello", "hell")] {
+            assert!(more.contains(word) && more.has_prefix(prefix) && more.has_prefix(word));
+        }
+        assert!(!more.contains("quok") && !more.has_prefix("quokkas") && !more.has_prefix("zzz"));
+    }
 
     #[test]
     fn system_word_list_is_cleaned() {

@@ -49,8 +49,8 @@ typedef enum ZyBackendMode {
 
 typedef enum ZyTrimLevel {
     ZY_TRIM_LIGHT = 0,        /* Clear prefix & alignment caches */
-    ZY_TRIM_AGGRESSIVE = 1,   /* Also madvise(MADV_DONTNEED) on mmap weights/PLE/ngram */
-    ZY_TRIM_UNLOAD_LM = 2     /* Drop LM entirely (iOS critical memory warning -> lexicon+ngram only) */
+    ZY_TRIM_AGGRESSIVE = 1,   /* Also give back the caches' memory, and madvise(MADV_DONTNEED) on mmap lexicon/weights/PLE/ngram */
+    ZY_TRIM_UNLOAD_LM = 2     /* Drop LM and what only it uses (iOS critical memory warning -> lexicon only); an attached n-gram is used again with the next LM */
 } ZyTrimLevel;
 
 typedef enum ZyPrecomputeKind {
@@ -77,7 +77,7 @@ typedef struct ZyEngineConfig {
     int32_t top_k;                /* <= 0 -> default (50) */
     int32_t exact_top;            /* < 0 -> default (9); 0 -> None (score all) */
     int32_t prefix_budget;        /* < 0 -> default (12); 0 -> None (unlimited) */
-    int32_t max_prefix_cache;     /* <= 0 -> default (512 on desktop, pass 64 on iOS) */
+    int32_t max_prefix_cache;     /* <= 0 -> default (512 on desktop, pass 64 on iOS: an LM made with 1..64 also has a smaller context and batches) */
     bool enable_swaps;            /* Default true */
     bool enable_fuzzy;            /* Default true */
     bool enable_ngram_fusion;     /* Default true */
@@ -156,7 +156,7 @@ ZyStatus zy_engine_set_context(
     ZyEngine *eng,
     const char *before_utf8,
     const char *after_utf8,    /* Nullable */
-    int32_t deleted,           /* < 0 -> unknown */
+    int32_t deleted,           /* < 0 -> unknown; ignored if the text is the one given last, with no commit since */
     int32_t cut                /* < 0 -> unknown, 0 -> false, 1 -> true */
 );
 

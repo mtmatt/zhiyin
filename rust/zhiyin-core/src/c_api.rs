@@ -240,6 +240,7 @@ unsafe fn with_engine(
     let result = catch(|| call(eng));
     if let Err(Panicked(place)) = &result {
         eng.engine.degrade(place.clone());
+        eng.ranking.result.degraded = true; // the caller may still be reading it
     }
     let (status, message) = match (eng.engine.take_failure(), result) {
         (Some(reason), _) => (ZY_ERR_DEGRADED, reason),
@@ -712,7 +713,7 @@ pub unsafe extern "C" fn zy_engine_set_context(
         let before = required_text(before_utf8, "before_utf8")?;
         let after = optional_text(after_utf8, "after_utf8")?;
         let deleted = (deleted >= 0).then_some(i64::from(deleted));
-        eng.engine.set_context(before, after, deleted);
+        eng.engine.follow_context(before, after, deleted);
         Ok(())
     })
 }

@@ -349,6 +349,16 @@ impl LmJoiner {
         self.next_words.clear();
     }
 
+    /// Forget all but the index of the words, which takes a while to make, and give
+    /// back the memory.
+    pub fn trim(&mut self) {
+        let dag_index = self.dag_index.take();
+        *self = Self {
+            dag_index,
+            ..Self::default()
+        };
+    }
+
     /// Forget what was made from the lexicon's matches, if they may have changed
     /// since the last call.
     fn forget_if_matches_changed(&mut self, lexicon: &Lexicon) {

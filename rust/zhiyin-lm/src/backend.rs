@@ -8,10 +8,12 @@
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Mutex, PoisonError};
 
 use crate::gguf::GgufEmbeddingTable;
 use crate::llama_sys::{
-    noop_log_callback, LlamaApi, LlamaBatch, LLAMA_LOAD_MODE_MMAP,
+    noop_log_callback, register_metal, LlamaApi, LlamaBatch, GGML_BACKEND_DEVICE_TYPE_CPU,
+    LLAMA_LOAD_MODE_MMAP,
 };
 use crate::ple::PleTable;
 
@@ -19,11 +21,15 @@ use crate::ple::PleTable;
 pub const DEFAULT_MAX_SEQ: usize = 65;
 pub const DEFAULT_N_CTX: usize = 2048;
 pub const DEFAULT_N_BATCH: usize = 65;
+/// Those of [`BackendConfig::use_low_memory`]: trees of up to 16 nodes, as many as a
+/// key needs (`docs/m1_macos_backend_bench.md`).
+pub const LOW_MEMORY_MAX_SEQ: usize = 17;
+pub const LOW_MEMORY_N_CTX: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendMode {
     /// Pure CPU with mmap read-only weights (`n_gpu_layers=0`, `use_extra_bufts=false`,
-    /// `GGML_METAL_DEVICES=none`, `offload_kqv=false`). Keeps `phys_footprint` minimal.
+    /// `offload_kqv=false`). Keeps `phys_footprint` minimal.
     Cpu,
     /// Apple Metal GPU offload (`n_gpu_layers=99`, `offload_kqv=true`).
     Metal,
@@ -80,6 +86,14 @@ impl BackendConfig {
             max_seq: DEFAULT_MAX_SEQ,
             n_threads: (cpus / 2).max(1).min(4),
         }
+    }
+
+    /// A small context and small batches, for an iOS keyboard: they decide the size of
+    /// the KV cache, the logits and the compute buffers.
+    pub fn use_low_memory(&mut self) {
+        self.n_ctx = LOW_MEMORY_N_CTX;
+        self.max_seq = LOW_MEMORY_MAX_SEQ;
+        self.n_batch = LOW_MEMORY_MAX_SEQ;
     }
 }
 
@@ -167,11 +181,15 @@ impl LlamaBackend {
     pub fn open(cfg: BackendConfig) -> Result<Self, String> {
         // NOTE: Never call `std::env::set_var` here (multi-threaded POSIX `environ`
         // data race in a single-process IME, and would poison subsequent Metal loads).
-        // CPU-only confinement is handled strictly via `mparams` (`n_gpu_layers = 0`,
-        // `use_extra_bufts = false`, empty `devices` list) and `cparams` (`offload_kqv = false`,
-        // `op_offload = false`), and CPU-only builds omit `libggml-metal.a` completely.
+        // `mparams` and `cparams` keep a CPU model off the GPU, but do not keep ggml
+        // from starting Metal: its registry does so when first used, whatever they say.
+        // So our static archives leave Metal out of it until `register_metal`.
 
         let api = LlamaApi::load(cfg.llama_lib_path.as_deref())?;
+
+        // One at a time: loading reads ggml's registry, which `register_metal` changes.
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
 
         unsafe {
             if std::env::var("ZHIYIN_LLAMA_VERBOSE").ok().as_deref() != Some("1") {
@@ -185,14 +203,20 @@ impl LlamaBackend {
 
         let mut mparams = unsafe { (api.llama_model_default_params)() };
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
-        let mut empty_devs: [*mut libc::c_void; 1] = [ptr::null_mut()];
+        // NULL instead of a list would mean every GPU. An empty list, as when ggml does
+        // not tell its CPU device, means the CPU too; naming it does not rely on that.
+        let mut cpu_devs: [*mut libc::c_void; 2] = [ptr::null_mut(); 2];
         match cfg.mode {
             BackendMode::Cpu => {
                 mparams.n_gpu_layers = 0;
                 mparams.use_extra_bufts = false;
-                mparams.devices = empty_devs.as_mut_ptr();
+                if let Some(dev_by_type) = api.ggml_backend_dev_by_type {
+                    cpu_devs[0] = unsafe { dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
+                }
+                mparams.devices = cpu_devs.as_mut_ptr();
             }
             BackendMode::Metal => {
+                register_metal();
                 mparams.n_gpu_layers = 99;
                 mparams.use_extra_bufts = true;
             }
@@ -314,6 +338,19 @@ impl LlamaBackend {
         self.mode
     }
 
+    /// Tokens a context may have, leaving room for a tree after it. A single text of
+    /// more tokens than that (`eval_chain`) is an error after so long a context.
+    #[inline]
+    pub fn context_limit(&self) -> usize {
+        self.n_ctx.saturating_sub(self.tree_limit())
+    }
+
+    /// Nodes of the largest tree evaluated in one pass.
+    #[inline]
+    pub fn tree_limit(&self) -> usize {
+        self.max_seq.saturating_sub(1).min(self.n_batch)
+    }
+
     #[inline]
     pub fn n_embd(&self) -> usize {
         self.n_embd
@@ -407,14 +444,13 @@ impl LlamaBackend {
         if tokens.is_empty() {
             return Ok(());
         }
-        let reserve = self.max_seq.saturating_sub(1);
-        if self.pos + tokens.len() + reserve > self.n_ctx {
+        if self.pos + tokens.len() > self.context_limit() {
             return Err(format!(
-                "context length {} + {} exceeds n_ctx {} (reserve {})",
+                "context length {} + {} exceeds {} (n_ctx {})",
                 self.pos,
                 tokens.len(),
-                self.n_ctx,
-                reserve
+                self.context_limit(),
+                self.n_ctx
             ));
         }
 
@@ -797,7 +833,7 @@ impl LmBackend for LlamaBackend {
         if nodes.is_empty() {
             return Ok(Vec::new());
         }
-        let limit = (self.max_seq - 1).min(self.n_batch);
+        let limit = self.tree_limit();
         if nodes.len() <= limit {
             return self.eval_tree_single_batch(nodes, base);
         }
@@ -879,6 +915,7 @@ impl LmBackend for LlamaBackend {
 
     fn trim(&mut self, level: TrimLevel) {
         if level == TrimLevel::Aggressive {
+            self.h_scratch = Vec::new();
             if let Some(ref ple) = self.ple {
                 ple.trim();
             }

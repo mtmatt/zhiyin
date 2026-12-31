@@ -52,6 +52,8 @@ use std::path::Path;
 
 use super::source::LexiconData;
 use crate::cp950::is_traditional;
+#[cfg(windows)]
+use crate::win32;
 
 pub const MAGIC: &[u8; 8] = b"ZYLX0001";
 const VERSION: u32 = 1;
@@ -263,7 +265,7 @@ fn array_at<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
 
 /// The file's bytes: mapped, or built from the text files in memory.
 enum Bytes {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Mapped(Mapping),
     Owned(Vec<u8>),
 }
@@ -273,7 +275,7 @@ impl Deref for Bytes {
 
     fn deref(&self) -> &[u8] {
         match self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Mapped(mapping) => mapping,
             Self::Owned(bytes) => bytes,
         }
@@ -282,20 +284,21 @@ impl Deref for Bytes {
 
 /// A whole file mapped read-only. The file must not be cut short while it is
 /// mapped; the app replaces its data files, never rewrites them.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Mapping {
     start: std::ptr::NonNull<u8>,
     len: usize,
 }
 
 // SAFETY: the mapping is read-only and owned by this value until it is dropped.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for Mapping {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for Mapping {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Mapping {
+    #[cfg(unix)]
     fn new(file: &File, len: usize) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
         // SAFETY: a new private read-only mapping of an open file; the result is checked.
@@ -316,9 +319,45 @@ impl Mapping {
             .ok_or_else(|| io::Error::other("the file was mapped at address 0"))?;
         Ok(Self { start, len })
     }
+
+    #[cfg(windows)]
+    fn new(file: &File, len: usize) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the handle is of an open file; both results are checked. The view
+        // keeps the mapping, whose own handle is not needed any more.
+        let start = unsafe {
+            let mapping = win32::CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                win32::PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let start = win32::MapViewOfFile(mapping, win32::FILE_MAP_READ, 0, 0, len);
+            let error = io::Error::last_os_error(); // before the next call sets another
+            win32::CloseHandle(mapping);
+            std::ptr::NonNull::new(start.cast()).ok_or(error)?
+        };
+        Ok(Self { start, len })
+    }
+
+    /// Tell the system that the pages are not needed for now. Nothing to do on
+    /// Windows, which takes clean pages back by itself.
+    fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        // SAFETY: the range is this mapping, of a file and read-only, so its pages
+        // are read again when used. A failure costs memory only.
+        unsafe {
+            libc::madvise(self.start.as_ptr().cast(), self.len, libc::MADV_DONTNEED);
+        }
+    }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Deref for Mapping {
     type Target = [u8];
 
@@ -328,12 +367,18 @@ impl Deref for Mapping {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: unmaps exactly what `new` mapped, once.
+        #[cfg(unix)]
         unsafe {
             libc::munmap(self.start.as_ptr().cast(), self.len);
+        }
+        // SAFETY: as above.
+        #[cfg(windows)]
+        unsafe {
+            win32::UnmapViewOfFile(self.start.as_ptr().cast());
         }
     }
 }
@@ -349,7 +394,7 @@ pub struct Image {
 pub type Lead = (char, f64);
 
 impl Image {
-    /// Map the file at `path` (where there is no `mmap`, read it).
+    /// Map the file at `path` (where files cannot be mapped, read it).
     pub fn open(path: &Path) -> Result<Self, LexiconError> {
         let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())
@@ -357,11 +402,20 @@ impl Image {
         if len < HEADER_BYTES {
             return Err(format_error("it is shorter than its header"));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let bytes = Bytes::Mapped(Mapping::new(&file, len)?);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let bytes = Bytes::Owned(std::fs::read(path)?);
         Self::new(bytes)
+    }
+
+    /// Let go of the mapped pages, which are read again as they are used. Nothing to
+    /// do for an image in memory.
+    pub fn trim(&self) {
+        #[cfg(any(unix, windows))]
+        if let Bytes::Mapped(mapping) = &self.bytes {
+            mapping.advise_dontneed();
+        }
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, LexiconError> {
