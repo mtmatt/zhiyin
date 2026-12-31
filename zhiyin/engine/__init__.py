@@ -14,6 +14,7 @@ To change ...                                  read
   a weight, a limit, a beam                    tuning.py (every constant, with its measurements)
   what is offered                              candidates.py, and its sources:
     words, their readings, learned phrases       lexicon.py
+    optional domain packs                        packs.py
     several words joined                         joining.py
     copied words, English terms                  copied.py, english.py
   the order                                    ranking.py, and what it adds up:
@@ -45,19 +46,25 @@ from .config import (
 from .core import Engine
 from .english import ENGLISH_WORD, english_terms, english_vocabulary, load_english
 from .lexicon import is_traditional, load_lexicon
+from .packs import (
+    PackError, disable_pack, enable_pack, enable_packs, enabled_packs, find_packs, import_pack, load_packs,
+    remove_pack,
+)
 from .paths import (
-    BUNDLED, CONFIG, DATA, DEFAULT_LOG, GGUF_MODEL, LEXICON, LM_ID, MESSAGES, MLX_MODEL, MODERN, NGRAM, OLD_SUPPORT,
-    PERSONAL, ROOT, SUPPORT, V03_MODELS,
+    BUILTIN_PACKS, BUNDLED, CONFIG, DATA, DEFAULT_LOG, GGUF_MODEL, LEXICON, LM_ID, MESSAGES, MLX_MODEL, MODERN, NGRAM,
+    OLD_SUPPORT, PERSONAL, ROOT, SUPPORT, USER_PACKS, V03_MODELS,
 )
 from .personal import SHARED_FILE, PersonalModel, load_personal
 from .typing_model import align
 from .zhuyin import DACHEN, KEY_OF, TONE_SYMBOLS, category, segmentations
 
 __all__ = [
-    "BUNDLED", "CONFIG", "DACHEN", "DATA", "DEFAULT_LOG", "ENGLISH_WORD", "Engine", "GGUF_MODEL", "KEY_OF", "LEXICON",
-    "LM_ID", "MESSAGES", "MLX_MODEL", "MODERN", "NGRAM", "OLD_SUPPORT", "PERSONAL", "PersonalModel", "ROOT",
-    "SHARED_FILE", "SUPPORT", "TONE_SYMBOLS", "V03_MODELS", "align", "category", "english_terms", "english_vocabulary",
-    "evicted_name", "fetch_from_icloud", "forget_shared_file", "gguf_model", "is_traditional", "lm_backend",
-    "load_english", "load_lexicon", "load_lm", "load_personal", "log_path", "machine_id", "read_config",
-    "remember_shared_file", "segmentations", "storage", "tuning", "write_config",
+    "BUILTIN_PACKS", "BUNDLED", "CONFIG", "DACHEN", "DATA", "DEFAULT_LOG", "ENGLISH_WORD", "Engine", "GGUF_MODEL",
+    "KEY_OF", "LEXICON", "LM_ID", "MESSAGES", "MLX_MODEL", "MODERN", "NGRAM", "OLD_SUPPORT", "PERSONAL", "PackError",
+    "PersonalModel", "ROOT", "SHARED_FILE", "SUPPORT", "TONE_SYMBOLS", "USER_PACKS", "V03_MODELS", "align",
+    "category", "disable_pack", "enable_pack", "enable_packs", "enabled_packs", "english_terms", "english_vocabulary",
+    "evicted_name", "fetch_from_icloud", "find_packs", "forget_shared_file", "gguf_model", "import_pack",
+    "is_traditional", "lm_backend", "load_english", "load_lexicon", "load_lm", "load_packs", "load_personal",
+    "log_path", "machine_id", "read_config", "remember_shared_file", "remove_pack", "segmentations", "storage",
+    "tuning", "write_config",
 ]

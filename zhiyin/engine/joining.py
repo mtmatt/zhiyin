@@ -8,7 +8,6 @@ import numpy as np
 from char_ngram import toneless
 
 from . import tuning
-from .lexicon import is_traditional
 
 MAX_PIECE = 4  # characters a joined word has at most
 NEXT_WORDS_LIMIT = 20_000  # texts and groups whose next words LmJoiner remembers
@@ -130,8 +129,12 @@ class LmJoiner:
                 pending[s.key(i)] = s.beam, _best_texts(s.ends[i], 2 * s.beam)
         self._evaluate(text for _, best in pending.values() for text in best)
         for key, (beam, best) in pending.items():
-            ranked = sorted(zip(self.lm.score_cached(list(best)), best), key=lambda x: -x[0])[:beam]
-            self._states[key] = [(score, text, best[text][2]) for score, text in ranked]
+            _, _, groups = key
+            scored = [
+                (score + self._pack_bonus(groups, pieces), text, pieces)
+                for score, (_, text, pieces) in zip(self.lm.score_cached(list(best)), best.values())
+            ]
+            self._states[key] = sorted(scored, key=lambda state: -state[0])[:beam]
 
     def _extend(self, searches, i):
         """Append every word that may follow at position i."""
@@ -139,7 +142,7 @@ class LmJoiner:
         new = []
         for s in searches:
             states = self._states[s.key(i)] if i else s.ends[0]
-            spans = [s.groups[i:j] for j in range(i + 1, min(len(s.groups), i + MAX_PIECE) + 1)]
+            spans = self._spans(s.groups, i)
             steps.append((s, states, spans))
             new += [
                 text for _, text, _ in states
@@ -150,7 +153,30 @@ class LmJoiner:
             for score, text, pieces in states:
                 for span in spans:
                     for logp, word in self._words_after(text, span, s.whole):
-                        s.ends[i + len(span)].append((score + logp, text + word, pieces + (word,)))
+                        estimate = score + logp + self._pack_bonus(span, (word,))
+                        s.ends[i + len(span)].append((estimate, text + word, pieces + (word,)))
+
+    def _spans(self, groups, i):
+        """The runs of `groups` from i on that one word may be typed as: up to
+        MAX_PIECE groups, or longer where a domain pack has a word so typed."""
+        end = min(len(groups), i + MAX_PIECE)
+        spans = [groups[i:j] for j in range(i + 1, end + 1)]
+        longest = min(len(groups), i + self.lexicon.max_pack_chars)
+        return spans + [groups[i:j] for j in range(end + 1, longest + 1) if self.lexicon.has_pack_word_like(groups[i:j])]
+
+    def _pack_bonus(self, groups, pieces):
+        """What a join of `pieces`, typed as `groups`, gains for the domain
+        packs' words among them: Lexicon.pack_bonus, by the share of each
+        word's groups that are whole syllables (see tuning.PACK_BONUS)."""
+        if not self.lexicon.pack_bonus:
+            return 0.0
+        total, i = 0.0, 0
+        for word in pieces:
+            bonus = self.lexicon.pack_bonus.get(word)
+            if bonus:
+                total += bonus * self.lexicon.share_spelled(groups[i:i + len(word)], word)
+            i += len(word)
+        return total
 
     def _best_joins(self, searches):
         finals = [
@@ -160,7 +186,10 @@ class LmJoiner:
         texts = list(dict.fromkeys(text for best in finals for text in best))
         scores = dict(zip(texts, self.lm.score_tree(texts)))
         return [
-            [(text, best[text][2], 0) for text in sorted(best, key=lambda t: -scores[t])[:s.keep]]
+            [
+                (text, best[text][2], 0)
+                for text in sorted(best, key=lambda t: -(scores[t] + self._pack_bonus(s.groups, best[t][2])))[:s.keep]
+            ]
             for s, best in zip(searches, finals)
         ]
 
@@ -189,6 +218,8 @@ class LmJoiner:
             for word, quality, _ in self.lexicon.match(span):
                 if quality:
                     break  # match() sorts quality 0 first, then by frequency
+                if len(word) > MAX_PIECE and word not in self.lexicon.pack_bonus:
+                    continue  # there for the packs' words alone (_spans)
                 # A character only in a reading it is joinable in, among those
                 # its group matched at quality 0 (the group starts the syllable).
                 if len(word) == 1 and not any(
@@ -241,7 +272,8 @@ class LmJoiner:
 
     def _ensure_dag_index(self):
         """Build compact toneless whole-syllable lookup table over Traditional
-        lexicon words (len 1..MAX_PIECE with corpus/personal support) & phrases."""
+        lexicon words (len 1..MAX_PIECE, or a pack's of any length, with
+        corpus/personal support) & phrases."""
         lex = self.lexicon
         if self._dag_toneless_idx is not None and self._dag_readings_version == lex.readings_version:
             return
@@ -255,7 +287,7 @@ class LmJoiner:
         }
         items = []
         for word, rs in lex.readings.items():
-            if len(word) > MAX_PIECE or not is_traditional(word):
+            if (len(word) > MAX_PIECE and word not in lex.pack_bonus) or not lex.is_offered(word):
                 continue
             c = occ.get(word, 0)
             if len(word) > 1 and c <= 0 and p_uni[word] <= 0:
@@ -363,6 +395,11 @@ class LmJoiner:
         rp_w = tuning.DAG_READING_PRIOR_WEIGHT if use_fusion else 0.0
         ng_w = fusion.ngram_weight() if use_fusion else 0.0
         ch_b = tuning.DAG_CHAR_BONUS
+        pack_bonus = self.lexicon.pack_bonus
+
+        def pack_bonus_of(pieces):  # in full: every syllable here is typed whole
+            return sum(pack_bonus.get(piece, 0.0) for piece in pieces) if pack_bonus else 0.0
+
         states_at = {0: [(0.0, 0.0, 0.0, "", ())]}
 
         for pos in range(1, n + 1):
@@ -389,6 +426,7 @@ class LmJoiner:
             for i in valid_prevs:
                 span_key = typed[i:pos]
                 for _, lm_sc, rp_sc, text, pieces in states_at[i]:
+                    bonus_so_far = pack_bonus_of(pieces)
                     if text:
                         dist = lm._prefix_lp[tuple(lm.encode_cand(text))]
                         space_logz, spaced = 0.0, False
@@ -407,7 +445,7 @@ class LmJoiner:
                     for val, word, wrp in zip(vals, words_tuple, rps_tuple):
                         cand = text + word
                         new_rp = rp_sc + wrp
-                        est = lm_sc + val + rp_w * new_rp + ch_b * len(cand)
+                        est = lm_sc + val + rp_w * new_rp + ch_b * len(cand) + bonus_so_far + pack_bonus.get(word, 0.0)
                         old = raw_ext.get(cand)
                         if old is None or est > old[0]:
                             raw_ext[cand] = (est, new_rp, pieces + (word,))
@@ -432,7 +470,7 @@ class LmJoiner:
             scored = []
             for (cand, (_, cum_rp, pieces)), ex_lp in zip(top_cands, exact_lps):
                 ng_sc = fusion.logp(cand) if (use_fusion and ng_w > 0.0) else 0.0
-                rk_sc = ex_lp + rp_w * cum_rp + ng_w * ng_sc + ch_b * len(cand)
+                rk_sc = ex_lp + rp_w * cum_rp + ng_w * ng_sc + ch_b * len(cand) + pack_bonus_of(pieces)
                 scored.append((rk_sc, ex_lp, cum_rp, cand, pieces))
             scored.sort(key=lambda x: -x[0])
             kept = scored[: (keep if pos == n else beam)]

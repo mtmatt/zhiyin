@@ -603,7 +603,7 @@ def replay_report(
     if causal:
         no_file = os.devnull + ".none"
         personal = eg.PersonalModel(no_file)
-        engine = eg.Engine(personal, use_lm=use_lm)
+        engine = eg.Engine(personal, use_lm=use_lm, packs=eg.enabled_packs())
         history = list(all_entries if all_entries is not None else commits)
         history_tb = list(all_taken_back or [])
         all_ts = [e["ts"] for e in history] + [t["ts"] for t in history_tb]
@@ -613,7 +613,7 @@ def replay_report(
         )
         print(f"因果起始狀態：種子訊息 {seeded} 筆（嚴格早於最早紀錄），個人詞頻從歷史事件依序累加。\n")
     else:
-        engine = eg.Engine(eg.load_personal(messages=None), use_lm=use_lm)
+        engine = eg.Engine(eg.load_personal(messages=None), use_lm=use_lm, packs=eg.enabled_packs())
 
     def rank_now(entry, word):
         engine.set_context(entry["context"])

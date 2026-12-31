@@ -215,7 +215,7 @@ def english_vocabulary(texts):
 
 
 _english_dict_cache: dict[str, frozenset[str]] = {}
-_lexicon_syl_cache: dict[int, tuple[int, frozenset[str], frozenset[str]]] = {}
+_lexicon_syl_cache: dict[int, tuple[dict, frozenset[str], frozenset[str]]] = {}
 
 
 def load_english_dict(path=None):
@@ -294,14 +294,13 @@ def is_known_english_word(
 def _lexicon_syllable_tables(lexicon) -> tuple[frozenset[str], frozenset[str]]:
     """(toned_syllables, toneless_syllable_prefixes) cached for `lexicon`."""
     key = id(lexicon)
-    n_readings = len(lexicon.readings)
     cached = _lexicon_syl_cache.get(key)
-    if cached is not None and cached[0] == n_readings:
+    if cached is not None and cached[0] is lexicon.readings:  # another dict with other packs on
         return cached[1], cached[2]
     toned = {syl for rs in lexicon.readings.values() for r in rs for syl in r}
     syl_prefs = {s[:k] for s in lexicon.syllables for k in range(1, len(s) + 1)}
     res = (frozenset(toned), frozenset(syl_prefs))
-    _lexicon_syl_cache[key] = (n_readings, res[0], res[1])
+    _lexicon_syl_cache[key] = (lexicon.readings, res[0], res[1])
     return res
 
 

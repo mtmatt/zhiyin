@@ -39,6 +39,14 @@ One JSON object per line in each direction:
   cursor, and what follows it stays). A commit's log line records how many
   Chinese characters of it the ranking had, as "after_chars" (0: none),
   never the text.
+  {"op": "list_packs"} -> {"ok": true, "packs": [{"id": "acg", "name": ...,
+      "description": ..., "version": ..., "count": 210, "builtin": true,
+      "enabled": false}, ...]}   the optional domain packs (engine/packs.py)
+  {"op": "set_packs", "enabled": ["acg", ...]} -> as list_packs
+      turns on exactly these, from the next ranking on, and saves the choice
+      in the settings file; an unknown id changes nothing and is an error
+  {"op": "reload_packs"} -> as list_packs    reads the choice and the packs
+      from disk again (ime/settings.py packs changed them)
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -137,6 +145,7 @@ class Service:
         self._state_lock = threading.Lock()
         self._save_lock = threading.Lock()
         self._log_lock = threading.Lock()  # one writer of ime_log.jsonl at a time
+        self._packs_lock = threading.Lock()  # one change of the domain packs at a time
         self._log_month = None  # the month of the last line written (rotation checked for it)
         self.unsaved = 0
         self._last_ctx = None
@@ -287,6 +296,30 @@ class Service:
             except OSError as exc:
                 print(f"log write failed: {exc}", flush=True)
 
+    def handle_packs(self, req):
+        """list_packs, set_packs and reload_packs."""
+        if req["op"] != "list_packs":
+            with self._packs_lock:
+                if req["op"] == "set_packs":
+                    ids = req.get("enabled")
+                    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                        return {"ok": False, "error": "enabled is a list of pack ids"}
+                    try:
+                        eg.enable_packs(ids)
+                    except eg.PackError as exc:
+                        return {"ok": False, "error": str(exc)}
+                words = eg.load_packs(eg.enabled_packs())  # off the engine's lock: it reads files
+                with self.lock:
+                    self.engine.use_pack_words(words)
+        enabled = set(eg.enabled_packs())
+        return {"ok": True, "packs": [
+            {
+                "id": pack.id, "name": pack.name, "description": pack.description, "version": pack.version,
+                "count": pack.count, "builtin": pack.builtin, "enabled": pack.id in enabled,
+            }
+            for pack in eg.find_packs().values()
+        ]}
+
     def handle(self, req):
         if not isinstance(req, dict):
             return {"ok": False, "error": "a request is a JSON object"}
@@ -296,6 +329,8 @@ class Service:
             return {"ok": True}
         if op == "shutdown":  # the handler stops the server after replying
             return {"ok": True}
+        if op in ("list_packs", "set_packs", "reload_packs"):
+            return self.handle_packs(req)
         if op == "abandon":
             if isinstance(req.get("log"), dict):
                 with self.lock:
@@ -529,6 +564,7 @@ def main():
         personal,
         use_lm=False,
         prefix_budget=None if args.exact else eg.tuning.PREFIX_BUDGET,
+        packs=eg.enabled_packs(),
     )
     service = Service(
         engine,

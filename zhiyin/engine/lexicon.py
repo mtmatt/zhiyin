@@ -104,16 +104,27 @@ class Lexicon:
     """The lexicon's words and the learned phrases, with their readings and
     corpus counts; `personal` (the user's counts) only orders the matches.
 
-    `readings` and `occ` never change after the start, so they can be read
-    off the daemon's lock. Learned phrases come and go: whoever remembers
-    something made from `readings_of` compares `readings_version`, and from
-    `match`, `matches_version`.
+    `readings` and `occ` are replaced, never changed, when the domain packs
+    do (use_packs), so whoever holds one can read it off the daemon's lock.
+    Learned phrases and packs come and go: whoever remembers something made
+    from `readings_of` compares `readings_version`, and from `match`,
+    `matches_version`. What is judged by the whole lexicon (how characters
+    are read, `joinable`, `syllables`, the scale of the counts) is the
+    lexicon's without packs, whichever are on.
     """
 
     def __init__(self, personal):
         self.personal = personal
         self.occ, self.readings = load_lexicon()
         self.segment = make_segmenter(self.readings, self.occ)
+        # As they are with no pack on.
+        self._base_occ, self._base_readings, self._base_segment = self.occ, self.readings, self.segment
+        self._pack_index = {}  # word of the packs -> the readings of it indexed for them
+        self.max_pack_chars = 0
+        # Word only the packs know -> what it gains typed whole (tuning.PACK_BONUS),
+        # and the first symbols of each such word's readings.
+        self.pack_bonus = {}
+        self._pack_initials = frozenset()
         self._log_total = math.log(sum(c for c in self.occ.values() if c > 0))
         self._index_words()
         self._judge_characters()
@@ -157,7 +168,7 @@ class Lexicon:
         """An upper bound on the Zhuyin symbols any single indexed word or
         learned phrase can match (at most 4 symbols per character)."""
         longest = max((len(w) for w in self._phrases), default=0)
-        return 4 * max(self._base_max_chars, longest)
+        return 4 * max(self._base_max_chars, self.max_pack_chars, longest)
 
     def _judge_characters(self):
         """How each character is read in words, and which the LM may join."""
@@ -233,6 +244,82 @@ class Lexicon:
         if text in self._phrases:
             return self._phrases[text][0]
         return tuple(self.segment(text))
+
+    # ------------------------------------------------------------ domain packs
+
+    def use_packs(self, words):
+        """Know the domain packs' `words` (packs.PackWords) too, instead of
+        those of the packs in use before. With none, everything is as if
+        there had never been any; with some, as if they had been there from
+        the start (learned phrases are cut anew, as at a restart).
+
+        A word the lexicon has keeps its readings, gets those of the pack it
+        lacks, and the larger count of the two."""
+        self._unindex_packs_and_phrases()
+        self.readings, self.occ, self.segment = self._base_readings, self._base_occ, self._base_segment
+        self._pack_index = {}
+        if words.readings:
+            self.readings, self.occ = self._base_readings.copy(), self._base_occ.copy()
+            for word, pack_readings in words.readings.items():
+                base = self._base_readings.get(word, [])
+                self.readings[word] = base + [r for r in pack_readings if r not in base]
+                self.occ[word] = max(self._base_occ.get(word, 0), words.occ[word])
+                indexed = base if is_traditional(word) else []  # by _index_words
+                self._pack_index[word] = [r for r in self.readings[word] if r not in indexed]
+            self.segment = make_segmenter(self.readings, self.occ)
+        for word, rs in self._pack_index.items():
+            for r in rs:
+                self._index[first_symbols(r)].append((word, r))
+        self.max_pack_chars = max(map(len, self._pack_index), default=0)
+        self.pack_bonus = {
+            word: tuning.PACK_BONUS * (len(word) - 1) for word in self._pack_index if word not in self._base_readings
+        }
+        self._pack_initials = frozenset(first_symbols(r) for word in self.pack_bonus for r in self.readings[word])
+        self._raw_matches.clear()  # first: each phrase indexed looks through all of it
+        self.index_learned_phrases()
+        self.readings_version += 1
+        self.counts_changed()
+
+    def _unindex_packs_and_phrases(self):
+        """Take what use_packs and add_phrase appended out of the index."""
+        appended = collections.defaultdict(set)  # first symbols -> {(word, reading)}
+        for word, rs in self._pack_index.items():
+            for r in rs:
+                appended[first_symbols(r)].add((word, r))
+        for word, (_, rs) in self._phrases.items():
+            for r in rs:
+                appended[first_symbols(r)].add((word, r))
+        for first, entries in appended.items():
+            self._index[first] = [entry for entry in self._index[first] if entry not in entries]
+        self._phrases.clear()
+
+    def is_offered(self, word):
+        """Whether a word of `readings` is offered: every one in Traditional
+        characters, and all of the packs' (which check their own)."""
+        return word in self._pack_index or is_traditional(word)
+
+    def has_pack_word_like(self, groups):
+        """Whether a word only the packs know, of as many characters, may match
+        the groups: a cheap first look before match()."""
+        return first_symbols(groups) in self._pack_initials
+
+    def pack_bonus_in(self, text):
+        """The pack_bonus of the pack words in `text` together, taking the
+        longest at each place from the left. Their characters count even
+        where they end one word and start the next (我愛羅 in 我愛羅斯):
+        cutting `text` into words instead would deny the bonus to 身心科 in
+        身心科學 but not in 身心科穴. So a pack should leave out words
+        whose characters often meet that way."""
+        if not self.pack_bonus:
+            return 0.0
+        bonus, i = 0.0, 0
+        while i < len(text):
+            longest = min(self.max_pack_chars, len(text) - i)
+            word = next((text[i:i + n] for n in range(longest, 1, -1) if text[i:i + n] in self.pack_bonus), None)
+            if word:
+                bonus += self.pack_bonus[word]
+            i += len(word) if word else 1
+        return bonus
 
     # ------------------------------------------------------------ learned phrases
 
@@ -358,6 +445,14 @@ class Lexicon:
         return any(
             len(r) == len(groups) and all(g in (syl, syl[:-1]) for g, syl in zip(groups, r))
             for r in self.readings_of(word)
+        )
+
+    def share_spelled(self, groups, word):
+        """The share of `word`'s syllables that the groups spell out whole,
+        tone or not, in the reading they spell the most of."""
+        return max(
+            sum(g in (syl, syl[:-1]) for g, syl in zip(groups, reading)) / len(reading)
+            for reading in self.readings[word]
         )
 
     def reads_as(self, groups, word):

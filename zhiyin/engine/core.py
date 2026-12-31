@@ -11,6 +11,7 @@ from .joining import LmJoiner
 from .lexicon import Lexicon
 from .lm_scores import LmScores
 from .on_screen import OnScreenWords
+from .packs import enabled_packs, load_packs
 from .paths import LM_ID, MESSAGES
 from .precompute import Precomputer
 from .session import Session
@@ -42,7 +43,7 @@ class Engine:
     def __init__(self, personal, model_id=LM_ID, use_lm=True,
                  top_k=50, weights=tuning.MIXTURE_WEIGHTS, mlx_cache_mb=tuning.MLX_CACHE_MB,
                  exact_top=tuning.EXACT_TOP, swaps=True, quantize_bits=tuning.QUANTIZE_BITS,
-                 prefix_budget=tuning.PREFIX_BUDGET, ngram_fusion=True, fuzzy=True):
+                 prefix_budget=tuning.PREFIX_BUDGET, ngram_fusion=True, fuzzy=True, packs=()):
         """top_k, weights: see ranking.py; exact_top: how many leading
         candidates get exact LM scores (None: all); swaps: also offer words
         found by swapping two adjacent keys; quantize_bits: MLX weight
@@ -52,7 +53,9 @@ class Engine:
         NGRAM_WEIGHT; loaded here, or later by load_ngram and attach_ngram
         when the LM is), and search wider for abbreviated input (its
         lattices, LM_BEAM_ABBREVIATED). False, or no n-gram file, ranks
-        exactly as without it; fuzzy: rescue mistyped input (fuzzy.py)."""
+        exactly as without it; fuzzy: rescue mistyped input (fuzzy.py);
+        packs: ids of the domain packs to use (packs.py), none unless asked:
+        the daemon passes the user's, enabled_packs()."""
         self.top_k = top_k
         self.weights = weights
         self.exact_top = exact_top
@@ -63,6 +66,8 @@ class Engine:
 
         self.personal = personal
         self.lexicon = Lexicon(personal)
+        if packs:
+            self.lexicon.use_packs(load_packs(packs))
         self.session = Session(self.lexicon, personal, self._context_changed)
         self.copied = CopiedWords(self.lexicon)
         self.on_screen = OnScreenWords(self.lexicon.segment)
@@ -110,6 +115,24 @@ class Engine:
         """The NgramFusion ranking uses: None without the n-gram, or without
         the LM whose scores it adjusts."""
         return self._fusion if self.lm is not None else None
+
+    # ------------------------------------------------------------ domain packs
+
+    def reload_packs(self, ids=None):
+        """Use the domain packs `ids` (None: those turned on in CONFIG), read
+        from disk again, instead of those in use."""
+        self.use_pack_words(load_packs(enabled_packs() if ids is None else ids))
+
+    def use_pack_words(self, words):
+        """reload_packs with the words already read (load_packs), which the
+        daemon does off its lock."""
+        self.lexicon.use_packs(words)
+        self.on_screen.use_segmenter(self.lexicon.segment)
+        if self.joiner is not None and tuning.DAG_WHOLE_SYLLABLE:
+            self.joiner._ensure_dag_index()  # now, not on the next key
+        # What was scored for the words before would still decide which others
+        # get scored: nothing of a pack turned off may linger.
+        self.forget_scores()
 
     # ------------------------------------------------------------ ranking
 

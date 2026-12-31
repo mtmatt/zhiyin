@@ -16,7 +16,8 @@
 #                                      puts in /Library/LaunchAgents
 #   Contents/Resources/engine/         zhiyin/engine/ and the modules it
 #                                      imports, ime/server.py, sync.py,
-#                                      settings.py, and the BUNDLED mark
+#                                      settings.py, packs/ (the optional
+#                                      domain packs), and the BUNDLED mark
 #   Contents/Resources/data/           the lexicons, the PTT n-gram table,
 #                                      the LM already quantized (MLX), and
 #                                      the v0.3 ranking models
@@ -194,6 +195,12 @@ cp "$ROOT"/zhiyin/engine/*.py "$ENGINE/zhiyin/engine/"
 for f in server.py sync.py settings.py; do
   cp "$ROOT/ime/$f" "$ENGINE/ime/"
 done
+# The optional domain packs (BUILTIN_PACKS of zhiyin/engine/paths.py).
+for pack in "$ROOT"/packs/*/; do
+  dest="$ENGINE/packs/$(basename "$pack")"
+  mkdir -p "$dest"
+  install -m 0644 "$pack/pack.json" "$pack/lexicon.txt" "$pack/counts.occ" "$dest/"
+done
 # BUNDLED_MARK of zhiyin/engine/paths.py, beside zhiyin/: the user's files in
 # Application Support even when these scripts are run by hand, without the
 # app's environment.
@@ -290,6 +297,7 @@ import char_ngram, engine, mlx.core, mlx_lm, transformers  # noqa
 assert engine.BUNDLED and engine.DATA == '$RES/data', engine.DATA
 assert engine.PERSONAL.startswith('$SMOKE_HOME/'), engine.PERSONAL
 assert engine.log_path() is None
+assert set(engine.find_packs()) == {'acg', 'medical', 'taiwan_local'} and not engine.enabled_packs(), engine.find_packs()
 assert os.path.isfile(os.path.join(engine.MLX_MODEL, 'config.json')) and char_ngram.table_file(engine.NGRAM)
 assert (
     os.path.isfile(os.path.join(engine.MLX_MODEL, 'ple_layer0.npz'))

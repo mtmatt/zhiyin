@@ -19,13 +19,21 @@ class OnScreenWords:
         self._segment = segment  # a run of Chinese -> its lexicon words
         self.set_text("")
 
+    def use_segmenter(self, segment):
+        """The lexicon's words changed (domain packs): cut the text anew."""
+        self._segment = segment
+        self._count_words()
+
     def set_text(self, text):
         window = text[-tuning.SCREEN_CHARS:] if text else ""
         self._raw_text = window
-        runs = _CJK_RUN.findall(window)
+        self._count_words()
+        self._expiry = time.monotonic() + tuning.SCREEN_TTL
+
+    def _count_words(self):
+        runs = _CJK_RUN.findall(self._raw_text)
         self._counts = collections.Counter(word for run in runs for word in self._segment(run))
         self._total = max(sum(self._counts.values()), tuning.SCREEN_MIN_WORDS)
-        self._expiry = time.monotonic() + tuning.SCREEN_TTL
 
     def active_text(self):
         """Raw recent screen window while non-expired (memory only, never logged)."""

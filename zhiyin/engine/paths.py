@@ -69,3 +69,6 @@ MESSAGES = os.path.join(PERSONAL_DIR, "messages.jsonl")
 # The typing log (ime/server.py, ime/log_report.py), written only when turned
 # on: see config.log_path().
 DEFAULT_LOG = os.path.join(PERSONAL_DIR, "ime_log.jsonl")
+# Optional domain packs (packs.py): those that ship with the code, and the user's own.
+BUILTIN_PACKS = os.path.join(ROOT, "packs")
+USER_PACKS = os.path.join(SUPPORT, "packs")

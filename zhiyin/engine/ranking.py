@@ -41,12 +41,19 @@ def rank(engine, symbols, raw_keys=None):
         scores.seconds = 0.0
     ranking = Ranking(engine, symbols, costs)
     ranked = ranking.order()
+    # A pack's name typed as is looks mistyped to the LM, which hardly knows it.
+    if costs[ranked[0]] == 0 and engine.lexicon.pack_bonus_in(ranked[0]):
+        return ranked, _timing(start, scores, ranking)
     rescued_swap = False
     if scores and engine.swaps and len(symbols) >= 2:
         ranked, rescued_swap = reorder.rescue(engine, symbols, ranked, costs)
     if not rescued_swap and scores and engine.fuzzy and len(symbols) >= 3 and not any(is_mixed_cjk_latin(w) for w in ranked[:4]):
         ranked = fuzzy.rescue(engine, symbols, ranked, costs=costs)
-    return ranked, {
+    return ranked, _timing(start, scores, ranking)
+
+
+def _timing(start, scores, ranking):
+    return {
         "total": 1000 * (time.perf_counter() - start),
         "lm": 1000 * scores.seconds if scores else 0.0,
         "scored": len(ranking.scored),
@@ -95,6 +102,11 @@ class Ranking:
         for word in copied:
             if word in self._scored_set:
                 self._adjust[word] = self._adjust.get(word, 0.0) + tuning.BOOST_BONUS
+        if engine.lexicon.pack_bonus:
+            for word in self.scored:
+                bonus = self._pack_bonus(word)
+                if bonus:
+                    self._adjust[word] = self._adjust.get(word, 0.0) + bonus
         if tuning.FULL_CHAR_BONUS > 0.0 and not has_tone(symbols) and not getattr(engine, "_last_abbreviated", True):
             cb = tuning.FULL_CHAR_BONUS
             for word in self.scored:
@@ -114,6 +126,16 @@ class Ranking:
                         delta -= pen * word.count("妳")
                     if delta:
                         self._adjust[word] = self._adjust.get(word, 0.0) + delta
+
+    def _pack_bonus(self, word):
+        """What `word` gains for the domain packs' words in it (see tuning.PACK_BONUS)."""
+        bonus = self.engine.lexicon.pack_bonus_in(word)
+        if not bonus or self.fusion is None or self.costs[word] > 0:
+            return 0.0
+        alignment = self.fusion.typing.alignment(word, "".join(self.symbols))
+        if alignment is None:
+            return 0.0
+        return bonus * (1 - (alignment.first_only + alignment.part) / len(word))
 
     def _words_to_score(self, copied):
         uni, readings, top_k = self.personal.uni, self.engine.lexicon.readings, self.engine.top_k
@@ -623,12 +645,13 @@ class Ranking:
                 nats = ng_w * fusion.logp(w) + self._keys_logps.get(w, 0.0)
                 self._adjust[w] = nats
             # Apply the exact same shift as top1 so scores are 100% comparable!
-            base_top1_raw = ng_w * fusion.logp(top1) + self._keys_logps.get(top1, 0.0)
+            # (Its pack bonus is its own: a homophone may break the pack's word.)
+            base_top1_raw = ng_w * fusion.logp(top1) + self._keys_logps.get(top1, 0.0) + self._pack_bonus(top1)
             top1_shift = self._adjust.get(top1, 0.0) - base_top1_raw
             if tuning.FULL_CHAR_BONUS > 0.0 and not toned and not getattr(self.engine, "_last_abbreviated", True):
                 top1_shift -= tuning.FULL_CHAR_BONUS * len(top1)
             for w in new_cands:
-                self._adjust[w] += top1_shift
+                self._adjust[w] += top1_shift + self._pack_bonus(w)
         if tuning.FULL_CHAR_BONUS > 0.0 and not toned and not getattr(self.engine, "_last_abbreviated", True):
             cb = tuning.FULL_CHAR_BONUS
             for w in new_cands:

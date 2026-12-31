@@ -73,6 +73,7 @@ private enum Key {
 final class ZhiyinInputController: IMKInputController {
     private static let panel = CandidatePanel(theme: Settings.panelTheme)
     private static var customThemeEditor: CustomThemeWindowController?
+    private static var domainPacksWindow: DomainPacksWindowController?
     static var activePanel: CandidatePanel { panel }
 
     private let engineClientId = EngineClient.shared.allocateClientId()
@@ -143,6 +144,8 @@ final class ZhiyinInputController: IMKInputController {
             addToggle("用數字鍵選標點", Settings.numberPicksMark, #selector(toggleNumberPicksMark(_:)))
         }
         addThemeMenu(to: menu)
+        // Top-level and opening a window, for the reason given at addThemeMenu.
+        menu.addItem(NSMenuItem(title: "領域詞包…", action: #selector(openDomainPacks(_:)), keyEquivalent: ""))
         menu.addItem(.separator())
         addScreenItems(to: menu)
         menu.addItem(.separator())
@@ -251,6 +254,14 @@ final class ZhiyinInputController: IMKInputController {
             }
             Self.customThemeEditor = editor
             editor.showEditor(currentTheme: Settings.panelTheme)
+        }
+    }
+
+    @objc func openDomainPacks(_ sender: Any?) {
+        DispatchQueue.main.async {
+            let packsWindow = Self.domainPacksWindow ?? DomainPacksWindowController()
+            Self.domainPacksWindow = packsWindow
+            packsWindow.showPacks()
         }
     }
 

@@ -26,6 +26,14 @@ MODERN_WEIGHT = float(os.environ.get("ZHIYIN_MODERN_WEIGHT", "1"))
 # Clean modern multi-domain terminology (data/corpora/domain/{lexicon.txt,counts.occ}):
 # additive only for words absent from McBopomofo & PTT, on McBopomofo's phrase.occ scale.
 DOMAIN_WEIGHT = float(os.environ.get("ZHIYIN_DOMAIN_WEIGHT", "1"))
+# Nats a word that only an optional domain pack knows (packs.py) gains per
+# character after its first, times the share of syllables typed whole: the
+# whole text's where candidates are ranked, the word's own while the LM joins
+# words. The LM and the n-gram have hardly seen such names, so without it the
+# commoner homophones win (奈世恩 over 耐適恩). None for the first
+# character, as short words collide the most (爽世 with 雙手), and none for
+# initials alone, which say too little to prefer a rare name (ㄋㄕㄣ is 女神).
+PACK_BONUS = float(os.environ.get("ZHIYIN_PACK_BONUS", "5"))
 PHRASE_READINGS = 16  # readings indexed per learned phrase (its pieces' combined, commonest first)
 
 # ------------------------------------------------------------ the LM

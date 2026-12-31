@@ -22,6 +22,8 @@ def read_config():
       sync_dir  the shared folder for the counts (ime/sync.py enable)
       log       true: keep the typing log at DEFAULT_LOG; a path: keep it
                 there; false or absent: no log (ime/settings.py log on|off)
+      enabled_packs  ids of the domain packs turned on; absent: none
+                (packs.py, ime/settings.py packs)
     """
     adopt_old_support()
     try:

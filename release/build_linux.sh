@@ -9,6 +9,7 @@
 #                              char_ngram.py, platforms.py
 #   engine/ime/                server.py, sync.py, settings.py, linux/ibus/ibus_zhiyin.py,
 #                              linux/ibus/zhiyin.png
+#   engine/packs/              the optional domain packs
 #   engine/BUNDLED             marks a bundled run (user data -> ~/.local/share/zhiyin)
 #   data/                      McBopomofo lexicon, PTT n-gram table, Qwen3-0.6B GGUF
 #   install.sh / uninstall.sh  one-command installer & uninstaller (installs to /opt/zhiyin)
@@ -140,6 +141,11 @@ for f in server.py sync.py settings.py; do
 done
 cp "$ROOT/ime/linux/ibus/ibus_zhiyin.py" "$ROOT/ime/linux/ibus/zhiyin.png" "$ENGINE/ime/linux/ibus/"
 chmod 755 "$ENGINE/ime/linux/ibus/ibus_zhiyin.py"
+for pack in "$ROOT"/packs/*/; do
+  dest="$ENGINE/packs/$(basename "$pack")"
+  mkdir -p "$dest"
+  install -m 0644 "$pack/pack.json" "$pack/lexicon.txt" "$pack/counts.occ" "$dest/"
+done
 echo "Zhiyin $VERSION" > "$ENGINE/BUNDLED"
 
 "$PY" -I -m compileall -q --invalidation-mode unchecked-hash "$ENGINE" || die "the engine does not compile"
@@ -318,6 +324,7 @@ sys.path.insert(0, '$ENGINE/zhiyin')
 import engine, llama_lm, llama_cpp
 assert engine.BUNDLED and os.path.samefile(engine.DATA, '$STAGE/data'), engine.DATA
 assert engine.PERSONAL.startswith('$SMOKE_HOME/'), engine.PERSONAL
+assert set(engine.find_packs()) == {'acg', 'medical', 'taiwan_local'} and not engine.enabled_packs(), engine.find_packs()
 assert os.path.isfile(engine.GGUF_MODEL) and os.path.isfile(engine.NGRAM)
 from engine.v03_ranker import PureNumpyLGBM
 assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0829_monotone_lgbm.txt'))

@@ -1051,6 +1051,210 @@ private final class PunctuationRow: NSButton {
     }
 }
 
+// MARK: - Domain Packs Window
+
+/// One optional domain pack, as the daemon's `list_packs` describes it
+/// (ime/server.py).
+struct DomainPack: Equatable {
+    let id: String
+    let name: String
+    let description: String
+    let count: Int
+    let builtin: Bool
+    var enabled: Bool
+
+    init?(_ reply: [String: Any]) {
+        guard let id = reply["id"] as? String, let name = reply["name"] as? String else { return nil }
+        self.id = id
+        self.name = name
+        description = reply["description"] as? String ?? ""
+        count = reply["count"] as? Int ?? 0
+        builtin = reply["builtin"] as? Bool ?? true
+        enabled = reply["enabled"] as? Bool ?? false
+    }
+}
+
+/// Floating window that turns the optional domain packs on and off. The daemon
+/// finds the packs, saves the choice and applies it at once; this window only
+/// asks. Opened from a top-level menu entry, as `CustomThemeWindowController` is.
+final class DomainPacksWindowController: NSWindowController {
+    /// What the checkboxes show: the daemon's last answer plus clicks it has
+    /// not answered yet.
+    private(set) var packs: [DomainPack] = []
+    private(set) var statusText = ""
+
+    private var confirmed: [DomainPack] = []  // the daemon's last answer
+    private let clientId = EngineClient.shared.allocateClientId()
+    private var generation = 0  // of the last request sent; earlier answers are ignored
+    /// A click has not been answered yet. Asking for the list meanwhile would
+    /// cancel it, as the client skips a request once there is a newer one.
+    private var applying = false {
+        didSet { refreshButton.isEnabled = !applying }
+    }
+    private let refreshButton = NSButton(title: "重新整理", target: nil, action: nil)
+    private let scrollView = NSScrollView()
+    private let statusLabel = NSTextField(labelWithString: "")
+
+    private static let size = NSSize(width: 440, height: 340)
+    private static let margin: CGFloat = 18
+
+    init() {
+        let win = NSPanel(
+            contentRect: NSRect(origin: .zero, size: Self.size),
+            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "知音 — 領域詞包"
+        win.level = .floating
+        win.hidesOnDeactivate = false
+        win.isFloatingPanel = true
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.isReleasedWhenClosed = false
+        win.center()
+        super.init(window: win)
+        buildUI(in: win)
+    }
+
+    required init?(coder: NSCoder) { fatalError("DomainPacksWindowController is created in code") }
+
+    deinit {
+        EngineClient.shared.releaseClientId(clientId)
+    }
+
+    func showPacks() {
+        window?.orderFrontRegardless()
+        window?.makeKey()
+        refresh()
+    }
+
+    /// Asks the daemon again which packs there are and which are on.
+    func refresh() {
+        guard !applying else { return }
+        setStatus(packs.isEmpty ? "讀取中…" : "")
+        ask(["op": "list_packs"], failure: "引擎還沒準備好，請稍後按「重新整理」。", success: "")
+    }
+
+    /// What a checkbox does.
+    func setPack(_ id: String, enabled: Bool) {
+        guard let index = packs.firstIndex(where: { $0.id == id }) else { return }
+        packs[index].enabled = enabled
+        setStatus("套用中…")
+        applying = true
+        // The whole choice each time, so the last of several quick clicks is enough.
+        ask(
+            ["op": "set_packs", "enabled": packs.filter(\.enabled).map(\.id)],
+            failure: "無法確認是否已套用，請按「重新整理」。",
+            success: "已套用，下一次選字就會生效。"
+        )
+    }
+
+    private func ask(_ request: [String: Any], failure: String, success: String) {
+        let mine = EngineClient.shared.nextGeneration(for: clientId)
+        generation = mine
+        EngineClient.shared.request(request, generation: mine, clientId: clientId) { [weak self] reply in
+            guard let self = self, mine == self.generation else { return }
+            self.applying = false
+            if reply?["ok"] as? Bool == true, let listed = reply?["packs"] as? [[String: Any]] {
+                self.confirmed = listed.compactMap(DomainPack.init)
+                self.setStatus(self.confirmed.isEmpty ? "沒有找到任何詞包。" : success)
+            } else {
+                self.setStatus(failure)
+            }
+            self.packs = self.confirmed
+            self.rebuildRows()
+        }
+    }
+
+    private func setStatus(_ text: String) {
+        statusText = text
+        statusLabel.stringValue = text
+    }
+
+    // MARK: Layout
+
+    private func buildUI(in win: NSWindow) {
+        let root = FlippedView(frame: NSRect(origin: .zero, size: Self.size))
+        win.contentView = root
+        let width = Self.size.width - 2 * Self.margin
+
+        let hint = NSTextField(wrappingLabelWithString: "勾選後，該領域的專有名詞會加入候選字。沒有用到的領域建議關閉，以免影響平常選字。")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: Self.margin, y: 14, width: width, height: 30)
+        root.addSubview(hint)
+
+        refreshButton.target = self
+        refreshButton.action = #selector(refreshClicked(_:))
+        refreshButton.controlSize = .small
+        refreshButton.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        refreshButton.sizeToFit()
+        let footerY = Self.size.height - 34
+        refreshButton.frame.origin = NSPoint(x: Self.size.width - Self.margin - refreshButton.frame.width, y: footerY)
+        root.addSubview(refreshButton)
+
+        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.frame = NSRect(
+            x: Self.margin, y: footerY + 4, width: refreshButton.frame.minX - Self.margin - 8, height: 16)
+        root.addSubview(statusLabel)
+
+        scrollView.frame = NSRect(x: Self.margin, y: 52, width: width, height: footerY - 52 - 10)
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        root.addSubview(scrollView)
+    }
+
+    /// One card per pack: a checkbox with the name, the number of words on the
+    /// right, and the description below.
+    private func rebuildRows() {
+        let list = FlippedView(frame: NSRect(origin: .zero, size: scrollView.contentSize))
+        let width = list.frame.width
+        let inset: CGFloat = 12
+        var y: CGFloat = 0
+        for (index, pack) in packs.enumerated() {
+            let checkbox = NSButton(checkboxWithTitle: pack.name, target: self, action: #selector(packClicked(_:)))
+            checkbox.tag = index
+            checkbox.state = pack.enabled ? .on : .off
+            checkbox.font = .systemFont(ofSize: 13, weight: .medium)
+            checkbox.lineBreakMode = .byTruncatingTail
+            checkbox.frame = NSRect(x: inset, y: 9, width: width - 2 * inset - 100, height: 18)
+
+            let count = NSTextField(labelWithString: "\(pack.builtin ? "" : "自訂，")\(pack.count) 詞")
+            count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            count.textColor = .secondaryLabelColor
+            count.alignment = .right
+            count.frame = NSRect(x: width - inset - 96, y: 11, width: 96, height: 15)
+
+            let detail = NSTextField(wrappingLabelWithString: pack.description)
+            detail.font = .systemFont(ofSize: 11)
+            detail.textColor = .secondaryLabelColor
+            let detailWidth = width - 2 * inset - 20
+            let detailHeight = pack.description.isEmpty
+                ? 0 : ceil(detail.sizeThatFits(NSSize(width: detailWidth, height: .greatestFiniteMagnitude)).height)
+            detail.frame = NSRect(x: inset + 20, y: 30, width: detailWidth, height: detailHeight)
+
+            let card = SettingsGroupCard(frame: NSRect(x: 0, y: y, width: width, height: 30 + detailHeight + 9))
+            [checkbox, count, detail].forEach(card.addSubview)
+            list.addSubview(card)
+            y = card.frame.maxY + 8
+        }
+        list.setFrameSize(NSSize(width: width, height: max(y, scrollView.contentSize.height)))
+        scrollView.documentView = list
+    }
+
+    @objc private func packClicked(_ sender: NSButton) {
+        guard packs.indices.contains(sender.tag) else { return }
+        setPack(packs[sender.tag].id, enabled: sender.state == .on)
+    }
+
+    @objc private func refreshClicked(_ sender: Any?) {
+        refresh()
+    }
+}
+
 // MARK: - Live Theme Picker & Customizer Window
 
 /// Floating macOS window for picking any of the 7 built-in themes or

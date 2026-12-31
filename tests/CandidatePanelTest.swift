@@ -8,7 +8,8 @@ final class EngineClient {
     private var generation = 0
     private var pendingCompletion: (([String: Any]?) -> Void)?
     var deferNextReply = false
-    var nextReply: [String: Any] = ["candidates": ["我", "喔", "握", "臥"], "total": 4]
+    var nextReply: [String: Any]? = ["candidates": ["我", "喔", "握", "臥"], "total": 4]
+    private(set) var lastRequest: [String: Any] = [:]
 
     func send(_ object: [String: Any]) {}
     func startServerIfNeeded() {}
@@ -19,6 +20,7 @@ final class EngineClient {
         return generation
     }
     func request(_ object: [String: Any], generation: Int, clientId: Int = 0, completion: @escaping ([String: Any]?) -> Void) {
+        lastRequest = object
         if deferNextReply {
             pendingCompletion = completion
             return
@@ -249,6 +251,72 @@ editor.applyPickedColor(NSColor(srgbRed: 0x11 / 255.0, green: 0x22 / 255.0, blue
 precondition(editor.config.backgroundColor == "#112233")
 editor.closeColorPicker()
 precondition(!editor.isColorPickerVisible)
+
+// 5. Domain packs: a top-level menu entry opening a non-activating window
+//    whose checkboxes send the whole choice to the daemon.
+guard let packsMenuItem = controller.menu().item(withTitle: "領域詞包…"),
+      packsMenuItem.submenu == nil,
+      let packsAction = packsMenuItem.action else {
+    fatalError("Missing top-level 領域詞包 menu item")
+}
+func packsReply(acg: Bool, medical: Bool) -> [String: Any] {
+    ["ok": true, "packs": [
+        ["id": "acg", "name": "動漫遊戲", "description": "角色與作品名", "count": 210, "builtin": true, "enabled": acg],
+        ["id": "medical", "name": "醫藥", "description": "藥名與臨床詞", "count": 156, "builtin": true, "enabled": medical],
+    ]]
+}
+EngineClient.shared.deferNextReply = false
+EngineClient.shared.nextReply = packsReply(acg: false, medical: true)
+precondition(NSApp.sendAction(packsAction, to: controller, from: imkSender))
+// The window opens on the next turns of the main queue.
+let deadline = Date().addingTimeInterval(5)
+while EngineClient.shared.lastRequest["op"] as? String != "list_packs", Date() < deadline {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+}
+precondition(EngineClient.shared.lastRequest["op"] as? String == "list_packs")
+guard let opened = NSApp.windows.first(where: { $0.title.contains("領域詞包") }) as? NSPanel else {
+    fatalError("The menu item did not open the domain packs window")
+}
+precondition(opened.isVisible && opened.styleMask.contains(.nonactivatingPanel))
+opened.close()
+
+func checkboxes(in view: NSView) -> [NSButton] {
+    view.subviews.flatMap { sub -> [NSButton] in
+        if let button = sub as? NSButton, button.title != "重新整理" { return [button] }
+        return checkboxes(in: sub)
+    }
+}
+let packsWindow = DomainPacksWindowController()
+packsWindow.showPacks()
+let boxes = checkboxes(in: packsWindow.window!.contentView!)
+precondition(boxes.map(\.title) == ["動漫遊戲", "醫藥"])
+precondition(boxes.map(\.state) == [.off, .on])
+
+// A click sends every pack that should be on, and the daemon's answer is shown.
+EngineClient.shared.nextReply = packsReply(acg: true, medical: true)
+boxes[0].performClick(nil)
+precondition(EngineClient.shared.lastRequest["op"] as? String == "set_packs")
+precondition(EngineClient.shared.lastRequest["enabled"] as? [String] == ["acg", "medical"])
+precondition(packsWindow.packs.map(\.enabled) == [true, true])
+
+// Two quick clicks: the second carries both, though the first is unanswered.
+EngineClient.shared.deferNextReply = true
+packsWindow.setPack("acg", enabled: false)
+packsWindow.setPack("medical", enabled: false)
+precondition(EngineClient.shared.lastRequest["enabled"] as? [String] == [])
+packsWindow.refresh()  // must not cancel them
+precondition(EngineClient.shared.lastRequest["op"] as? String == "set_packs")
+EngineClient.shared.nextReply = packsReply(acg: false, medical: false)
+EngineClient.shared.flushPendingReply()
+EngineClient.shared.deferNextReply = false
+precondition(packsWindow.packs.map(\.enabled) == [false, false])
+
+// No daemon: the checkboxes go back to its last answer, and the window says so.
+EngineClient.shared.nextReply = nil
+packsWindow.setPack("acg", enabled: true)
+precondition(packsWindow.packs.map(\.enabled) == [false, false])
+precondition(packsWindow.statusText.contains("重新整理"))
+packsWindow.close()
 
 panel.hide()
 

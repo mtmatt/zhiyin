@@ -8,6 +8,7 @@
 #                               char_ngram.py, platforms.py
 #   engine\ime\                 server.py, sync.py, settings.py,
 #                               windows\pime\{zhiyin_pime.py,ime.json,zhiyin.ico}
+#   engine\packs\               the optional domain packs
 #   engine\BUNDLED              marks a bundled run (user data -> %LOCALAPPDATA%\Zhiyin)
 #   data\                       McBopomofo lexicon, PTT n-gram table, Qwen3-0.6B GGUF
 #   install.bat / install.ps1   double-click installer (installs to C:\Program Files\Zhiyin)
@@ -145,6 +146,13 @@ try {
     }
     foreach ($f in @("zhiyin_pime.py", "ime.json", "zhiyin.ico")) {
         Copy-Item (Join-Path $Root "ime\windows\pime\$f") (Join-Path $Engine "ime\windows\pime\$f")
+    }
+    foreach ($pack in Get-ChildItem -Directory (Join-Path $Root "packs")) {
+        $dst = Join-Path $Engine "packs\$($pack.Name)"
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        foreach ($f in @("pack.json", "lexicon.txt", "counts.occ")) {
+            Copy-Item (Join-Path $pack.FullName $f) (Join-Path $dst $f)
+        }
     }
     Set-Content -Path (Join-Path $Engine "BUNDLED") -Value "Zhiyin $Version" -Encoding UTF8 -NoNewline
 
@@ -319,6 +327,7 @@ sys.path.insert(0, r'$Engine\zhiyin')
 import engine, llama_lm, llama_cpp
 assert engine.BUNDLED and os.path.samefile(engine.DATA, r'$Stage\data'), engine.DATA
 assert engine.PERSONAL.startswith(r'$SmokeLocal'), engine.PERSONAL
+assert set(engine.find_packs()) == {'acg', 'medical', 'taiwan_local'} and not engine.enabled_packs(), engine.find_packs()
 assert os.path.isfile(engine.GGUF_MODEL) and os.path.isfile(engine.NGRAM)
 from engine.v03_ranker import PureNumpyLGBM
 assert os.path.isfile(os.path.join(engine.V03_MODELS, 'a0829_monotone_lgbm.txt'))

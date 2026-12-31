@@ -159,6 +159,8 @@ In the input menu (the menu bar's input source icon), off unless noted:
   with custom colors, opacity, corner radius, system glass, pill vs. accent bar,
   and JSON file import/export), saving custom themes to and hot-reloading from
   `~/Library/Application Support/Zhiyin/theme.json`.
+- **領域詞包…** — opens a window that lists the optional
+  [domain packs](#domain-packs); checking one turns it on at once.
 - **參考畫面上的字** — as a message is started in an empty text field, the
   text above the field in the same window (in a chat, the last messages) is
   read through Accessibility, and its words rank higher: answers repeat them.
@@ -171,6 +173,41 @@ In the input menu (the menu bar's input source icon), off unless noted:
   ad-hoc signed build (`ime/macos/build.sh`) needs it again after every build.
   Remove 知音 from the list in System Settings first, then turn the item off
   and on.
+
+## Domain packs
+
+Names of one field, which would get in most people's way, are kept out of the
+lexicon and in packs, all off by default. With none on, the ranking is exactly
+as without them. The packs that ship, in `packs/`:
+
+| Pack           | Words                                                     |
+| -------------- | --------------------------------------------------------- |
+| `acg`          | Anime, game and VTuber names as Taiwan writes them        |
+| `medical`      | Drug names sold in Taiwan, departments, diseases, tests   |
+| `taiwan_local` | Metro, light rail and high speed rail stations, landmarks |
+
+Turn them on and off in the input menu on macOS (**領域詞包…**), or on any
+system with
+
+```bash
+.venv/bin/python ime/settings.py packs list
+.venv/bin/python ime/settings.py packs enable acg      # or disable
+.venv/bin/python ime/settings.py packs import ~/my-pack
+.venv/bin/python ime/settings.py packs remove my-pack  # imported ones only
+```
+
+A running daemon uses the change from the next key on, without a restart. The
+choice is `enabled_packs` in `config.json`, and imported packs are in `packs/`
+beside it. A pack is a folder of `pack.json`, `lexicon.txt` and `counts.occ`
+(the format is in `zhiyin/engine/packs.py`); `tools/build_packs.py` makes one
+from a plain list of words, adding their Zhuyin, and refuses simplified
+characters and words whose reading it cannot tell. The lists of the packs that
+ship are in `tools/pack_sources/`; `tools/build_packs.py --check` tells whether
+`packs/` is up to date with them.
+
+A pack's word gains `PACK_BONUS` (`zhiyin/engine/tuning.py`) where its
+syllables are typed whole, as the LM hardly knows such names; typed by its
+initials alone, it stays behind the common words.
 
 ## English terms
 
