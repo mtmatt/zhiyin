@@ -8,16 +8,18 @@ final class EngineClient {
     var mockCandidates = ["我"]
     func send(_ object: [String: Any]) { sent.append(object) }
     func startServerIfNeeded() {}
+    func allocateClientId() -> Int { 1 }
+    func releaseClientId(_ clientId: Int) {}
     private var generation = 0
-    func nextGeneration() -> Int {
+    func nextGeneration(for clientId: Int = 0) -> Int {
         generation += 1
         return generation
     }
-    func request(_ object: [String: Any], generation: Int, completion: ([String: Any]?) -> Void) {
+    func request(_ object: [String: Any], generation: Int, clientId: Int = 0, completion: ([String: Any]?) -> Void) {
         send(object)
         completion(["candidates": mockCandidates])
     }
-    func waitOrRequestSync(_ object: [String: Any], generation: Int) -> [String: Any]? {
+    func waitOrRequestSync(_ object: [String: Any], generation: Int, clientId: Int = 0) -> [String: Any]? {
         fatalError("The test client answers immediately")
     }
 }

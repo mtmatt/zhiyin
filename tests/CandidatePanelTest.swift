@@ -12,11 +12,13 @@ final class EngineClient {
 
     func send(_ object: [String: Any]) {}
     func startServerIfNeeded() {}
-    func nextGeneration() -> Int {
+    func allocateClientId() -> Int { 1 }
+    func releaseClientId(_ clientId: Int) {}
+    func nextGeneration(for clientId: Int = 0) -> Int {
         generation += 1
         return generation
     }
-    func request(_ object: [String: Any], generation: Int, completion: @escaping ([String: Any]?) -> Void) {
+    func request(_ object: [String: Any], generation: Int, clientId: Int = 0, completion: @escaping ([String: Any]?) -> Void) {
         if deferNextReply {
             pendingCompletion = completion
             return
@@ -28,7 +30,7 @@ final class EngineClient {
         pendingCompletion = nil
         cb?(nextReply)
     }
-    func waitOrRequestSync(_ object: [String: Any], generation: Int) -> [String: Any]? {
+    func waitOrRequestSync(_ object: [String: Any], generation: Int, clientId: Int = 0) -> [String: Any]? {
         nextReply
     }
 }

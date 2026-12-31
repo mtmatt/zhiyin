@@ -11,8 +11,10 @@ final class EngineClient {
 
     private let queue = DispatchQueue(label: "org.zhiyin.engine")
     private let generationLock = NSLock()
-    private var generation = 0  // bumped per keystroke; older rank requests are skipped
-    private var currentInFlight: InFlight?
+    private var nextClientId = 1
+    private var generations: [Int: Int] = [:]  // bumped per keystroke per controller; older rank requests are skipped
+    private var currentInFlight: [Int: InFlight] = [:]
+    private var lastCompleted: [Int: (generation: Int, reply: [String: Any])] = [:]
     private var fd: Int32 = -1
     private var buffer = Data()
     private var lastLaunch: Date?
@@ -20,58 +22,94 @@ final class EngineClient {
     private let serverCommand: DaemonCommand?
     private let serverLog: String
 
-    private init() {
+    init(socketPath: String? = nil, serverCommand: DaemonCommand? = DaemonCommand.current) {
         let support = (NSHomeDirectory() as NSString)
             .appendingPathComponent("Library/Application Support/Zhiyin")
-        socketPath = (support as NSString).appendingPathComponent("engine.sock")
-        serverLog = (support as NSString).appendingPathComponent("server.log")
-        serverCommand = DaemonCommand.current
+        self.socketPath = socketPath ?? (support as NSString).appendingPathComponent("engine.sock")
+        self.serverLog = (support as NSString).appendingPathComponent("server.log")
+        self.serverCommand = serverCommand
     }
 
-    /// Marks every earlier `request` as stale and returns the new generation.
-    func nextGeneration() -> Int {
+    /// Allocates an isolated client ID so one input controller's `clear()` /
+    /// `deactivateServer()` never cancels another controller's in-flight rank.
+    func allocateClientId() -> Int {
         generationLock.lock()
         defer { generationLock.unlock() }
-        generation += 1
-        return generation
+        let id = nextClientId
+        nextClientId += 1
+        return id
     }
 
-    private func isCurrent(_ mine: Int) -> Bool {
+    func releaseClientId(_ clientId: Int) {
         generationLock.lock()
         defer { generationLock.unlock() }
-        return mine == generation
+        generations.removeValue(forKey: clientId)
+        currentInFlight.removeValue(forKey: clientId)
+        lastCompleted.removeValue(forKey: clientId)
     }
 
-    /// Runs the request off the main thread unless a newer generation has begun
-    /// by the time it reaches the queue; `completion` runs on the main thread,
-    /// with nil when the request was skipped or failed.
-    func request(_ object: [String: Any], generation mine: Int,
+    /// Marks every earlier `request` for `clientId` as stale and returns the new generation.
+    func nextGeneration(for clientId: Int = 0) -> Int {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        let next = (generations[clientId] ?? 0) + 1
+        generations[clientId] = next
+        lastCompleted.removeValue(forKey: clientId)
+        return next
+    }
+
+    private func isCurrent(_ mine: Int, for clientId: Int) -> Bool {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return mine == (generations[clientId] ?? 0)
+    }
+
+    /// Runs the request off the main thread unless a newer generation for the
+    /// same `clientId` has begun by the time it reaches the queue; `completion`
+    /// runs on the main thread, with nil when the request was skipped or failed.
+    func request(_ object: [String: Any], generation mine: Int, clientId: Int = 0,
                  completion: @escaping ([String: Any]?) -> Void) {
         let flight = InFlight(generation: mine)
         generationLock.lock()
-        currentInFlight = flight
+        currentInFlight[clientId] = flight
         generationLock.unlock()
         queue.async {
-            let reply = self.isCurrent(mine) ? self.roundTrip(object) : nil
-            flight.finish(reply)
+            let reply = self.isCurrent(mine, for: clientId) ? self.roundTrip(object) : nil
             self.generationLock.lock()
-            if self.currentInFlight === flight { self.currentInFlight = nil }
+            if let reply = reply, mine == (self.generations[clientId] ?? 0) {
+                self.lastCompleted[clientId] = (generation: mine, reply: reply)
+            }
+            if self.currentInFlight[clientId] === flight {
+                self.currentInFlight.removeValue(forKey: clientId)
+            }
             self.generationLock.unlock()
+            flight.finish(reply)
             DispatchQueue.main.async { completion(reply) }
         }
     }
 
-    /// Reuses an in-flight async `request` for `generation` if one is already
-    /// queued/running, otherwise sends a synchronous request. Avoids duplicate
-    /// IPC + ranking when Enter is pressed while the last keystroke is in flight.
-    func waitOrRequestSync(_ object: [String: Any], generation mine: Int,
-                           timeout: TimeInterval = 0.3) -> [String: Any]? {
+    /// Reuses an in-flight (or just-completed) async `request` for `generation`
+    /// on `clientId` if available, otherwise sends a synchronous request.
+    /// Avoids duplicate IPC + ranking when Enter is pressed while the last
+    /// keystroke is in flight or before its main-thread callback has run.
+    func waitOrRequestSync(_ object: [String: Any], generation mine: Int, clientId: Int = 0,
+                           timeout: TimeInterval = 1.2) -> [String: Any]? {
         generationLock.lock()
-        let flight = (currentInFlight?.generation == mine) ? currentInFlight : nil
+        if let done = lastCompleted[clientId], done.generation == mine {
+            generationLock.unlock()
+            return done.reply
+        }
+        let flight = (currentInFlight[clientId]?.generation == mine) ? currentInFlight[clientId] : nil
         generationLock.unlock()
         if let flight = flight {
+            let deadline = Date().addingTimeInterval(timeout)
             guard flight.group.wait(timeout: .now() + timeout) == .success else { return nil }
-            return flight.reply
+            if let reply = flight.reply { return reply }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0.05 {
+                return requestSync(object, timeout: remaining)
+            }
+            return nil
         }
         return requestSync(object, timeout: timeout)
     }
@@ -79,7 +117,7 @@ final class EngineClient {
     /// Waits at most `timeout` seconds for the reply, so a stalled daemon can
     /// never freeze the app the user is typing in; nil on timeout or failure.
     /// A late reply is still read off the socket and discarded.
-    func requestSync(_ object: [String: Any], timeout: TimeInterval = 0.3) -> [String: Any]? {
+    func requestSync(_ object: [String: Any], timeout: TimeInterval = 1.2) -> [String: Any]? {
         let done = DispatchSemaphore(value: 0)
         let box = ReplyBox()
         queue.async {
@@ -142,37 +180,50 @@ final class EngineClient {
     }
 
     private func roundTrip(_ object: [String: Any]) -> [String: Any]? {
-        guard connect(),
-              var data = try? JSONSerialization.data(withJSONObject: object)
-        else { return nil }
+        guard var data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
         data.append(0x0A)
-        let written = data.withUnsafeBytes { raw -> Bool in
-            var offset = 0
-            while offset < raw.count {
-                let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
-                if n <= 0 { return false }
-                offset += n
+        // If we reused an existing socket and the daemon closed/restarted it
+        // (EPIPE / EOF), reconnect once so a transient broken pipe never dumps
+        // raw Zhuyin on commit.
+        for attempt in 0..<2 {
+            let reused = fd >= 0
+            guard connect() else { return nil }
+            let written = data.withUnsafeBytes { raw -> Bool in
+                var offset = 0
+                while offset < raw.count {
+                    let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    if n <= 0 { return false }
+                    offset += n
+                }
+                return true
             }
-            return true
-        }
-        guard written else {
-            disconnect()
-            return nil
-        }
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        while true {
-            if let newline = buffer.firstIndex(of: 0x0A) {
-                let line = buffer.subdata(in: buffer.startIndex..<newline)
-                buffer.removeSubrange(buffer.startIndex...newline)
-                return (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
-            }
-            let n = read(fd, &chunk, chunk.count)
-            if n <= 0 {
-                disconnect()  // timeout or the daemon went away
+            if !written {
+                disconnect()
+                if reused && attempt == 0 { continue }
                 return nil
             }
-            buffer.append(contentsOf: chunk[0..<n])
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            var broken = false
+            while true {
+                if let newline = buffer.firstIndex(of: 0x0A) {
+                    let line = buffer.subdata(in: buffer.startIndex..<newline)
+                    buffer.removeSubrange(buffer.startIndex...newline)
+                    return (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+                }
+                let n = read(fd, &chunk, chunk.count)
+                if n <= 0 {
+                    let err = errno
+                    disconnect()  // timeout or the daemon went away
+                    let timedOut = (n < 0 && (err == EAGAIN || err == EWOULDBLOCK))
+                    broken = !timedOut
+                    break
+                }
+                buffer.append(contentsOf: chunk[0..<n])
+            }
+            if broken && reused && attempt == 0 { continue }
+            return nil
         }
+        return nil
     }
 
     private func launchServer() {

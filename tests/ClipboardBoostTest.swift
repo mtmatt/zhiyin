@@ -19,10 +19,12 @@ final class EngineClient {
     static let shared = EngineClient()
     private(set) var starts = 0
     func startServerIfNeeded() { starts += 1 }
+    func allocateClientId() -> Int { 1 }
+    func releaseClientId(_ clientId: Int) {}
     func send(_ object: [String: Any]) { fatalError("unexpected engine request on activation") }
-    func nextGeneration() -> Int { fatalError() }
-    func request(_ object: [String: Any], generation: Int, completion: ([String: Any]?) -> Void) { fatalError() }
-    func waitOrRequestSync(_ object: [String: Any], generation: Int) -> [String: Any]? { fatalError() }
+    func nextGeneration(for clientId: Int = 0) -> Int { fatalError() }
+    func request(_ object: [String: Any], generation: Int, clientId: Int = 0, completion: ([String: Any]?) -> Void) { fatalError() }
+    func waitOrRequestSync(_ object: [String: Any], generation: Int, clientId: Int = 0) -> [String: Any]? { fatalError() }
 }
 
 NSApplication.shared.setActivationPolicy(.prohibited)

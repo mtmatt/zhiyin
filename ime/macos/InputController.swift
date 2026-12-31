@@ -75,6 +75,7 @@ final class ZhiyinInputController: IMKInputController {
     private static var customThemeEditor: CustomThemeWindowController?
     static var activePanel: CandidatePanel { panel }
 
+    private let engineClientId = EngineClient.shared.allocateClientId()
     private var symbols: [String] = []
     private var rawKeys: [String] = []  // 1-to-1 raw keystrokes matching `symbols` (preserves Shift casing & _@:)
     private var cursor = 0  // where in `symbols` keys add and delete: before symbols[cursor]
@@ -116,6 +117,10 @@ final class ZhiyinInputController: IMKInputController {
     private var shiftAlone = false  // one Shift is down and nothing else happened since
     private var shiftDownAt: TimeInterval = 0  // when it went down (event time)
     private var lastFlags: UInt = 0  // raw modifier flags last seen (a flagsChanged, or the system's at activation)
+
+    deinit {
+        EngineClient.shared.releaseClientId(engineClientId)
+    }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
         let mask: NSEvent.EventTypeMask = [
@@ -698,10 +703,10 @@ final class ZhiyinInputController: IMKInputController {
     private func refresh(_ client: IMKTextInput) {
         let text = typed
         markSymbols(client)
-        let mine = EngineClient.shared.nextGeneration()
+        let mine = EngineClient.shared.nextGeneration(for: engineClientId)
         serial = mine
         showPanel(client)
-        EngineClient.shared.request(rankRequest(text), generation: mine) { [weak self] reply in
+        EngineClient.shared.request(rankRequest(text), generation: mine, clientId: engineClientId) { [weak self] reply in
             guard let self = self, mine == self.serial else { return }  // a newer key won
             self.accept(reply, for: text)
             self.showPanel(client)
@@ -715,14 +720,16 @@ final class ZhiyinInputController: IMKInputController {
     }
 
     private func accept(_ reply: [String: Any]?, for text: String) {
-        candidates = reply?["candidates"] as? [String] ?? []
-        total = reply?["total"] as? Int ?? candidates.count
-        lastMs = reply?["ms"] as? Double ?? 0
+        let ok = (reply?["ok"] as? Bool) ?? (reply != nil)
+        let usable = ok ? reply : nil
+        candidates = usable?["candidates"] as? [String] ?? []
+        total = usable?["total"] as? Int ?? candidates.count
+        lastMs = usable?["ms"] as? Double ?? 0
         rankedFor = text
-        hasRanking = reply != nil
+        hasRanking = usable != nil
         selected = 0
         if text == peak { peakShown = Array(candidates.prefix(pageSize)) }
-        status = reply == nil ? "排序服務啟動中…（Enter 送出注音）" : (candidates.isEmpty ? "沒有符合的詞" : "")
+        status = usable == nil ? "排序服務啟動中…（Enter 送出注音）" : (candidates.isEmpty ? "沒有符合的詞" : "")
     }
 
     private func move(by step: Int, client: IMKTextInput) {
@@ -749,7 +756,12 @@ final class ZhiyinInputController: IMKInputController {
     private func commit(_ pick: Pick, client: IMKTextInput, strict: Bool) {
         let text = typed
         if rankedFor != text || !hasRanking {
-            accept(EngineClient.shared.waitOrRequestSync(rankRequest(text), generation: serial), for: text)
+            accept(
+                EngineClient.shared.waitOrRequestSync(
+                    rankRequest(text), generation: serial, clientId: engineClientId
+                ),
+                for: text
+            )
         }
         let index: Int
         switch pick {
@@ -814,7 +826,7 @@ final class ZhiyinInputController: IMKInputController {
         hasRanking = false
         selected = 0
         status = ""
-        serial = EngineClient.shared.nextGeneration()  // drop replies still in flight
+        serial = EngineClient.shared.nextGeneration(for: engineClientId)  // drop replies still in flight
         Self.panel.hide()
     }
 
