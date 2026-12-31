@@ -93,7 +93,7 @@ final class EngineClient {
     /// Avoids duplicate IPC + ranking when Enter is pressed while the last
     /// keystroke is in flight or before its main-thread callback has run.
     func waitOrRequestSync(_ object: [String: Any], generation mine: Int, clientId: Int = 0,
-                           timeout: TimeInterval = 1.2) -> [String: Any]? {
+                           timeout: TimeInterval = 2.5) -> [String: Any]? {
         generationLock.lock()
         if let done = lastCompleted[clientId], done.generation == mine {
             generationLock.unlock()
@@ -117,7 +117,7 @@ final class EngineClient {
     /// Waits at most `timeout` seconds for the reply, so a stalled daemon can
     /// never freeze the app the user is typing in; nil on timeout or failure.
     /// A late reply is still read off the socket and discarded.
-    func requestSync(_ object: [String: Any], timeout: TimeInterval = 1.2) -> [String: Any]? {
+    func requestSync(_ object: [String: Any], timeout: TimeInterval = 2.5) -> [String: Any]? {
         let done = DispatchSemaphore(value: 0)
         let box = ReplyBox()
         queue.async {

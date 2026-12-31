@@ -363,8 +363,8 @@ class Service:
             symbols = req.get("symbols", "")
             if len(symbols) == 1:
                 task = ("symbol", symbols)
-            elif fast_gpu and len(symbols) >= 2 and isinstance(reply, dict) and reply.get("candidates"):
-                task = ("candidates", reply["candidates"][:16])
+            elif fast_gpu and 2 <= len(symbols) <= 6 and isinstance(reply, dict) and reply.get("candidates"):
+                task = ("candidates", reply["candidates"][:8])
         if task is None:
             return
         with self._state_lock:
@@ -709,6 +709,7 @@ def main():
             lm = eg.load_lm(quantize_bits=None if args.bf16 else eg.tuning.QUANTIZE_BITS)
             lm.reset("")
             lm.warmup_tree()
+            eg.ranking.warmup_polish_tables(engine.lexicon)
         except Exception as exc:  # keep serving with frequency ranking
             log(f"the LM did not load ({exc!r}); ranking by frequency only")
             return

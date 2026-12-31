@@ -41,11 +41,14 @@ class Precomputer:
         return self.lm.precompute_tokens([token for token, _, _ in leads[:k]]) if leads else 0
 
     def for_candidates(self, candidates, k):
-        """After a later key: the first k candidates in full, as the next word
-        may be one of them with more characters."""
+        """After a short word keystroke: the first k short candidates in full,
+        as the next key may extend one of them. Long sentence candidates are
+        skipped so background precompute never locks the engine or evicts
+        active prefix cache entries."""
         if k <= 0 or not self.lm.has_tree_kernel():
             return 0
-        prefixes = dict.fromkeys(tuple(self.lm.encode_cand(w)) for w in candidates[:k])
+        short = [w for w in candidates[:k] if len(w) <= 4]
+        prefixes = dict.fromkeys(tuple(self.lm.encode_cand(w)) for w in short)
         new = [p for p in prefixes if p and p not in self.lm._prefix_lp]
         return self.lm._eval_prefixes(new) if new else 0
 

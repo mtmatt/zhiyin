@@ -204,7 +204,12 @@ class CandidateSearch:
                 if len(text) >= tuning.BUT_LAST_MIN_CHARS:
                     self._offer_lattice_text(fusion, text)
         # With characters typed as their first symbol too (PREFIX_LATTICE):
-        # abbreviated input is rarely a word or a join found above.
+        # abbreviated input is rarely a word or a join found above. Long
+        # whole-syllable inputs (>= 12 symbols) are already covered by dag_join
+        # and the whole-syllable / but-last lattices above; running the wider
+        # prefix lattice over them adds 1M+ dict lookups on CPU with no benefit.
+        if not self.abbreviated and len(self.typed) >= 12:
+            return
         k = tuning.PREFIX_NBEST if self.abbreviated else tuning.PREFIX_NBEST_SPELLED
         if fusion.prefix_lattice is None or k <= 0:
             return

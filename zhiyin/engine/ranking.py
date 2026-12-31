@@ -30,6 +30,37 @@ from .mixed import is_mixed_cjk_latin
 from .zhuyin import has_tone
 
 
+def _polish_char_table(lex, toned):
+    """Build or return the cached syllable -> ordered characters table used by
+    `_homophone_polish`."""
+    cache_attr = "_polish_toned_chars" if toned else "_polish_toneless_chars"
+    syl_chars = getattr(lex, cache_attr, None)
+    if syl_chars is None:
+        tmp = {}
+        for ch, rs in lex.readings.items():
+            if len(ch) != 1 or not is_traditional(ch):
+                continue
+            c_occ = lex.occ.get(ch, 0)
+            for (syl,) in rs:
+                if not lex.reading_in_use(ch, syl):
+                    continue
+                k = syl if toned else toneless(syl)
+                tmp.setdefault(k, {})[ch] = max(tmp.get(k, {}).get(ch, -1), c_occ)
+        syl_chars = {
+            k: tuple(sorted(v, key=lambda x: -v[x]))
+            for k, v in tmp.items()
+        }
+        setattr(lex, cache_attr, syl_chars)
+    return syl_chars
+
+
+def warmup_polish_tables(lex):
+    """Pre-build both toned and toneless homophone-polish lookup tables off
+    the keystroke path (called at daemon startup)."""
+    _polish_char_table(lex, False)
+    _polish_char_table(lex, True)
+
+
 def rank(engine, symbols, raw_keys=None):
     """Ranked candidates and timings in ms: {'total', 'lm', 'scored'}."""
     ranked, costs, timing = _rank_all(engine, symbols, raw_keys)
@@ -472,25 +503,7 @@ class Ranking:
         typed = "".join(self.symbols)
         toned = has_tone(self.symbols)
         lex = self.engine.lexicon
-        # Build lazy syllable -> [(occ, char)] table on lexicon once (~1 ms)
-        cache_attr = "_polish_toned_chars" if toned else "_polish_toneless_chars"
-        syl_chars = getattr(lex, cache_attr, None)
-        if syl_chars is None:
-            tmp = {}
-            for ch, rs in lex.readings.items():
-                if len(ch) != 1 or not is_traditional(ch):
-                    continue
-                c_occ = lex.occ.get(ch, 0)
-                for (syl,) in rs:
-                    if not lex.reading_in_use(ch, syl):
-                        continue
-                    k = syl if toned else toneless(syl)
-                    tmp.setdefault(k, {})[ch] = max(tmp.get(k, {}).get(ch, -1), c_occ)
-            syl_chars = {
-                k: tuple(sorted(v, key=lambda x: -v[x]))
-                for k, v in tmp.items()
-            }
-            setattr(lex, cache_attr, syl_chars)
+        syl_chars = _polish_char_table(lex, toned)
 
         # Align `top1` characters to exact syllables in `typed` via DP
         n_ch = len(top1)

@@ -679,9 +679,11 @@ class ContextLM:
         self._last_tok_id = int(ids[-1])
         self._update_space_logz()
 
-    def warmup_tree(self, buckets=(8, 16, 32)):
-        """Pre-compile the common tree-attention shapes at startup so the first
-        keystrokes do not pay Metal JIT compilation latency."""
+    def warmup_tree(self, buckets=(8, 16, 32, 64, 128)):
+        """Pre-compile the common tree-attention shapes and CJK BPE prefix
+        table at startup so live keystrokes and long sentences never pay
+        Metal JIT compilation or 32K vocab decoding latency."""
+        self._ensure_cjk_prefix_map()
         if self._tree_fn is None or self._k_buf is None:
             return
         for b in buckets:
