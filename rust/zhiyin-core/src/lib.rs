@@ -9,11 +9,14 @@
 //!   - `reorder`: recovers Zhuyin typed out of order
 //!   - `fuzzy`: rescues input one wrong or missing key away
 
+pub mod adapters;
+pub mod candidates;
 pub mod char_ngram;
 pub mod cp950;
 pub mod english;
 pub mod english_wordlist;
 pub mod fuzzy;
+pub mod joining;
 pub mod lexicon;
 pub mod lgbm;
 pub mod lm_scores;

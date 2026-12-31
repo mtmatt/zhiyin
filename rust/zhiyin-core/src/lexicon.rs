@@ -12,10 +12,12 @@ pub mod zylx;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::cp950::is_traditional;
+use crate::english::EnglishSyllables;
 use crate::personal::{toneless, LexiconView, PackWords, PersonalModel};
+use crate::reorder::ReorderTables;
 use crate::tuning::Tuning;
 use crate::zhuyin::{build_valid_groups, is_cjk, is_subsequence, is_tone, normalize_syllable};
 
@@ -25,6 +27,8 @@ pub use zylx::{Lead, LexiconError};
 
 /// Typed groups whose matches are remembered.
 const MEMO_LIMIT: usize = 20_000;
+/// Words whose readings stay lent out past a change of the counts.
+const LENT_LIMIT: usize = 4096;
 /// Characters of the longest word the segmentation looks for.
 const SEGMENT_MAX_CHARS: usize = 8;
 
@@ -226,8 +230,8 @@ struct Memos {
 }
 
 /// The readings `LexiconView::word_readings` has lent out: that trait returns
-/// slices of owned strings, which nothing here holds. Only the few words the
-/// user adds or looks up are asked for that way.
+/// slices of owned strings, which nothing here holds. So do the traits of
+/// `adapters`, for the words that candidates are made of.
 #[derive(Default)]
 struct LentReadings(Mutex<HashMap<String, Arc<[Vec<String>]>>>);
 
@@ -242,7 +246,8 @@ impl LentReadings {
         let slice: *const [Vec<String>] = &**kept;
         // SAFETY: the slice is on the heap, where the Arc keeps it when the map
         // moves its entries. Through `&self` entries are only ever added;
-        // `clear` takes `&mut self`, so no slice lent out outlives its entry.
+        // `clear` and `limit` take `&mut self`, so no slice lent out outlives its
+        // entry.
         unsafe { &*slice }
     }
 
@@ -251,6 +256,14 @@ impl LentReadings {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    /// Forget them all if they are more than `limit`.
+    fn limit(&mut self, limit: usize) {
+        let lent = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if lent.len() > limit {
+            lent.clear();
+        }
     }
 }
 
@@ -296,6 +309,10 @@ pub struct Lexicon {
     matches_version: u64,
     memos: Mutex<Memos>,
     lent_readings: LentReadings,
+    /// Made when first asked for, and kept whatever packs come (as in Python).
+    pub(crate) reorder_tables: OnceLock<ReorderTables>,
+    /// Made when first asked for after the packs changed.
+    pub(crate) english_syllables: OnceLock<EnglishSyllables>,
 }
 
 impl Lexicon {
@@ -345,6 +362,8 @@ impl Lexicon {
                 scored: GroupMemo::new(),
             }),
             lent_readings: LentReadings::default(),
+            reorder_tables: OnceLock::new(),
+            english_syllables: OnceLock::new(),
         }
     }
 
@@ -703,6 +722,7 @@ impl Lexicon {
         self.pack_initials.clear();
         self.syllable_table.forget_packs();
         self.lent_readings.clear();
+        self.english_syllables = OnceLock::new();
     }
 
     /// Whether a word of the lexicon or the packs is offered: every one in
@@ -917,6 +937,7 @@ impl Lexicon {
 
     /// The personal counts of `words` changed (`None`: any may have).
     pub fn counts_changed(&mut self, words: Option<&[&str]>) {
+        self.lent_readings.limit(LENT_LIMIT);
         let Some(words) = words else {
             self.matches_version += 1;
             self.memos_mut().scored.clear();

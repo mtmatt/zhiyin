@@ -659,6 +659,29 @@ impl CopiedWords {
             .collect()
     }
 
+    /// The words of `active()` in the order they were copied (a Python dict's).
+    pub fn active_in_order(&mut self) -> Vec<String> {
+        self.active_in_order_at(monotonic_now())
+    }
+
+    pub fn active_in_order_at(&mut self, now: f64) -> Vec<String> {
+        self.words.retain(|_, (expiry, _, _)| *expiry > now);
+        self.entries_in_order()
+            .into_iter()
+            .map(|(word, _)| word.to_string())
+            .collect()
+    }
+
+    /// Every word, expired or not, and its readings, in the order copied.
+    fn entries_in_order(&self) -> Vec<(&str, &[Vec<String>])> {
+        let mut entries: Vec<_> = self.words.iter().collect();
+        entries.sort_unstable_by_key(|(_, (_, seq, _))| *seq);
+        entries
+            .into_iter()
+            .map(|(word, (_, _, readings))| (word.as_str(), readings.as_slice()))
+            .collect()
+    }
+
     /// `{lowercase: exact_form}` of non-expired copied Latin/alnum tokens.
     pub fn active_english(&mut self) -> HashMap<String, String> {
         self.active_english_at(monotonic_now())
@@ -679,8 +702,23 @@ impl CopiedWords {
     }
 
     pub fn matches_at(&mut self, splits: &[(Vec<String>, i32)], now: f64) -> HashMap<String, i32> {
-        let active = self.active_at(now);
-        let mut costs: HashMap<String, i32> = HashMap::new();
+        self.matches_in_order_at(splits, now).into_iter().collect()
+    }
+
+    /// `matches()` in the order found (a Python dict's), in which they become
+    /// candidates.
+    pub fn matches_in_order(&mut self, splits: &[(Vec<String>, i32)]) -> Vec<(String, i32)> {
+        self.matches_in_order_at(splits, monotonic_now())
+    }
+
+    pub fn matches_in_order_at(
+        &mut self,
+        splits: &[(Vec<String>, i32)],
+        now: f64,
+    ) -> Vec<(String, i32)> {
+        self.words.retain(|_, (expiry, _, _)| *expiry > now);
+        let active = self.entries_in_order();
+        let mut costs: Vec<(String, i32)> = Vec::new();
         if active.is_empty() {
             return costs;
         }
@@ -689,24 +727,21 @@ impl CopiedWords {
                 continue;
             }
             let group_firsts = first_symbols(groups);
-            for (word, readings) in &active {
+            for &(word, readings) in &active {
                 if word.chars().count() != groups.len() {
                     continue;
                 }
-                for reading in readings {
-                    if first_symbols(reading) != group_firsts {
-                        continue;
-                    }
-                    if let Some(quality) = match_quality(groups, reading) {
-                        let candidate_cost = *split_cost + quality;
-                        match costs.get_mut(word) {
-                            Some(cur) if candidate_cost < *cur => *cur = candidate_cost,
-                            None => {
-                                costs.insert(word.clone(), candidate_cost);
-                            }
-                            _ => {}
-                        }
-                    }
+                let quality = readings
+                    .iter()
+                    .filter(|reading| first_symbols(reading) == group_firsts)
+                    .filter_map(|reading| match_quality(groups, reading))
+                    .min();
+                let Some(cost) = quality.map(|quality| split_cost + quality) else {
+                    continue;
+                };
+                match costs.iter_mut().find(|(found, _)| found == word) {
+                    Some((_, least)) => *least = (*least).min(cost),
+                    None => costs.push((word.to_string(), cost)),
                 }
             }
         }

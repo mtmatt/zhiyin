@@ -7,15 +7,17 @@
 //! so and passes.
 
 use std::collections::HashMap;
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use serde::Deserialize;
 use zhiyin_core::lexicon::{load_lexicon, zylx, Lexicon};
 use zhiyin_core::packs::{load_packs, PackPaths};
 use zhiyin_core::personal::{PackWords, PersonalModel};
+
+mod common;
+
+use common::{PythonEngine, TempFolder};
 
 type Readings = Vec<Vec<String>>;
 
@@ -96,74 +98,17 @@ fn bits(number: f64) -> String {
     format!("{:016x}", number.to_bits())
 }
 
-/// This checkout and, if it is a worktree, the main one.
-fn checkouts() -> Vec<PathBuf> {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let git = Command::new("git")
-        .arg("-C")
-        .arg(&here)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output();
-    let main = git
-        .ok()
-        .and_then(|found| String::from_utf8(found.stdout).ok())
-        .and_then(|folder| Some(Path::new(folder.trim()).parent()?.to_path_buf()));
-    [here].into_iter().chain(main).collect()
-}
-
-/// The path in the first checkout that has it.
-fn find_in_checkouts(path: &str) -> Option<PathBuf> {
-    checkouts()
-        .into_iter()
-        .map(|checkout| checkout.join(path))
-        .find(|found| found.exists())
-}
-
-/// The folder with the lexicon's text files.
-fn find_data() -> Option<PathBuf> {
-    if let Some(data) = env::var_os("ZHIYIN_DATA") {
-        return Some(PathBuf::from(data));
-    }
-    let base = find_in_checkouts("data/mcbopomofo/phrase.occ")?;
-    Some(base.ancestors().nth(2)?.to_path_buf())
-}
-
-/// A folder deleted when the test ends, however it does.
-struct TempFolder(PathBuf);
-
-impl Drop for TempFolder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn the_native_lexicon_answers_like_the_python_one() {
-    let Some(data) = find_data() else {
-        eprintln!("skipped: the lexicon data is not installed");
+    let Some(engine) = PythonEngine::find() else {
         return;
     };
-    let python = env::var_os("ZHIYIN_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| find_in_checkouts(".venv/bin/python"));
-    let Some(python) = python else {
-        eprintln!("skipped: there is no Python environment for the engine");
-        return;
-    };
-
-    let folder = env::temp_dir().join(format!("zhiyin_lexicon_parity_{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
-    let folder = TempFolder(folder);
+    let folder = TempFolder::new("lexicon_parity");
     let exported = folder.0.join("lexicon.zylex");
     let trace = folder.0.join("trace.json");
-    let mut tracing = Command::new(python)
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lexicon_trace.py"))
-        .args([&exported, &trace])
-        .env("ZHIYIN_DATA", &data)
-        .spawn()
-        .unwrap();
+    let mut tracing = engine.start("lexicon_trace.py", &[&exported, &trace]);
     // Meanwhile, as both take a few seconds.
-    let from_text = zylx::encode(&load_lexicon(&data, None, None).unwrap()).unwrap();
+    let from_text = zylx::encode(&load_lexicon(&engine.data, None, None).unwrap()).unwrap();
     assert!(tracing.wait().unwrap().success(), "lexicon_trace.py failed");
     let trace: Trace = serde_json::from_str(&fs::read_to_string(&trace).unwrap()).unwrap();
 

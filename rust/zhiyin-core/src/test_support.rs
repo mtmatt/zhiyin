@@ -1,6 +1,7 @@
 //! Replays what the Python engine did, recorded by
 //! `tools/gen_rust_rescue_fixtures.py`, for the tests of `english`, `reorder`
-//! and `fuzzy`.
+//! and `fuzzy`; and a small lexicon, n-gram and LM ([`small`]) for those of
+//! `joining`, `candidates` and `adapters`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -15,6 +16,8 @@ use crate::fuzzy::{FuzzyEngine, FuzzyLexicon};
 use crate::reorder::{ReorderEngine, ReorderFusion, ReorderLexicon, ReorderTables};
 use crate::tuning::Tuning;
 use crate::zhuyin::build_valid_groups;
+
+pub mod small;
 
 /// `(text, quality)` or `(text, cost)` pairs.
 type Scored<T> = Vec<(String, T)>;
