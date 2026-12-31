@@ -16,6 +16,7 @@ pub mod personal;
 pub mod session;
 pub mod tuning;
 pub mod typing_model;
+pub mod v03_ranker;
 pub mod zhuyin;
 
 use std::ffi::CStr;
