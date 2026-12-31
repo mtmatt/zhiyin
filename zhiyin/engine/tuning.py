@@ -260,6 +260,15 @@ LATTICE_STANDALONE_READINGS = True
 # typed in full 2 of 500 fewer; 0.1 and 0.8 did worse for both.
 TYPED_IN_FULL = 0.45
 TYPED_BUT_LAST = 0.45
+# Fourth mixture component: a mostly-whole typist who casually drops a vowel/final
+# on one or two characters mid-sentence (e.g. ㄇㄟㄧ for 沒有 inside a 10-char
+# toneless sentence). Without this component, falling into the abbreviated-typist
+# branch (CHAR_WHOLE=0.10) penalizes EVERY whole syllable by log(0.10) = -2.3 nats,
+# creating a -20+ nat cliff that overrides a +12 nat LM preference.
+TYPED_MOSTLY_FULL = 0.04
+MOSTLY_FULL_WHOLE = 0.85
+MOSTLY_FULL_FIRST = 0.12
+MOSTLY_FULL_PART = 0.03
 CHAR_WHOLE = 0.10
 CHAR_PART = 0.05
 # Reading prior, for the readings a candidate leaves open: those of its

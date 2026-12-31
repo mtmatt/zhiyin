@@ -688,6 +688,13 @@ class ContextLM:
             self._eval_prefixes([(i,) for i in range(1, b + 1)])
             self._prefix_lp.clear()
 
+    def release_idle_cache(self):
+        """Free Metal reusable allocator buffers (~64 MiB) during typing idle
+        without unloading model weights or compiled kernels."""
+        mx = getattr(self, "mx", None)
+        if mx is not None and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
     def _expanded_cache(self, batch):
         from mlx_lm.models.cache import KVCache
 

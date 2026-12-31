@@ -69,30 +69,14 @@ else
   log "the ranking daemon of $USER_NAME starts at the first keystroke"
 fi
 
-# Refresh macOS's input-source caches so 知音 shows up under System Settings ->
-# Keyboard -> Input Sources -> '+' and in the menu bar without a logout/login.
-# On macOS 14-27, com.apple.IntlDataCache.le(.kbdx) lives directly in
-# DARWIN_USER_CACHE_DIR as well as in per-bundle subdirectories.
-USER_CACHE="$(launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
-USER_CACHE="${USER_CACHE%/}"
-if [ -n "$USER_CACHE" ] && [ -d "$USER_CACHE" ]; then
-  if pgrep -u "$USER_ID" -x KeyboardSettings >/dev/null 2>&1; then
-    if pgrep -u "$USER_ID" -x "System Settings" >/dev/null 2>&1; then
-      launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" \
-        osascript -e 'tell application "System Settings" to quit' 2>/dev/null || true
-      sleep 0.5
-    fi
-    pkill -u "$USER_ID" -x KeyboardSettings 2>/dev/null || true
-  fi
-  rm -f -- "$USER_CACHE"/com.apple.IntlDataCache* "$USER_CACHE"/*/com.apple.IntlDataCache* 2>/dev/null || true
-  pkill -u "$USER_ID" -x TextInputMenuAgent 2>/dev/null || true
-  pkill -u "$USER_ID" -x TextInputSwitcher 2>/dev/null || true
-  pkill -u "$USER_ID" -x CursorUIViewService 2>/dev/null || true
-  log "cleared IntlDataCache and refreshed input menu agents for $USER_NAME"
-fi
+# Leave per-user IntlDataCache refresh and imklaunchagent / TextInputMenuAgent
+# restarts to the post-install one-shot job (org.zhiyin.register ->
+# `Zhiyin --register-later`) after `installd` finishes, so we do not race
+# HIToolbox rebuilding IntlDataCache.le.kbdx twice during upgrade.
 
 # The job waits for installd to finish, refreshes the pasteboard/TIS caches
-# post-install, registers/enables 知音 if needed, and starts Zhiyin.app.
+# post-install, registers/enables 知音 if needed, restarts imklaunchagent &
+# input menu agents once cleanly, and starts Zhiyin.app.
 REGISTER="$APP/Contents/Resources/org.zhiyin.register.plist"
 launchctl bootout "gui/$USER_ID/org.zhiyin.register" 2>/dev/null || true
 if launchctl bootstrap "gui/$USER_ID" "$REGISTER" 2>/dev/null \

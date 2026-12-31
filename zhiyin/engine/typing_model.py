@@ -52,23 +52,31 @@ def reading_prior(lexicon, toned):
     return prior
 
 
-class Alignment(collections.namedtuple("Alignment", "logp first_only part prior last_first_only")):
+class Alignment(collections.namedtuple("Alignment", "logp whole first_only part prior last_first_only")):
     """How typed keys split into a candidate's characters (align): logp, the
-    log of the typing model's product over the characters (see
-    TYPED_IN_FULL); how many characters were typed by their first symbol
-    only, and by some of their symbols; the sum of the reading priors of
-    the readings typed; and whether the last character so far was typed by
-    its first symbol only."""
+    log of the abbreviated typing model's product over the characters (see
+    TYPED_IN_FULL); how many multi-symbol characters were typed whole, how many
+    by their first symbol only, and by some of their symbols; the sum of the
+    reading priors of the readings typed; and whether the last character so far
+    was typed by its first symbol only."""
 
     def logp_of_keys(self):
         """log P(keys | the readings typed) under the typing model, plus
         READING_PRIOR_WEIGHT · their reading prior."""
         all_whole = self.first_only == 0 and self.part == 0
         but_last = self.first_only == 1 and self.part == 0 and self.last_first_only
+        w_mf = getattr(tuning, "TYPED_MOSTLY_FULL", 0.0)
+        w_ab = max(1e-6, 1.0 - tuning.TYPED_IN_FULL - tuning.TYPED_BUT_LAST - w_mf)
         p = (
             tuning.TYPED_IN_FULL * all_whole + tuning.TYPED_BUT_LAST * but_last
-            + (1 - tuning.TYPED_IN_FULL - tuning.TYPED_BUT_LAST) * math.exp(self.logp)
+            + w_ab * math.exp(self.logp)
         )
+        if w_mf > 0.0:
+            p += w_mf * (
+                (tuning.MOSTLY_FULL_WHOLE ** self.whole)
+                * (tuning.MOSTLY_FULL_FIRST ** self.first_only)
+                * (tuning.MOSTLY_FULL_PART ** self.part)
+            )
         return math.log(p) + tuning.READING_PRIOR_WEIGHT * self.prior
 
 
@@ -86,7 +94,7 @@ def align(characters, typed):
     log_part = math.log(tuning.CHAR_PART)
     prior_weight = tuning.ALIGNMENT_PRIOR_WEIGHT
     n = len(typed)
-    best = {0: (0.0, Alignment(0.0, 0, 0, 0.0, False))}  # keys used -> (merit, alignment so far)
+    best = {0: (0.0, Alignment(0.0, 0, 0, 0, 0.0, False))}  # keys used -> (merit, alignment so far)
     for plain, toned in characters:
         if not plain and not toned:
             return None
@@ -102,10 +110,13 @@ def align(characters, typed):
                 keys = typed[start:end]
                 tone = keys[-1] in TONE_SYMBOLS
                 for syl, syl_prior in toned_here if tone else plain_here:
-                    first_only = part = False  # how this character was typed
+                    whole = first_only = part = False  # how this character was typed
                     if keys == syl:
                         # A lone symbol leaves no choice of how much to type.
-                        log_typed = log_whole if len(syl) > 1 else 0.0
+                        if len(syl) > 1:
+                            log_typed, whole = log_whole, True
+                        else:
+                            log_typed = 0.0
                     elif end == start + 1:
                         log_typed, first_only = log_first, True
                     elif cs.is_subsequence(keys, syl):
@@ -117,7 +128,8 @@ def align(characters, typed):
                     old = reached.get(end)
                     if old is None or merit > old[0]:
                         reached[end] = (merit, Alignment(
-                            logp, so_far.first_only + first_only, so_far.part + part, prior, first_only))
+                            logp, so_far.whole + whole, so_far.first_only + first_only,
+                            so_far.part + part, prior, first_only))
                 if tone:
                     break  # a tone ends the syllable
         best = reached

@@ -52,7 +52,8 @@ _CJK_PUNCT = frozenset("，。！？、；：「」『』（）《》〈〉【�
 _DYNAMIC_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*")
 _VERSION_RE = re.compile(r"v\d+(?:\.\d+)+[a-z0-9-]*", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"\d+\.\d+(?:[a-z]+)?", re.IGNORECASE)
-_ALNUM_WITH_ALPHA_RE = re.compile(r"(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)[a-z0-9]+", re.IGNORECASE)
+_SHORT_ALNUM_RE = re.compile(r"(?:[a-z]{1,4}\d{1,4}|\d{1,4}[a-z]{1,3}|[a-z]\d[a-z])", re.IGNORECASE)
+_CONSONANT_RUN_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{4,}", re.IGNORECASE)
 _COMPOUND_HYPHEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9.]+)+", re.IGNORECASE)
 _COMPOUND_DOT_RE = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+", re.IGNORECASE)
 _COMPOUND_SLASH_RE = re.compile(r"[a-z0-9._-]+(?:/[a-z0-9._-]+)+", re.IGNORECASE)
@@ -179,19 +180,26 @@ def _collect_dynamic_forms(engine) -> tuple[dict[str, str], dict[str, str]]:
 
 def _is_plausible_whole_zhuyin(raw_lower: str, lexicon) -> bool:
     """True if `raw_lower` can be spelled as valid whole Zhuyin syllables
-    (using lexicon.syllables) or matches a direct lexicon word at cost 0."""
+    (using lexicon.syllables), matches a direct lexicon word at cost 0, or is a
+    mostly-whole Mandarin phrase where >=50% of keys form complete multi-symbol
+    Mandarin syllables (e.g. `dksg1uvm2k` = 可能是必須的, `dksgcuvmul` = 可能會需要)."""
     syms = raw_keys_to_zhuyin(raw_lower)
     if not syms:
         return False
-    splits = segmentations(syms, limit=32)
+    splits = segmentations(syms, limit=32, valid_groups=lexicon.syllable_subseqs)
     if not splits:
         return False
     syls = lexicon.syllables
+    n_keys = len(syms)
     for groups, scost in splits[:12]:
         if scost > 0:
             continue
         if all(toneless(g) in syls for g in groups):
             return True
+        if n_keys >= 5:
+            multi_keys = sum(len(g) for g in groups if len(toneless(g)) >= 2 and toneless(g) in syls)
+            if multi_keys * 2 >= n_keys:
+                return True
         if len(groups) <= 4:
             for _, q, _ in lexicon.match(groups)[:1]:
                 if q == 0:
@@ -274,8 +282,12 @@ def classify_english_island(
     if _VERSION_RE.fullmatch(low) or _DECIMAL_RE.fullmatch(low):
         return True, False, True
 
-    # Alphanumeric with at least one letter (m4, q3, 500mg, b12, gpt4, 4k, 3d)
-    if has_alpha and has_digit and _ALNUM_WITH_ALPHA_RE.fullmatch(low):
+    # Compact alphanumeric codes/units (m4, q3, 500mg, b12, gpt4, 4k, 3d, k8s, h2o).
+    # CRITICAL: Digits 0-9 are all Dachen Zhuyin keys (1=ㄅ, 2=ㄉ, 5=ㄓ, 8=ㄚ, 9=ㄞ, 0=ㄢ,
+    # 3/4/6/7=tones). Restrict unshifted lowercase alnum to compact structured patterns
+    # (len <= 7, single alpha<->digit boundary or `a1a`), and never hijack multi-syllable
+    # Chinese phrases like `dksg1uvm2k` (可能是必須的) following an English word.
+    if has_alpha and has_digit and len(low) <= 7 and _SHORT_ALNUM_RE.fullmatch(low):
         # Protect normal toned Zhuyin syllables like `ji3`, `m4`, `a93`, `5p4`:
         # allow lowercase alnum ONLY when preceded by an unambiguous separator
         # (tone+Space, double-space, start, or another English island) or when
@@ -283,7 +295,7 @@ def classify_english_island(
         syms = raw_keys_to_zhuyin(low)
         is_valid_toned_zh = False
         if syms:
-            for groups, scost in segmentations(syms, limit=16):
+            for groups, scost in segmentations(syms, limit=16, valid_groups=lexicon.syllable_subseqs):
                 if scost == 0 and all(toneless(g) in lexicon.syllables for g in groups):
                     is_valid_toned_zh = True
                     break
@@ -359,9 +371,13 @@ def classify_english_island(
         if len(low) >= 3:
             if is_known_english_word(low, _ALL_ENGLISH_BASE, personal_forms) or low in english_dict:
                 return True, False, False
-            # Open-vocabulary: NOT in any dictionary (e.g. figma, valorant, omakase, amoxicillin)
-            if not _is_plausible_whole_zhuyin(low, lexicon) and (
-                _VOWEL_RE.search(low) is not None or len(low) >= 4
+            # Open-vocabulary: NOT in any dictionary (e.g. figma, valorant, omakase, amoxicillin).
+            # Require plausible English phonotactics (has a vowel, no 4+ consonant gibberish
+            # run like `dksgc` from abbreviated Dachen Zhuyin) and not a mostly-whole Zhuyin phrase.
+            if (
+                not _is_plausible_whole_zhuyin(low, lexicon)
+                and _VOWEL_RE.search(low) is not None
+                and _CONSONANT_RUN_RE.search(low) is None
             ):
                 return True, False, False
             # Live mid-word preview at end of buffer right after an explicit boundary
@@ -546,7 +562,7 @@ def _casing_options(seg: dict) -> list[str]:
     if not any(ch.isalpha() for ch in low):
         return [raw]
     # For dot/slash/hyphen technical strings (e.g. llama.cpp, v0.4.0, main.py), keep lowercase
-    if any(ch in low for ch in "./-") and not _ALNUM_WITH_ALPHA_RE.fullmatch(low):
+    if any(ch in low for ch in "./-") and not _SHORT_ALNUM_RE.fullmatch(low):
         return [low]
     opts = [low]
     if low.isalpha() or _ALNUM_WITH_ALPHA_RE.fullmatch(low):

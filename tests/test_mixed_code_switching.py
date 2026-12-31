@@ -135,6 +135,14 @@ class TestMixedEngineNoLM(unittest.TestCase):
         self.assertIsNone(parse_mixed_segments("rup wu0 wu0 f45p cl3", self.eng))
         # Normal toneless pure Chinese without spaces returns None immediately
         self.assertIsNone(parse_mixed_segments("ji3m4vmp4xu04", self.eng))
+        # Abbreviated Chinese containing Dachen digit keys (1=ㄅ, 2=ㄉ) or consonant runs
+        # immediately after an English word must stay Chinese, never hijacked as English alnum/open-vocab.
+        segs = parse_mixed_segments("20g clone dksg1uvm2k", self.eng)
+        self.assertIsNotNone(segs)
+        self.assertEqual([(s["kind"], s["raw"]) for s in segs], [("zh", "20g"), ("en", "clone"), ("zh", "dksg1uvm2k")])
+        segs2 = parse_mixed_segments("20g clone dksgcuvmul", self.eng)
+        self.assertIsNotNone(segs2)
+        self.assertEqual([(s["kind"], s["raw"]) for s in segs2], [("zh", "20g"), ("en", "clone"), ("zh", "dksgcuvmul")])
 
     def test_server_ipc_rank_accepts_raw_keys(self):
         svc = Service(self.eng, log_path=None, precompute=False)

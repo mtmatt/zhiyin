@@ -118,12 +118,15 @@ enum Setup {
         log("refreshed IntlDataCache (removed \(removed) cached files and cleared pasteboard timestamp)")
     }
 
-    /// Restarts the user's menu-bar input menu, Ctrl-Space switcher and cursor
-    /// indicator (all managed by launchd and relaunched automatically) so they
-    /// load the freshly rebuilt `IntlDataCache.le.kbdx`.
+    /// Restarts the user's IMK launcher, menu-bar input menu, Ctrl-Space
+    /// switcher and cursor indicator (all managed by launchd and relaunched
+    /// automatically) so `imklaunchagent` drops any stale bundle CDHash / Mach
+    /// port from before an upgrade (especially `brew upgrade --cask zhiyin`,
+    /// which removes and recreates `/Library/Input Methods/Zhiyin.app`) and
+    /// the UI agents load the freshly rebuilt `IntlDataCache.le.kbdx`.
     private static func restartInputSourceUI() {
         let uid = String(getuid())
-        for proc in ["TextInputMenuAgent", "TextInputSwitcher", "CursorUIViewService"] {
+        for proc in ["imklaunchagent", "TextInputMenuAgent", "TextInputSwitcher", "CursorUIViewService"] {
             _ = run("/usr/bin/pkill", ["-u", uid, "-x", proc])
         }
     }

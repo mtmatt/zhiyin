@@ -101,6 +101,23 @@ class TestV070Upgrades(unittest.TestCase):
         cands, _ = self.engine.rank(list("ㄋㄧㄍㄞˇㄏㄠ"))
         self.assertEqual(cands[0], "你改好", f"got {cands[:4]}")
 
+    def test_mid_sentence_abbreviation_in_mostly_full_sentence(self):
+        """Casually abbreviating one syllable mid-sentence (ㄇㄟㄧ for 沒有) must
+        not suffer a -20 nat cliff against exact-syllable 沒一/每一, while exact
+        phrases (每一個人 / 每一天) remain intact."""
+        self.engine.set_context("我們的 token 還蠻多的 ")
+        c1, _ = self.engine.rank(list("ㄍㄣㄇㄛㄒㄧㄥㄇㄟㄧㄍㄨㄢㄌㄧㄢㄉㄜㄎㄜㄧ"))
+        self.assertEqual(c1[0], "跟模型沒有關聯的可以", f"got {c1[:5]}")
+
+        self.engine.set_context("")
+        c2, _ = self.engine.rank(list("ㄨㄛㄐㄩㄝㄉㄜㄓㄜㄍㄜㄨㄣㄊㄧㄇㄟㄧㄅㄢㄈㄚㄐㄧㄝㄐㄩㄝ"))
+        self.assertEqual(c2[0], "我覺得這個問題沒有辦法解決", f"got {c2[:5]}")
+
+        c3, _ = self.engine.rank(list("ㄇㄟㄧㄍㄜㄖㄣ"))
+        self.assertEqual(c3[0], "每一個人", f"got {c3[:4]}")
+        c4, _ = self.engine.rank(list("ㄇㄟㄧㄊㄧㄢ"))
+        self.assertEqual(c4[0], "每一天", f"got {c4[:4]}")
+
 
 if __name__ == "__main__":
     unittest.main()
