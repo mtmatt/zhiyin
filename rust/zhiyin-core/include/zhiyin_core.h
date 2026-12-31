@@ -1,0 +1,173 @@
+/*
+ * Zhiyin v1.0 Native Engine C-ABI (zero Python, single-process).
+ *
+ * Threading contract (RFC Section 7.3):
+ *   A `ZyEngine` handle must be created, used, and destroyed from a single
+ *   serial queue/thread. Returned pointers (`ZyRankResult*`, `const char*`)
+ *   are owned by the `ZyEngine` instance and remain valid until the next
+ *   mutating call on that engine or `zy_engine_destroy`.
+ *
+ * Safety contract:
+ *   Every exported symbol catches Rust panics across the FFI boundary. If a
+ *   panic occurs inside ranking or LM evaluation, the engine transitions into
+ *   degraded lexicon-only mode (`ZY_ERR_DEGRADED` / `zy_engine_is_degraded`)
+ *   so the host input method never crashes.
+ */
+
+#ifndef ZHIYIN_CORE_H
+#define ZHIYIN_CORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ZY_API_VERSION 1
+
+typedef struct ZyEngine ZyEngine;
+
+typedef enum ZyStatus {
+    ZY_OK = 0,
+    ZY_ERR_INVALID_ARG = -1,
+    ZY_ERR_IO = -2,
+    ZY_ERR_MODEL = -3,
+    ZY_ERR_PANIC = -4,
+    ZY_ERR_DEGRADED = -5,
+    ZY_ERR_INTERNAL = -6
+} ZyStatus;
+
+typedef enum ZyBackendMode {
+    ZY_BACKEND_CPU = 0,
+    ZY_BACKEND_METAL = 1,
+    ZY_BACKEND_AUTO = 2
+} ZyBackendMode;
+
+typedef enum ZyTrimLevel {
+    ZY_TRIM_LIGHT = 0,        /* Clear prefix & alignment caches */
+    ZY_TRIM_AGGRESSIVE = 1,   /* Also madvise(MADV_DONTNEED) on mmap weights/PLE/ngram */
+    ZY_TRIM_UNLOAD_LM = 2     /* Drop LM entirely (iOS critical memory warning -> lexicon+ngram only) */
+} ZyTrimLevel;
+
+typedef enum ZyPrecomputeKind {
+    ZY_PRECOMPUTE_AFTER_CONTEXT = 0,
+    ZY_PRECOMPUTE_FOR_SYMBOL = 1,
+    ZY_PRECOMPUTE_FOR_CANDIDATES = 2 /* payload_utf8: '\n'-separated candidate strings */
+} ZyPrecomputeKind;
+
+typedef struct ZyEngineConfig {
+    uint32_t api_version;         /* Must be ZY_API_VERSION */
+    const char *data_dir;         /* Read-only data dir (mcbopomofo, corpora, models/v03) */
+    const char *lexicon_mmap;     /* Optional ZYLX0001 mmap lexicon file (NULL -> load text files from data_dir) */
+    const char *ngram_mmap;       /* Optional ZYNG0001 mmap char n-gram file (NULL -> no n-gram or auto under data_dir) */
+    const char *personal_path;    /* Path to user's model.json (NULL -> in-memory only) */
+    const char *config_path;      /* Path to user's config.json (NULL -> defaults) */
+    const char *builtin_packs_dir;/* Optional built-in packs directory (NULL -> none) */
+    const char *user_packs_dir;   /* Optional user packs directory (NULL -> none) */
+    const char *messages_path;    /* Optional messages.jsonl for user English terms (NULL -> none) */
+    const char *log_path;         /* Optional ime_log.jsonl path (NULL -> logging off) */
+    const char *v03_dir;          /* Optional v03 ranker models dir (NULL -> auto under data_dir/models/v03) */
+    const char *overrides_json;   /* Optional JSON object of tuning/engine overrides (NULL -> defaults) */
+    int32_t top_k;                /* <= 0 -> default (50) */
+    int32_t exact_top;            /* < 0 -> default (9); 0 -> None (score all) */
+    int32_t prefix_budget;        /* < 0 -> default (12); 0 -> None (unlimited) */
+    int32_t max_prefix_cache;     /* <= 0 -> default (512 on desktop, pass 64 on iOS) */
+    bool enable_swaps;            /* Default true */
+    bool enable_fuzzy;            /* Default true */
+    bool enable_ngram_fusion;     /* Default true */
+    bool load_enabled_packs;      /* Default true: load packs enabled in config_path */
+} ZyEngineConfig;
+
+typedef struct ZyRankResult {
+    const char *const *candidates;/* Engine-owned array of NUL-terminated UTF-8 strings */
+    size_t count;                 /* Number of candidates */
+    double total_ms;              /* Total rank time in milliseconds */
+    double lm_ms;                 /* LM time in milliseconds */
+    int32_t scored;               /* Number of candidates scored by LM */
+    bool degraded;                /* True if engine is in fallback lexicon-only mode */
+} ZyRankResult;
+
+/* Version & diagnostics */
+uint32_t zy_api_version(void);
+ZyEngineConfig zy_engine_default_config(void);
+const char *zy_engine_last_error(const ZyEngine *eng);
+
+/* Lifecycle */
+ZyStatus zy_engine_create(const ZyEngineConfig *cfg, ZyEngine **out_eng);
+void zy_engine_destroy(ZyEngine *eng);
+
+/* Asynchronous / deferred attachment of LM and n-gram (RFC Section 7.4:
+ * instant <100 ms startup with lexicon-only, LM attached on background init). */
+ZyStatus zy_engine_attach_lm(
+    ZyEngine *eng,
+    const char *gguf_path,
+    const char *ple_path,
+    const char *tokenizer_path,
+    int32_t backend_mode,
+    int32_t n_threads,
+    int32_t max_prefix_cache
+);
+ZyStatus zy_engine_attach_ngram(ZyEngine *eng, const char *zyng_path);
+
+bool zy_engine_has_lm(const ZyEngine *eng);
+bool zy_engine_is_degraded(const ZyEngine *eng);
+
+/* Core fast-path IME operations */
+ZyStatus zy_engine_rank(
+    ZyEngine *eng,
+    const char *symbols_utf8,
+    const char *raw_keys_utf8, /* Nullable: reconstructed from Dachen symbols if NULL */
+    const ZyRankResult **out_result
+);
+
+ZyStatus zy_engine_set_context(
+    ZyEngine *eng,
+    const char *before_utf8,
+    const char *after_utf8,    /* Nullable */
+    int32_t deleted,           /* < 0 -> unknown */
+    int32_t cut                /* < 0 -> unknown, 0 -> false, 1 -> true */
+);
+
+ZyStatus zy_engine_observe_context(
+    ZyEngine *eng,
+    const char *before_utf8,
+    int32_t cut                /* < 0 -> unknown, 0 -> false, 1 -> true */
+);
+
+ZyStatus zy_engine_commit(
+    ZyEngine *eng,
+    const char *word_utf8,
+    const char *symbols_utf8   /* Nullable */
+);
+ZyStatus zy_engine_commit_english(ZyEngine *eng, const char *text_utf8);
+ZyStatus zy_engine_commit_text(ZyEngine *eng, const char *text_utf8);
+ZyStatus zy_engine_undo(ZyEngine *eng, const char **out_text_utf8);
+
+ZyStatus zy_engine_boost_text(ZyEngine *eng, const char *text_utf8, double ttl_seconds);
+ZyStatus zy_engine_set_screen_text(ZyEngine *eng, const char *text_utf8);
+ZyStatus zy_engine_save(ZyEngine *eng);
+ZyStatus zy_engine_trim(ZyEngine *eng, int32_t level);
+ZyStatus zy_engine_precompute(ZyEngine *eng, int32_t kind, const char *payload_utf8);
+
+/* Full protocol JSON dispatch (1-to-1 with ime/server.py ops: rank, commit,
+ * commit_text, commit_english, boost, screen, abandon, list_packs, set_packs,
+ * reload_packs, list_user_words, add_custom_word, remove_custom_word,
+ * block_word, unblock_word, forget_word, ping, save, undo).
+ * `out_json_utf8` is owned by `eng` and valid until the next call. */
+ZyStatus zy_engine_request_json(
+    ZyEngine *eng,
+    const char *req_json_utf8,
+    const char **out_json_utf8
+);
+
+/* Debug / eval snapshot JSON (context, prev, after, history_len, counts,
+ * last_costs, last_pieces, last_lm_scores) for evals/engine_trace.py. */
+ZyStatus zy_engine_state_json(ZyEngine *eng, const char **out_json_utf8);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ZHIYIN_CORE_H */
