@@ -163,6 +163,14 @@ jobs:
       - name: Build the Linux bundle
         run: bash release/build_linux.sh --static-llama-dir "$PWD/build/llama-static/linux-x64"
 
+      # build_linux.sh goes on with one frontend when the other cannot be built.
+      - name: Check that the bundle has both frontends
+        run: |
+          files="$(tar -tzf build/dist/zhiyin-*-linux-x86_64.tar.gz)"
+          for f in libexec/ibus-engine-zhiyin lib/fcitx5/zhiyin.so; do
+            grep -q "/$f\$" <<<"$files" || { echo "missing $f"; exit 1; }
+          done
+
   windows:
     name: Windows (Rust)
     runs-on: windows-latest
