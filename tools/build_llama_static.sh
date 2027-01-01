@@ -632,7 +632,8 @@ build_target() {
   echo "[llama-static] Configuring target=$target in $bdir"
   mkdir -p "$bdir"
   printf '%s\n' "$want_stamp" > "$stamp_file"
-  cmake -S "$SRC_DIR" -B "$bdir" "${CMAKE_GENERATOR_ARGS[@]}" "${cmake_args[@]}"
+  # ${a[@]+...}: an empty array is "unbound" to macOS's bash 3.2 under set -u.
+  cmake -S "$SRC_DIR" -B "$bdir" ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} "${cmake_args[@]}"
 
   echo "[llama-static] Building target=$target (${build_targets[*]}, -j $JOBS)"
   cmake --build "$bdir" --config Release --target "${build_targets[@]}" -j "$JOBS"
