@@ -1,7 +1,7 @@
 """Comprehensive parity tests for native zero-Python Rust `zhiyin-lm` vs Python `tokenizers` / `zhiyin/llama_lm.py`.
 
 Verifies:
-1. ZYPLE001 interleaved-row PLE exporter & header/layout integrity (synthetic, always runs).
+1. ZYPLE001 interleaved-row PLE exporter & header/layout integrity (synthetic, always runs; the math check needs llama-cpp-python).
 2. 100% exact token-ID parity of Rust `BpeTokenizer` vs Python `tokenizers` across 2,000+ sentences.
 3. Layer-0 PLE embedding parity (`max_abs_diff < 1e-4`) vs `zhiyin/llama_lm.py` on Tone-30M & Motif-0.1B.
 4. Tree-attention next-token & log-prob parity (RFC M1 criterion: top-10 100% match, log-prob diff < 0.01)
@@ -14,6 +14,7 @@ Runtime model paths are resolved via `ZHIYIN_DATA` (or `<repo>/data`), never har
 from __future__ import annotations
 
 import ctypes
+import importlib.util
 import math
 import os
 import subprocess
@@ -30,6 +31,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from export_ple_native import export_ple_native  # noqa: E402
+
+# The Python reference, zhiyin/llama_lm.py, imports llama-cpp-python, which
+# requirements.txt installs only off macOS.
+_HAS_LLAMA_CPP = importlib.util.find_spec("llama_cpp") is not None
 
 
 def _find_data_dir() -> Path | None:
@@ -297,6 +302,8 @@ class TestNativePleExporterSynthetic(unittest.TestCase):
             self.assertTrue(ev, f"zy_ple_open failed: {cdll.zy_lm_last_error()}")
             try:
                 self.assertEqual(cdll.zy_ple_hidden_dim(ev), hidden_dim)
+                if not _HAS_LLAMA_CPP:
+                    self.skipTest("llama-cpp-python not installed (zhiyin/llama_lm.py needs it)")
                 import llama_lm
 
                 ref_embd = llama_lm._GGUFEmbeddingTable(str(gguf_path))
@@ -373,6 +380,12 @@ _MOTIF_TOK = _first_existing(
     _DATA_DIR / "models" / "zhiyin-2.1-motif-0.1b-mlx-8bit" / "tokenizer.json" if _DATA_DIR else None,
     _TONE_TOK,
 )
+# Both models have this tokenizer; the native bundle ships it as models/tokenizer.json.
+_ANY_TOK = _first_existing(
+    _TONE_TOK,
+    _MOTIF_TOK,
+    _DATA_DIR / "models" / "tokenizer.json" if _DATA_DIR else None,
+)
 _TONE_GGUF = _first_existing(
     _NATIVE_DIR / "tone-30m-q8_0.gguf" if _NATIVE_DIR else None,
     _DATA_DIR / "models" / "zhiyin-2.1-tone-30m-q8_0.gguf" if _DATA_DIR else None,
@@ -416,7 +429,7 @@ def _has_real_models() -> bool:
     )
 
 
-@unittest.skipUnless(_TONE_TOK and _TONE_TOK.is_file(), "Zhiyin-2.1 tokenizer.json absent (set ZHIYIN_DATA)")
+@unittest.skipUnless(_ANY_TOK, "Zhiyin-2.1 tokenizer.json absent (set ZHIYIN_DATA)")
 class TestNativeTokenizerParity(unittest.TestCase):
     """100% exact token-ID parity between Rust BpeTokenizer and Python tokenizers."""
 
@@ -424,8 +437,8 @@ class TestNativeTokenizerParity(unittest.TestCase):
         import tokenizers
 
         cdll = _load_cdylib()
-        py_tok = tokenizers.Tokenizer.from_file(str(_TONE_TOK))
-        rs_tok = cdll.zy_tok_open(str(_TONE_TOK).encode())
+        py_tok = tokenizers.Tokenizer.from_file(str(_ANY_TOK))
+        rs_tok = cdll.zy_tok_open(str(_ANY_TOK).encode())
         self.assertTrue(rs_tok, f"zy_tok_open failed: {cdll.zy_lm_last_error()}")
 
         sentences = _build_tokenizer_corpus()
@@ -461,6 +474,7 @@ class TestNativeTokenizerParity(unittest.TestCase):
 @unittest.skipUnless(
     _has_real_models(), "Zhiyin-2.1 models absent (set ZHIYIN_NATIVE_MODELS or ZHIYIN_DATA)"
 )
+@unittest.skipUnless(_HAS_LLAMA_CPP, "llama-cpp-python not installed (zhiyin/llama_lm.py needs it)")
 class TestNativeLmParityRealModels(unittest.TestCase):
     """Real-model parity for Layer-0 PLE embeddings, tree-attention log-probs, and BPE_TOKEN_HEALING."""
 
