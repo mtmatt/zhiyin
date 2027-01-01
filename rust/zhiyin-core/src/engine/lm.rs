@@ -7,11 +7,8 @@ use zhiyin_lm::backend::{BackendConfig, BackendMode, LlamaBackend, LmBackend};
 use zhiyin_lm::context_lm::NativeContextLM;
 use zhiyin_lm::tokenizer::BpeTokenizer;
 
+use super::options::is_low_memory;
 use super::EngineError;
-
-/// A prefix cache of up to so many is an iOS keyboard's, which has no memory for the
-/// usual context and batches either.
-const LOW_MEMORY_PREFIX_CACHE: usize = 64;
 
 /// Where the model runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +71,7 @@ fn backend_config(options: &LmOptions, mode: BackendMode) -> BackendConfig {
     if let Some(threads) = options.threads {
         config.n_threads = threads;
     }
-    if (1..=LOW_MEMORY_PREFIX_CACHE).contains(&options.max_prefix_cache) {
+    if is_low_memory(options.max_prefix_cache) {
         config.use_low_memory();
     } else {
         // Desktop IME caps context at MAX_CONTEXT_CHARS (400 chars <= ~300 BPE tokens)

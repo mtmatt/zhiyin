@@ -10,6 +10,11 @@ use std::hash::{Hash, Hasher};
 use crate::tuning::{self, Tuning};
 use crate::zhuyin;
 
+/// Alignments that `TypingModel` remembers, whatever `Tuning::alignment_memo_limit` allows.
+const MEMO_LIMIT: usize = 4_096;
+/// The same where memory is short.
+const LOW_MEMORY_MEMO_LIMIT: usize = 512;
+
 /// Minimal lexicon interface required by `reading_prior` and `TypingModel`.
 pub trait TypingLexicon {
     /// Monotonic version bumped whenever word/phrase readings change.
@@ -51,27 +56,149 @@ fn standalone_readings_for(ch: char) -> Option<&'static [&'static str]> {
     None
 }
 
-/// `{character: {syllable: log prior}}`: the log share of each of a character's
-/// readings among its uses in the lexicon's words, matching `typing_model.reading_prior`.
+/// `{character: {syllable: log prior}}`, read-only, in flat arrays: a map for each of
+/// the lexicon's 20,000 characters would take 20 times the memory.
+#[derive(Debug, Clone, Default)]
+pub struct ReadingPrior {
+    /// Each syllable once, and each log prior: few differ, as most characters are
+    /// read one way. `entries` have their places here.
+    syllables: Vec<Box<str>>,
+    priors: Vec<f64>,
+    /// Sorted: a character, and where its readings start in `entries`. They end
+    /// where the next one's start.
+    chars: Vec<(char, u32)>,
+    /// (syllable, log prior), a character's in the order of the syllables' text.
+    entries: Vec<(u16, u16)>,
+}
+
+impl ReadingPrior {
+    fn readings(&self, ch: char) -> Option<PriorReadings<'_>> {
+        let place = self.chars.binary_search_by_key(&ch, |&(c, _)| c).ok()?;
+        let start = self.chars[place].1 as usize;
+        let next = self.chars.get(place + 1);
+        let end = next.map_or(self.entries.len(), |&(_, start)| start as usize);
+        Some(PriorReadings {
+            prior: self,
+            entries: &self.entries[start..end],
+        })
+    }
+
+    /// The log prior of `ch` read as `syl`.
+    pub fn get(&self, ch: char, syl: &str) -> Option<f64> {
+        self.iter_char(ch)
+            .find_map(|(syllable, prior)| (syllable == syl).then_some(prior))
+    }
+
+    /// The readings of `ch` with their log priors, sorted by syllable.
+    pub fn iter_char(&self, ch: char) -> impl Iterator<Item = (&str, f64)> {
+        self.readings(ch).into_iter().flat_map(PriorReadings::iter)
+    }
+
+    pub fn has_char(&self, ch: char) -> bool {
+        self.readings(ch).is_some()
+    }
+}
+
+/// One character's readings in a [`ReadingPrior`].
+#[derive(Debug, Clone, Copy)]
+pub struct PriorReadings<'a> {
+    prior: &'a ReadingPrior,
+    entries: &'a [(u16, u16)],
+}
+
+impl<'a> PriorReadings<'a> {
+    fn iter(self) -> impl Iterator<Item = (&'a str, f64)> {
+        let ReadingPrior {
+            syllables, priors, ..
+        } = self.prior;
+        self.entries.iter().map(|&(syllable, prior)| {
+            let syllable = &*syllables[usize::from(syllable)];
+            (syllable, priors[usize::from(prior)])
+        })
+    }
+}
+
+/// Puts a [`ReadingPrior`] together, a character at a time.
+#[derive(Default)]
+struct PriorBuilder {
+    prior: ReadingPrior,
+    /// Places in `ReadingPrior::syllables`, and in `priors` by their bits.
+    syllables: HashMap<Box<str>, u16>,
+    priors: HashMap<u64, u16>,
+}
+
+/// The next place in `items`, as `ReadingPrior::entries` have it.
+fn next_place<T>(items: &[T]) -> u16 {
+    u16::try_from(items.len()).expect("a lexicon has under 65,536 syllables and priors")
+}
+
+impl PriorBuilder {
+    /// Characters come sorted, and each syllable of one only once.
+    fn add(&mut self, ch: char, mut readings: Vec<(String, f64)>) {
+        readings.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let prior = &mut self.prior;
+        prior.chars.push((ch, prior.entries.len() as u32));
+        for (syllable, logp) in readings {
+            let syllable_place = *self
+                .syllables
+                .entry(syllable.into_boxed_str())
+                .or_insert_with_key(|syllable| {
+                    let place = next_place(&prior.syllables);
+                    prior.syllables.push(syllable.clone());
+                    place
+                });
+            let logp_place = *self.priors.entry(logp.to_bits()).or_insert_with(|| {
+                let place = next_place(&prior.priors);
+                prior.priors.push(logp);
+                place
+            });
+            prior.entries.push((syllable_place, logp_place));
+        }
+    }
+
+    fn build(self) -> ReadingPrior {
+        let mut prior = self.prior;
+        prior.syllables.shrink_to_fit();
+        prior.priors.shrink_to_fit();
+        prior.chars.shrink_to_fit();
+        prior.entries.shrink_to_fit();
+        prior
+    }
+}
+
+/// The log share of each of a character's readings among its uses in the lexicon's
+/// words, matching `typing_model.reading_prior`.
 ///
 /// Syllables without their tones (`toned == false`), or with them (`toned == true`),
 /// so that input with tones penalizes archaic tone-only readings.
-pub fn reading_prior(
+pub fn reading_prior(lex: &dyn TypingLexicon, toned: bool, tuning: &Tuning) -> ReadingPrior {
+    reading_prior_of(lex, &lex.single_char_readings(), toned, tuning)
+}
+
+/// [`reading_prior`] with the lexicon's `single_char_readings` already at hand.
+pub(crate) fn reading_prior_of(
     lex: &dyn TypingLexicon,
+    readings: &[(char, Vec<String>)],
     toned: bool,
     tuning: &Tuning,
-) -> HashMap<char, HashMap<String, f64>> {
-    let mut prior: HashMap<char, HashMap<String, f64>> = HashMap::new();
+) -> ReadingPrior {
+    let mut sorted: Vec<&(char, Vec<String>)> = readings.iter().collect();
+    sorted.sort_unstable_by_key(|(ch, _)| *ch);
+    let mut prior = PriorBuilder::default();
     let other_log = tuning.standalone_other_share.ln();
 
-    for (ch, rs) in lex.single_char_readings() {
-        let mut shares: HashMap<String, f64> = HashMap::with_capacity(rs.len());
+    for &(ch, ref rs) in sorted {
+        // In the order of the readings, as Python's dict: it decides how the sum rounds.
+        let mut shares: Vec<(String, f64)> = Vec::with_capacity(rs.len());
         for syl in rs {
-            let shown = if toned { syl.clone() } else { toneless(&syl) };
-            let u = lex.reading_use_for(ch, &syl);
-            *shares.entry(shown).or_insert(0.0) += u;
+            let shown = if toned { syl.clone() } else { toneless(syl) };
+            let u = lex.reading_use_for(ch, syl);
+            match shares.iter_mut().find(|(syllable, _)| *syllable == shown) {
+                Some((_, share)) => *share += u,
+                None => shares.push((shown, u)),
+            }
         }
-        let total: f64 = shares.values().copied().sum();
+        let total: f64 = shares.iter().map(|(_, share)| share).sum();
 
         if let Some(standalone) = standalone_readings_for(ch) {
             let mut alone: HashSet<String> = standalone
@@ -101,16 +228,16 @@ pub fn reading_prior(
                 }
             }
             let entry = shares
-                .into_keys()
-                .map(|syl| {
+                .into_iter()
+                .map(|(syl, _)| {
                     let v = if alone.contains(&syl) { 0.0 } else { other_log };
                     (syl, v)
                 })
                 .collect();
-            prior.insert(ch, entry);
+            prior.add(ch, entry);
         } else if total <= 0.0 {
-            let entry = shares.into_keys().map(|syl| (syl, 0.0)).collect();
-            prior.insert(ch, entry);
+            let entry = shares.into_iter().map(|(syl, _)| (syl, 0.0)).collect();
+            prior.add(ch, entry);
         } else {
             let smoothing = tuning.reading_prior_smoothing * total;
             let norm = total * (1.0 + tuning.reading_prior_smoothing * (shares.len() as f64));
@@ -123,11 +250,11 @@ pub fn reading_prior(
                     (syl, lp)
                 })
                 .collect();
-            prior.insert(ch, entry);
+            prior.add(ch, entry);
         }
     }
 
-    prior
+    prior.build()
 }
 
 /// How typed keys split into a candidate's characters, matching `typing_model.Alignment`.
@@ -171,9 +298,9 @@ impl Alignment {
 /// Syllable-to-prior lookup table for one character slot in `align()`.
 #[derive(Debug, Clone)]
 pub enum ReadingTable<'a> {
-    /// Borrowed map of `{syllable: log_prior}` (e.g. from `reading_prior`).
-    Map(&'a HashMap<String, f64>),
-    /// Single fixed syllable with its log prior (avoids map allocations in `pieces_readings`).
+    /// A character's readings in a `ReadingPrior`.
+    Prior(PriorReadings<'a>),
+    /// A single fixed syllable with its log prior (of `pieces_readings`).
     Single(String, f64),
 }
 
@@ -181,21 +308,18 @@ impl<'a> ReadingTable<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         match self {
-            ReadingTable::Map(m) => m.is_empty(),
+            ReadingTable::Prior(readings) => readings.entries.is_empty(),
             ReadingTable::Single(s, _) => s.is_empty(),
         }
     }
 
     fn push_matching<'b>(&'b self, first: char, out: &mut Vec<(&'b str, usize, f64)>) {
         match self {
-            ReadingTable::Map(m) => {
-                for (syl, &prior) in *m {
-                    if syl.chars().next() == Some(first) {
-                        out.push((syl.as_str(), syl.chars().count(), prior));
+            ReadingTable::Prior(readings) => {
+                for (syl, prior) in readings.iter() {
+                    if syl.starts_with(first) {
+                        out.push((syl, syl.chars().count(), prior));
                     }
-                }
-                if out.len() > 1 {
-                    out.sort_unstable_by_key(|&(syl, _, _)| syl);
                 }
             }
             ReadingTable::Single(syl, prior) => {
@@ -216,13 +340,10 @@ pub struct CharReadings<'a> {
 
 impl<'a> CharReadings<'a> {
     #[inline]
-    pub fn from_maps(
-        plain: Option<&'a HashMap<String, f64>>,
-        toned: Option<&'a HashMap<String, f64>>,
-    ) -> Self {
+    fn from_priors(plain: Option<PriorReadings<'a>>, toned: Option<PriorReadings<'a>>) -> Self {
         Self {
-            plain: plain.map(ReadingTable::Map),
-            toned: toned.map(ReadingTable::Map),
+            plain: plain.map(ReadingTable::Prior),
+            toned: toned.map(ReadingTable::Prior),
         }
     }
 
@@ -246,20 +367,6 @@ impl<'a> CharReadings<'a> {
     fn has_any(&self) -> bool {
         self.plain.as_ref().is_some_and(|t| !t.is_empty())
             || self.toned.as_ref().is_some_and(|t| !t.is_empty())
-    }
-}
-
-impl<'a> From<(Option<&'a HashMap<String, f64>>, Option<&'a HashMap<String, f64>>)>
-    for CharReadings<'a>
-{
-    #[inline]
-    fn from(
-        (plain, toned): (
-            Option<&'a HashMap<String, f64>>,
-            Option<&'a HashMap<String, f64>>,
-        ),
-    ) -> Self {
-        Self::from_maps(plain, toned)
     }
 }
 
@@ -455,39 +562,48 @@ impl Hash for dyn MemoKeyRef + '_ {
 ///
 /// Exact port of `zhiyin/engine/typing_model.py::TypingModel`.
 pub struct TypingModel {
-    prior: HashMap<char, HashMap<String, f64>>,
-    toned_prior: HashMap<char, HashMap<String, f64>>,
+    prior: ReadingPrior,
+    toned_prior: ReadingPrior,
     alignments: HashMap<MemoKey, Option<Alignment>>,
+    memo_limit: usize,
     version: u64,
 }
 
 impl TypingModel {
-    /// Construct from precomputed `prior` and `toned_prior` maps.
-    pub fn new(
-        lex: &dyn TypingLexicon,
-        prior: HashMap<char, HashMap<String, f64>>,
-        toned_prior: HashMap<char, HashMap<String, f64>>,
-    ) -> Self {
+    /// Construct from the `reading_prior` without tones and with them.
+    pub fn new(lex: &dyn TypingLexicon, prior: ReadingPrior, toned_prior: ReadingPrior) -> Self {
         Self {
             prior,
             toned_prior,
             alignments: HashMap::new(),
+            memo_limit: MEMO_LIMIT,
             version: lex.readings_version(),
         }
     }
 
-    /// Convenience constructor that builds both `reading_prior` maps from `lex`.
+    /// Remember fewer alignments, if `low_memory`.
+    pub fn with_low_memory(mut self, low_memory: bool) -> Self {
+        self.memo_limit = if low_memory {
+            LOW_MEMORY_MEMO_LIMIT
+        } else {
+            MEMO_LIMIT
+        };
+        self
+    }
+
+    /// Convenience constructor that makes both `reading_prior`s from `lex`.
     pub fn from_lexicon(lex: &dyn TypingLexicon, tuning: &Tuning) -> Self {
-        let prior = reading_prior(lex, false, tuning);
-        let toned_prior = reading_prior(lex, true, tuning);
+        let readings = lex.single_char_readings();
+        let prior = reading_prior_of(lex, &readings, false, tuning);
+        let toned_prior = reading_prior_of(lex, &readings, true, tuning);
         Self::new(lex, prior, toned_prior)
     }
 
-    pub fn prior(&self) -> &HashMap<char, HashMap<String, f64>> {
+    pub fn prior(&self) -> &ReadingPrior {
         &self.prior
     }
 
-    pub fn toned_prior(&self) -> &HashMap<char, HashMap<String, f64>> {
+    pub fn toned_prior(&self) -> &ReadingPrior {
         &self.toned_prior
     }
 
@@ -552,7 +668,8 @@ impl TypingModel {
 
     /// The `Alignment` of `typed` that `P(keys | word)` takes, or `None` if none spells them.
     ///
-    /// Memoized up to `ALIGNMENT_MEMO_LIMIT` and invalidated whenever `lex.readings_version()` changes.
+    /// Memoized up to `Tuning::alignment_memo_limit` or the model's own limit, the smaller, and
+    /// invalidated whenever `lex.readings_version()` changes.
     pub fn alignment(
         &mut self,
         lex: &dyn TypingLexicon,
@@ -561,7 +678,8 @@ impl TypingModel {
         tuning: &Tuning,
     ) -> Option<Alignment> {
         let cur_ver = lex.readings_version();
-        if self.version != cur_ver || self.alignments.len() > tuning.alignment_memo_limit {
+        let limit = tuning.alignment_memo_limit.min(self.memo_limit);
+        if self.version != cur_ver || self.alignments.len() > limit {
             self.alignments.clear();
             self.version = cur_ver;
         }
@@ -618,13 +736,10 @@ impl TypingModel {
 
     #[inline]
     fn any_reading(&self, ch: char, toned: bool) -> CharReadings<'_> {
-        CharReadings::from_maps(
-            self.prior.get(&ch),
-            if toned {
-                self.toned_prior.get(&ch)
-            } else {
-                None
-            },
+        let toned_prior = toned.then_some(&self.toned_prior);
+        CharReadings::from_priors(
+            self.prior.readings(ch),
+            toned_prior.and_then(|prior| prior.readings(ch)),
         )
     }
 
@@ -828,6 +943,13 @@ mod tests {
         }
     }
 
+    /// The prior of a made-up character 字 with this one reading.
+    fn only_reading(syllable: &str) -> ReadingPrior {
+        let mut prior = PriorBuilder::default();
+        prior.add('字', vec![(syllable.to_string(), 0.0)]);
+        prior.build()
+    }
+
     fn assert_close(a: f64, b: f64, tol: f64) {
         assert!(
             (a - b).abs() <= tol,
@@ -863,37 +985,82 @@ mod tests {
 
         // Toneless prior
         let plain = reading_prior(&lex, false, &tuning);
-        assert_close(plain[&'的']["ㄉㄜ"], 0.0, 1e-12);
-        assert_close(plain[&'的']["ㄉㄧ"], other, 1e-12);
-        assert_close(plain[&'得']["ㄉㄜ"], 0.0, 1e-12);
-        assert_close(plain[&'得']["ㄉㄟ"], other, 1e-12);
-        assert_close(plain[&'哪']["ㄋㄚ"], 0.0, 1e-12);
-        assert_close(plain[&'哪']["ㄋㄟ"], other, 1e-12);
-        assert_close(plain[&'和']["ㄏㄜ"], 0.0, 1e-12);
-        assert_close(plain[&'和']["ㄏㄢ"], 0.0, 1e-12);
-        assert_close(plain[&'和']["ㄏㄨㄛ"], other, 1e-12);
+        assert_close(plain.get('的', "ㄉㄜ").unwrap(), 0.0, 1e-12);
+        assert_close(plain.get('的', "ㄉㄧ").unwrap(), other, 1e-12);
+        assert_close(plain.get('得', "ㄉㄜ").unwrap(), 0.0, 1e-12);
+        assert_close(plain.get('得', "ㄉㄟ").unwrap(), other, 1e-12);
+        assert_close(plain.get('哪', "ㄋㄚ").unwrap(), 0.0, 1e-12);
+        assert_close(plain.get('哪', "ㄋㄟ").unwrap(), other, 1e-12);
+        assert_close(plain.get('和', "ㄏㄜ").unwrap(), 0.0, 1e-12);
+        assert_close(plain.get('和', "ㄏㄢ").unwrap(), 0.0, 1e-12);
+        assert_close(plain.get('和', "ㄏㄨㄛ").unwrap(), other, 1e-12);
 
         // Toned prior
         let toned = reading_prior(&lex, true, &tuning);
-        assert_close(toned[&'的']["ㄉㄜ˙"], 0.0, 1e-12);
-        assert_close(toned[&'的']["ㄉㄜˉ"], 0.0, 1e-12); // neutral -> TONE1
-        assert_close(toned[&'的']["ㄉㄧˋ"], other, 1e-12);
-        assert_close(toned[&'的']["ㄉㄧˊ"], other, 1e-12);
+        assert_close(toned.get('的', "ㄉㄜ˙").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('的', "ㄉㄜˉ").unwrap(), 0.0, 1e-12); // neutral -> TONE1
+        assert_close(toned.get('的', "ㄉㄧˋ").unwrap(), other, 1e-12);
+        assert_close(toned.get('的', "ㄉㄧˊ").unwrap(), other, 1e-12);
 
-        assert_close(toned[&'得']["ㄉㄜ˙"], 0.0, 1e-12);
-        assert_close(toned[&'得']["ㄉㄜˉ"], 0.0, 1e-12);
-        assert_close(toned[&'得']["ㄉㄜˊ"], 0.0, 1e-12); // special 得 -> ㄉㄜˊ
-        assert_close(toned[&'得']["ㄉㄟˇ"], other, 1e-12);
+        assert_close(toned.get('得', "ㄉㄜ˙").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('得', "ㄉㄜˉ").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('得', "ㄉㄜˊ").unwrap(), 0.0, 1e-12); // special 得 -> ㄉㄜˊ
+        assert_close(toned.get('得', "ㄉㄟˇ").unwrap(), other, 1e-12);
 
-        assert_close(toned[&'哪']["ㄋㄚˇ"], 0.0, 1e-12);
-        assert_close(toned[&'哪']["ㄋㄟˇ"], 0.0, 1e-12); // special 哪 -> ㄋㄟˇ
-        assert_close(toned[&'哪']["ㄋㄚ˙"], other, 1e-12);
-        assert_close(toned[&'哪']["ㄋㄜˊ"], other, 1e-12);
+        assert_close(toned.get('哪', "ㄋㄚˇ").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('哪', "ㄋㄟˇ").unwrap(), 0.0, 1e-12); // special 哪 -> ㄋㄟˇ
+        assert_close(toned.get('哪', "ㄋㄚ˙").unwrap(), other, 1e-12);
+        assert_close(toned.get('哪', "ㄋㄜˊ").unwrap(), other, 1e-12);
 
-        assert_close(toned[&'和']["ㄏㄜˊ"], 0.0, 1e-12);
-        assert_close(toned[&'和']["ㄏㄢˋ"], 0.0, 1e-12);
-        assert_close(toned[&'和']["ㄏㄨㄛˋ"], other, 1e-12);
-        assert_close(toned[&'和']["ㄏㄜˋ"], other, 1e-12);
+        assert_close(toned.get('和', "ㄏㄜˊ").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('和', "ㄏㄢˋ").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('和', "ㄏㄨㄛˋ").unwrap(), other, 1e-12);
+        assert_close(toned.get('和', "ㄏㄜˋ").unwrap(), other, 1e-12);
+    }
+
+    #[test]
+    fn test_reading_prior_lookups() {
+        let mut lex = MockLexicon::new();
+        // Neither the characters nor the readings in order.
+        lex.add_char('行', &["ㄒㄧㄥˊ", "ㄏㄤˊ"]);
+        lex.add_char('一', &["ㄧˉ"]);
+        lex.add_char('航', &["ㄏㄤˊ"]);
+        lex.set_use('行', "ㄒㄧㄥˊ", 900.0);
+        lex.set_use('行', "ㄏㄤˊ", 100.0);
+        let tuning = Tuning::default();
+        let toned = reading_prior(&lex, true, &tuning);
+
+        let of_hang: Vec<&str> = toned.iter_char('行').map(|(syl, _)| syl).collect();
+        assert_eq!(of_hang, ["ㄏㄤˊ", "ㄒㄧㄥˊ"]);
+        assert!(toned.get('行', "ㄒㄧㄥˊ") > toned.get('行', "ㄏㄤˊ"));
+        // The first, and the last, which no other ends.
+        for (ch, syllable) in [('一', "ㄧˉ"), ('航', "ㄏㄤˊ")] {
+            assert_eq!(toned.iter_char(ch).collect::<Vec<_>>(), [(syllable, 0.0)]);
+        }
+        assert!(toned.has_char('行') && !toned.has_char('銀'));
+        assert_eq!((toned.get('一', "ㄏㄤˊ"), toned.get('銀', "ㄧㄣˊ")), (None, None));
+        assert_eq!(toned.iter_char('銀').count(), 0);
+        // Each syllable is kept once.
+        assert_eq!(toned.syllables.len(), 3);
+    }
+
+    #[test]
+    fn test_low_memory_remembers_fewer_alignments() {
+        let mut lex = MockLexicon::new();
+        lex.add_char('行', &["ㄒㄧㄥˊ"]);
+        let mut tuning = Tuning::default();
+        let most_kept = |low_memory: bool, tuning: &Tuning| {
+            let mut model = TypingModel::from_lexicon(&lex, tuning).with_low_memory(low_memory);
+            let kept = (0..3 * MEMO_LIMIT).map(|n| {
+                model.alignment(&lex, "行", &n.to_string(), tuning);
+                model.cached_alignments_len()
+            });
+            kept.max().unwrap()
+        };
+        assert_eq!(most_kept(false, &tuning), MEMO_LIMIT + 1);
+        assert_eq!(most_kept(true, &tuning), LOW_MEMORY_MEMO_LIMIT + 1);
+        tuning.alignment_memo_limit = 7;
+        assert_eq!(most_kept(true, &tuning), 8);
     }
 
     #[test]
@@ -926,29 +1093,29 @@ mod tests {
         let sm = tuning.reading_prior_smoothing * total;
         let norm = total * (1.0 + tuning.reading_prior_smoothing * 2.0);
         assert_close(
-            toned[&'會']["ㄏㄨㄟˋ"],
+            toned.get('會', "ㄏㄨㄟˋ").unwrap(),
             ((9900.0 + sm) / norm).ln(),
             1e-12,
         );
         assert_close(
-            toned[&'會']["ㄎㄨㄞˋ"],
+            toned.get('會', "ㄎㄨㄞˋ").unwrap(),
             ((100.0 + sm) / norm).ln(),
             1e-12,
         );
 
         // Unused char gets 0.0 for every reading
-        assert_close(toned[&'罕']["ㄏㄢˇ"], 0.0, 1e-12);
-        assert_close(toned[&'罕']["ㄏㄢˋ"], 0.0, 1e-12);
-        assert_close(plain[&'罕']["ㄏㄢ"], 0.0, 1e-12);
+        assert_close(toned.get('罕', "ㄏㄢˇ").unwrap(), 0.0, 1e-12);
+        assert_close(toned.get('罕', "ㄏㄢˋ").unwrap(), 0.0, 1e-12);
+        assert_close(plain.get('罕', "ㄏㄢ").unwrap(), 0.0, 1e-12);
 
         // Collapsed toneless reading 好 has only 1 entry in shares -> (1000 + sm) / (1000*(1+sm/1000)) = 1.0 -> ln(1) = 0.0
-        assert_close(plain[&'好']["ㄏㄠ"], 0.0, 1e-12);
-        assert!(toned[&'好']["ㄏㄠˇ"] > toned[&'好']["ㄏㄠˋ"]);
+        assert_close(plain.get('好', "ㄏㄠ").unwrap(), 0.0, 1e-12);
+        assert!(toned.get('好', "ㄏㄠˇ").unwrap() > toned.get('好', "ㄏㄠˋ").unwrap());
 
         // Floor clamp check with smaller smoothing
         tuning.reading_prior_smoothing = 1e-5;
         let toned_floored = reading_prior(&lex, true, &tuning);
-        assert_close(toned_floored[&'有']["ㄧㄡˋ"], tuning.reading_prior_floor, 1e-12);
+        assert_close(toned_floored.get('有', "ㄧㄡˋ").unwrap(), tuning.reading_prior_floor, 1e-12);
     }
 
     #[test]
@@ -1043,16 +1210,13 @@ mod tests {
     fn test_align_partial_subsequence_and_tone_breaks_loop() {
         let tuning = Tuning::default();
         // Partial subsequence: ㄇ˙ matches ㄇㄣ˙ (toned) and ㄐㄣ matches ㄐㄧㄣ (plain)
-        let mut plain_jin = HashMap::new();
-        plain_jin.insert("ㄐㄧㄣ".to_string(), 0.0);
-        let mut toned_men = HashMap::new();
-        toned_men.insert("ㄇㄣ˙".to_string(), 0.0);
-        let mut plain_men = HashMap::new();
-        plain_men.insert("ㄇㄣ".to_string(), 0.0);
+        let plain_jin = only_reading("ㄐㄧㄣ");
+        let toned_men = only_reading("ㄇㄣ˙");
+        let plain_men = only_reading("ㄇㄣ");
 
         let chars = vec![
-            CharReadings::from_maps(Some(&plain_jin), None),
-            CharReadings::from_maps(Some(&plain_men), Some(&toned_men)),
+            CharReadings::from_priors(plain_jin.readings('字'), None),
+            CharReadings::from_priors(plain_men.readings('字'), toned_men.readings('字')),
         ];
         let al = align(&chars, "ㄐㄣㄇ˙", &tuning).unwrap();
         assert_eq!(al.whole, 0);
@@ -1062,17 +1226,18 @@ mod tests {
 
         // Tone breaks loop: even if a toned syllable has length 3, a tone at index 1
         // must stop the syllable so subsequent keys belong to the next character.
-        let mut plain_wo = HashMap::new();
-        plain_wo.insert("ㄨㄛ".to_string(), 0.0);
-        let mut toned_wo = HashMap::new();
-        toned_wo.insert("ㄨㄛˇ".to_string(), 0.0);
-        let chars_single = vec![CharReadings::from_maps(Some(&plain_wo), Some(&toned_wo))];
+        let plain_wo = only_reading("ㄨㄛ");
+        let toned_wo = only_reading("ㄨㄛˇ");
+        let chars_single = vec![CharReadings::from_priors(
+            plain_wo.readings('字'),
+            toned_wo.readings('字'),
+        )];
         // "ㄨˇㄛ" has tone at index 1: cannot extend to index 2 to match "ㄨㄛˇ"
         assert!(align(&chars_single, "ㄨˇㄛ", &tuning).is_none());
         // Two chars: first matches "ㄨˇ" (part of "ㄨㄛˇ") and stops at tone; second matches "ㄨㄛ"
         let chars_two = vec![
-            CharReadings::from_maps(Some(&plain_wo), Some(&toned_wo)),
-            CharReadings::from_maps(Some(&plain_wo), Some(&toned_wo)),
+            CharReadings::from_priors(plain_wo.readings('字'), toned_wo.readings('字')),
+            CharReadings::from_priors(plain_wo.readings('字'), toned_wo.readings('字')),
         ];
         let al2 = align(&chars_two, "ㄨˇㄨㄛ", &tuning).unwrap();
         assert_eq!(al2.part, 1);
@@ -1107,11 +1272,10 @@ mod tests {
         //   from start=2 -> end=3 ("ㄅ"):   whole=1, first_only=1, last_first_only=true,  merit=2*ln(0.45)
         // Both paths reach end=3 with identical merit 2*ln(0.45)!
         // First found is from start=1 (last_first_only == false).
-        let mut m = HashMap::new();
-        m.insert("ㄅㄅ".to_string(), 0.0);
+        let m = only_reading("ㄅㄅ");
         let chars = vec![
-            CharReadings::from_maps(Some(&m), None),
-            CharReadings::from_maps(Some(&m), None),
+            CharReadings::from_priors(m.readings('字'), None),
+            CharReadings::from_priors(m.readings('字'), None),
         ];
         let al = align(&chars, "ㄅㄅㄅ", &tuning).unwrap();
         assert_eq!(al.whole, 1);
@@ -1221,7 +1385,7 @@ mod tests {
         // and alignment falls back to per-character readings with their priors!
         assert!(!model.can_spell(&lex, "銀行", "ㄧㄣㄒㄧㄥ", &tuning));
         let al_bank_fb = model.alignment(&lex, "銀行", "ㄧㄣㄒㄧㄥ", &tuning).unwrap();
-        assert_close(al_bank_fb.prior, model.prior()[&'行']["ㄒㄧㄥ"], 1e-12);
+        assert_close(al_bank_fb.prior, model.prior().get('行', "ㄒㄧㄥ").unwrap(), 1e-12);
         assert!(al_bank_fb.prior < 0.0);
 
         // Single-char text or text cut into only single chars: can_spell is always true
@@ -1390,7 +1554,7 @@ mod tests {
         // Empty characters + non-empty typed -> None
         assert!(align(&[], "ㄅ", &tuning).is_none());
         // Character with neither plain nor toned readings -> None
-        let empty = vec![CharReadings::from_maps(None, None)];
+        let empty = vec![CharReadings::from_priors(None, None)];
         assert!(align(&empty, "ㄅ", &tuning).is_none());
         // Non-empty characters + empty typed -> None
         let valid = vec![CharReadings::fixed_plain("ㄅㄚ")];

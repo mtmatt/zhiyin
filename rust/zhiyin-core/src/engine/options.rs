@@ -11,6 +11,14 @@ use crate::tuning::Tuning;
 
 /// LM distributions kept for the prefixes of candidates, unless said otherwise.
 pub const DEFAULT_PREFIX_CACHE: usize = 512;
+/// A prefix cache of up to so many is an iOS keyboard's, which has no memory for the
+/// usual context, batches and memos either.
+const LOW_MEMORY_PREFIX_CACHE: usize = 64;
+
+/// Whether a prefix cache of this size asks for everything else to be small too.
+pub(super) fn is_low_memory(max_prefix_cache: usize) -> bool {
+    (1..=LOW_MEMORY_PREFIX_CACHE).contains(&max_prefix_cache)
+}
 
 /// A limit as the interface has it: the usual one, none, or this many.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,6 +65,7 @@ pub struct EngineOptions {
     pub top_k: Option<usize>,
     pub exact_top: Limit,
     pub prefix_budget: Limit,
+    /// 1 to 64: the engine remembers less, and leaves out the system's English words.
     pub max_prefix_cache: usize,
     pub swaps: bool,
     pub fuzzy: bool,

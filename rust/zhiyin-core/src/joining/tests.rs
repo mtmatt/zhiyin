@@ -192,6 +192,50 @@ fn the_lm_is_not_asked_again_until_the_context_changes() {
 }
 
 #[test]
+fn full_memos_change_no_join() {
+    let keys = ["ㄨㄛ", "ㄇㄧㄥ", "ㄊㄧㄢ", "ㄐㄧㄢ", "ㄨㄛ", "ㄇ", "ㄊㄧㄢ"];
+    for limit in [0, 1, 5, 20] {
+        let mut fixture = Fixture::new();
+        fixture.joiner = LmJoiner::with_limits(limit, limit);
+        for end in 1..=keys.len() {
+            fixture.lm.clear_prefix_cache();
+            let (spaced, typed) = (keys[..end].join(" "), keys[..end].concat());
+            let mut fresh = Fixture::new();
+            assert_eq!(fixture.join_one(&spaced), fresh.join_one(&spaced));
+            let joined = fixture.dag_join(&typed, None);
+            assert_eq!(joined, fresh.dag_join(&typed, None));
+        }
+    }
+}
+
+/// The LM is not asked about the known job's texts, which it has forgotten, so their
+/// next words must not be forgotten while the new job's are added.
+#[test]
+fn a_full_memo_keeps_what_a_step_needs() {
+    let (known, new) = (job("ㄨㄛ ㄇㄧㄥ ㄊㄧㄢ"), job("ㄅㄨ ㄉㄚ"));
+    let mut fixture = Fixture::new();
+    let expected = fixture.join(&[known.clone()]).unwrap().remove(0);
+    let remembered = fixture.joiner.next_words.len();
+    // So that it fills up at every point of the next search.
+    for limit in remembered..2 * remembered {
+        let mut fixture = Fixture::new();
+        fixture.join(&[known.clone()]).unwrap();
+        fixture.joiner.next_words_limit = limit;
+        fixture.lm.clear_prefix_cache();
+        let joined = fixture.join(&[new.clone(), known.clone()]).unwrap();
+        assert_eq!(joined[1], expected);
+    }
+}
+
+#[test]
+fn a_trim_keeps_the_limits() {
+    let mut joiner = LmJoiner::new().with_low_memory(true);
+    joiner.trim();
+    assert_eq!(joiner.limit, LOW_MEMORY_MEMO_LIMIT);
+    assert_eq!(joiner.next_words_limit, NEXT_WORDS_LIMIT);
+}
+
+#[test]
 fn words_of_a_new_pack_are_joined() {
     let mut fixture = Fixture::preferring("我鳴天");
     let typed = "ㄨㄛㄇㄧㄥㄊㄧㄢ";

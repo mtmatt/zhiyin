@@ -22,7 +22,7 @@ use zhiyin_lm::backend::TrimLevel;
 use crate::adapters::CountedLexicon;
 use crate::candidates::{search_candidates, CandidateOutput, CandidateSources, LmParts};
 use crate::char_ngram::CharNgramTable;
-use crate::english::{load_english, load_english_dict, WordSet};
+use crate::english::{bundled_english_dict, load_english, load_english_dict, WordSet};
 use crate::joining::{join_by_frequency, JoinJob, JoinSources, LmJoiner, JOIN_BEAM, JOIN_KEEP};
 use crate::lexicon::zylx::LexiconError;
 use crate::lexicon::{load_lexicon, Lexicon};
@@ -54,7 +54,7 @@ pub use lm::{load_lm, LmDevice, LmOptions};
 pub use options::{EngineOptions, Limit, DEFAULT_PREFIX_CACHE};
 pub use requests::{is_valid_text, is_valid_word};
 
-use options::{folder_of, PackChoice, Settings};
+use options::{folder_of, is_low_memory, PackChoice, Settings};
 use panics::catch;
 use typing_log::TypingLog;
 
@@ -147,6 +147,8 @@ pub struct Engine {
     config: RankConfig,
     use_lm: bool,
     ngram_fusion: bool,
+    /// Whether every part remembers less ([`is_low_memory`]).
+    low_memory: bool,
 
     lexicon: Lexicon,
     personal: PersonalModel,
@@ -204,7 +206,8 @@ fn load_the_lexicon(options: &EngineOptions, tuning: &Tuning) -> Result<Lexicon,
             return Err(EngineError::InvalidArgument(missing.into()));
         }
     };
-    Ok(lexicon.with_tuning(tuning))
+    let low_memory = is_low_memory(options.max_prefix_cache);
+    Ok(lexicon.with_tuning(tuning).with_low_memory(low_memory))
 }
 
 /// The user's counts. A file that cannot be read is left alone, and never saved
@@ -278,6 +281,7 @@ impl Engine {
                 Vec::new()
             }),
         };
+        let low_memory = is_low_memory(options.max_prefix_cache);
         let mut engine = Self {
             lexicon: load_the_lexicon(options, &tuning)?,
             personal,
@@ -286,7 +290,11 @@ impl Engine {
             on_screen: OnScreenWords::with_tuning(&tuning),
             v03: load_v03(options),
             english: load_message_terms(options, &tuning),
-            english_dict: load_english_dict(None),
+            english_dict: if low_memory {
+                bundled_english_dict()
+            } else {
+                load_english_dict(None)
+            },
             pack_words: packs::load_packs(&packs.paths, &pack_ids),
             packs,
             custom_used: HashMap::new(),
@@ -302,6 +310,7 @@ impl Engine {
             failure: None,
             use_lm: settings.use_lm,
             ngram_fusion: settings.ngram_fusion,
+            low_memory,
             config: settings.config,
             tuning,
         };
@@ -334,7 +343,7 @@ impl Engine {
         self.lm = Some(LmState {
             lm,
             scores: LmScores::new(),
-            joiner: LmJoiner::new(),
+            joiner: LmJoiner::new().with_low_memory(self.low_memory),
             precomputer: Precomputer::with_tuning(&self.tuning),
         });
         self.is_degraded = false;
@@ -365,7 +374,8 @@ impl Engine {
     fn make_fusion(&mut self) {
         self.fusion = self.ngram.clone().map(|table| {
             let parts = build_parts(table, &self.lexicon, &self.tuning);
-            let mut fusion = NgramFusion::new(parts, &self.lexicon);
+            let mut fusion =
+                NgramFusion::new(parts, &self.lexicon).with_low_memory(self.low_memory);
             fusion.set_context(&self.session.context);
             fusion
         });

@@ -592,3 +592,19 @@ fn the_users_words_are_read_by_the_lexicon() {
     lexicon.use_packs(&pack(&[("行", "ㄏㄤˋ", 5)]), &personal(&[]));
     assert_eq!(lexicon.word_readings("行").unwrap().len(), 3);
 }
+
+#[test]
+fn full_memos_change_no_match() {
+    let (usual, personal) = (lexicon(), personal(&[]));
+    let mut small = lexicon().with_low_memory(true);
+    small.trim();
+    assert_eq!(small.memos().raw.limit, LOW_MEMORY_MEMO_LIMIT);
+    *small.memos_mut() = Memos::new(0);
+    for _ in 0..2 {
+        for groups in [&["ㄇ", "ㄊ"][..], &["ㄇ"], &["ㄇㄧㄥ", "ㄊ"], &["ㄊ"]] {
+            let found = matched(&small, &personal, groups);
+            assert_eq!(found, matched(&usual, &personal, groups));
+            assert!(small.memos().scored.len <= 1);
+        }
+    }
+}

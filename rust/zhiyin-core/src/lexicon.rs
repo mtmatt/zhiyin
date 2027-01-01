@@ -26,7 +26,9 @@ use zylx::{exact_sum, symbol_code, Image};
 pub use zylx::{Lead, LexiconError};
 
 /// Typed groups whose matches are remembered.
-const MEMO_LIMIT: usize = 20_000;
+const MEMO_LIMIT: usize = 2_048;
+/// The same where memory is short.
+const LOW_MEMORY_MEMO_LIMIT: usize = 256;
 /// Words whose readings stay lent out past a change of the counts.
 const LENT_LIMIT: usize = 4096;
 /// Characters of the longest word the segmentation looks for.
@@ -184,13 +186,15 @@ impl Syllables {
 struct GroupMemo<T> {
     by_first: HashMap<Vec<u8>, HashMap<String, Arc<[T]>>>,
     len: usize,
+    limit: usize,
 }
 
 impl<T> GroupMemo<T> {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             by_first: HashMap::new(),
             len: 0,
+            limit,
         }
     }
 
@@ -199,7 +203,7 @@ impl<T> GroupMemo<T> {
     }
 
     fn insert(&mut self, first: &[u8], key: &str, found: Arc<[T]>) {
-        if self.len > MEMO_LIMIT {
+        if self.len > self.limit {
             self.clear();
         }
         let same_first = self.by_first.entry(first.to_vec()).or_default();
@@ -239,6 +243,16 @@ struct Memos {
     raw: GroupMemo<RawMatch>,
     /// Changed by every commit too.
     scored: GroupMemo<ScoredMatch>,
+}
+
+impl Memos {
+    /// Each of up to about `limit` typed groups.
+    fn new(limit: usize) -> Self {
+        Self {
+            raw: GroupMemo::new(limit),
+            scored: GroupMemo::new(limit),
+        }
+    }
 }
 
 /// The readings `LexiconView::word_readings` has lent out: that trait returns
@@ -350,6 +364,17 @@ impl Lexicon {
         self
     }
 
+    /// Remember the matches of fewer typed groups, if `low_memory`.
+    pub fn with_low_memory(mut self, low_memory: bool) -> Self {
+        let limit = if low_memory {
+            LOW_MEMORY_MEMO_LIMIT
+        } else {
+            MEMO_LIMIT
+        };
+        *self.memos_mut() = Memos::new(limit);
+        self
+    }
+
     fn new(image: Image) -> Self {
         let syllable_table = Syllables::new(&image);
         let syllables: HashSet<String> = (0..)
@@ -376,10 +401,7 @@ impl Lexicon {
             pack_initials: HashSet::new(),
             readings_version: 0,
             matches_version: 0,
-            memos: Mutex::new(Memos {
-                raw: GroupMemo::new(),
-                scored: GroupMemo::new(),
-            }),
+            memos: Mutex::new(Memos::new(MEMO_LIMIT)),
             lent_readings: LentReadings::default(),
             reorder_tables: OnceLock::new(),
             english_syllables: OnceLock::new(),
@@ -992,10 +1014,8 @@ impl Lexicon {
     /// Give back the memory of what is remembered for typed groups and of the mapped
     /// pages; both come back as they are used.
     pub fn trim(&mut self) {
-        *self.memos_mut() = Memos {
-            raw: GroupMemo::new(),
-            scored: GroupMemo::new(),
-        };
+        let memos = self.memos_mut();
+        *memos = Memos::new(memos.raw.limit);
         self.lent_readings = LentReadings::default();
         self.image.trim();
     }

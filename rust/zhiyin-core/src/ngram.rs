@@ -13,7 +13,7 @@ use crate::mixed::{cjk_runs, is_mixed_cjk_latin};
 use crate::tuning::{
     build_variant_canonical, variant_canonical, Tuning, STANDALONE_READINGS,
 };
-use crate::typing_model::{reading_prior, TypingLexicon, TypingModel};
+use crate::typing_model::{reading_prior_of, ReadingPrior, TypingLexicon, TypingModel};
 use crate::zhuyin::{has_tone, is_cjk};
 
 /// Minimal view over `Lexicon` needed to build `NgramParts`.
@@ -22,13 +22,13 @@ pub trait NgramLexicon: TypingLexicon {
 }
 
 /// What `NgramFusion` needs: the character n-gram, its `SyllableLattice` and
-/// optional `PrefixLattice`, and `reading_prior()` without and with tones.
+/// optional `PrefixLattice`, and the `reading_prior` without and with tones.
 pub struct NgramParts {
     pub ngram: Arc<CharNgramTable>,
     pub lattice: SyllableLattice,
     pub prefix_lattice: Option<PrefixLattice>,
-    pub prior: HashMap<char, HashMap<String, f64>>,
-    pub toned_prior: HashMap<char, HashMap<String, f64>>,
+    pub prior: ReadingPrior,
+    pub toned_prior: ReadingPrior,
 }
 
 /// Build `NgramParts` from an already-loaded `CharNgramTable` and lexicon.
@@ -37,15 +37,17 @@ pub fn build_parts(
     lexicon: &dyn NgramLexicon,
     tuning: &Tuning,
 ) -> NgramParts {
-    let mut chars: Vec<(char, String)> = Vec::new();
-    for (ch, syls) in lexicon.single_char_readings() {
+    let readings = lexicon.single_char_readings();
+    let mut chars: Vec<(char, &str)> = Vec::new();
+    for (ch, syls) in &readings {
+        let ch = *ch;
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         if !is_traditional(s) {
             continue;
         }
         for syl in syls {
-            if lexicon.reading_in_use(ch, &syl) {
+            if lexicon.reading_in_use(ch, syl) {
                 chars.push((ch, syl));
             }
         }
@@ -54,7 +56,7 @@ pub fn build_parts(
         for &(ch_str, syls) in STANDALONE_READINGS {
             if let Some(ch) = ch_str.chars().next() {
                 for &syl in syls {
-                    chars.push((ch, syl.to_string()));
+                    chars.push((ch, syl));
                 }
             }
         }
@@ -62,7 +64,7 @@ pub fn build_parts(
 
     let lattice = SyllableLattice::new(
         Arc::clone(&ngram),
-        chars.iter().map(|(c, s)| (*c, s.as_str())),
+        chars.iter().copied(),
         SyllableLatticeConfig {
             per_syllable: tuning.ngram_per_syllable,
             per_first: tuning.but_last_per_first,
@@ -73,7 +75,7 @@ pub fn build_parts(
     let prefix_lattice = if tuning.prefix_lattice {
         Some(PrefixLattice::new(
             Arc::clone(&ngram),
-            chars.iter().map(|(c, s)| (*c, s.as_str())),
+            chars.iter().copied(),
             PrefixLatticeConfig {
                 per_whole: tuning.prefix_per_whole,
                 per_first: tuning.prefix_per_first,
@@ -86,8 +88,8 @@ pub fn build_parts(
         None
     };
 
-    let prior = reading_prior(lexicon, false, tuning);
-    let toned_prior = reading_prior(lexicon, true, tuning);
+    let prior = reading_prior_of(lexicon, &readings, false, tuning);
+    let toned_prior = reading_prior_of(lexicon, &readings, true, tuning);
 
     NgramParts {
         ngram,
@@ -149,6 +151,16 @@ impl NgramFusion {
             right_logps: HashMap::new(),
             variant_table: build_variant_canonical(),
         }
+    }
+
+    /// Remember less for the typed keys, if `low_memory`.
+    pub fn with_low_memory(mut self, low_memory: bool) -> Self {
+        self.typing = self.typing.with_low_memory(low_memory);
+        self.lattice = self.lattice.with_low_memory(low_memory);
+        self.prefix_lattice = self
+            .prefix_lattice
+            .map(|lattice| lattice.with_low_memory(low_memory));
+        self
     }
 
     #[inline]

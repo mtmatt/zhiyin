@@ -639,6 +639,29 @@ fn the_ngram_ranks_with_the_next_lm_too() {
     assert_eq!(rank(&mut engine, "ㄇㄊ"), ranked);
 }
 
+/// An iOS keyboard's engine, by the size of its prefix cache.
+#[test]
+fn a_small_prefix_cache_ranks_as_usual() {
+    let ranked = |max_prefix_cache: usize, is_low: bool| {
+        let folder = TempFolder::new(&format!("engine_memory_{max_prefix_cache}"));
+        let options = EngineOptions {
+            max_prefix_cache,
+            ..options(&folder)
+        };
+        let mut engine = Engine::new(&options).unwrap();
+        assert_eq!(engine.low_memory, is_low);
+        // `quokka` is in no bundled list; whether the system has one is its affair.
+        assert!(!is_low || !engine.english_dict.contains("quokka"));
+        assert!(engine.english_dict.contains("hello"));
+        engine.attach_lm(Watch::default().lm()).unwrap();
+        ["ㄇ", "ㄇㄊ", "ㄇㄧㄥㄊ"].map(|typed| rank(&mut engine, typed))
+    };
+    let usual = ranked(DEFAULT_PREFIX_CACHE, false);
+    assert_eq!(ranked(65, false), usual);
+    assert_eq!(ranked(64, true), usual);
+    assert_eq!(ranked(1, true), usual);
+}
+
 // ---------------------------------------------------------------- copied and shown text
 
 #[test]

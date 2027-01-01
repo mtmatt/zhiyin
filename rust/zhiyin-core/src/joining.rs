@@ -23,8 +23,14 @@ use index::WholeSyllableIndex;
 
 /// Characters a joined word has at most.
 pub const MAX_PIECE: usize = 4;
-/// Texts and groups whose next words [`LmJoiner`] remembers.
-pub const NEXT_WORDS_LIMIT: usize = 20_000;
+/// Texts and groups whose next words [`LmJoiner`] remembers, even where memory is
+/// short: a sentence of a dozen syllables needs 1,500 (0.7 MB, until the context
+/// changes), and with fewer most keys have the LM evaluate its texts again.
+pub const NEXT_WORDS_LIMIT: usize = 2_048;
+/// What each other memo of an [`LmJoiner`] holds, about.
+const MEMO_LIMIT: usize = 2_048;
+/// The same where memory is short.
+const LOW_MEMORY_MEMO_LIMIT: usize = 256;
 /// The usual `beam` and `keep` of [`join_by_frequency`].
 pub const JOIN_BEAM: usize = 4;
 pub const JOIN_KEEP: usize = 6;
@@ -188,12 +194,13 @@ struct FirstTokens([HashMap<Arc<str>, FirstToken>; 2]);
 
 impl FirstTokens {
     /// The word and its first token; `None` if it has none. `spaced`: the word
-    /// follows a space the LM has not been fed yet.
+    /// follows a space the LM has not been fed yet. `limit`: how many to remember.
     fn get(
         &mut self,
         lm: &dyn ContextLm,
         word: &str,
         spaced: bool,
+        limit: usize,
     ) -> Option<(Arc<str>, FirstToken)> {
         let known = &mut self.0[usize::from(spaced)];
         if let Some((word, first)) = known.get_key_value(word) {
@@ -210,6 +217,9 @@ impl FirstTokens {
             shared: (ids.len() > 1).then(|| (ids[0], spaced.then(|| ids[1]))),
         };
         let word: Arc<str> = Arc::from(word);
+        if known.len() > limit {
+            known.clear();
+        }
         known.insert(word.clone(), first);
         Some((word, first))
     }
@@ -319,8 +329,11 @@ struct DagWord {
 /// that each position shares one pass over the LM.
 ///
 /// Always give it the same lexicon, personal model and LM. An error is the LM's.
-#[derive(Default)]
 pub struct LmJoiner {
+    /// About how many entries `next_words` holds.
+    next_words_limit: usize,
+    /// The same for each other memo.
+    limit: usize,
     /// The partial texts that go on, exactly scored.
     states: HashMap<StateKey, Arc<[Arc<State>]>>,
     /// The words that may follow a text, each with its estimated log-probability.
@@ -337,9 +350,40 @@ pub struct LmJoiner {
     dag_index: Option<(u64, WholeSyllableIndex)>,
 }
 
+impl Default for LmJoiner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LmJoiner {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(NEXT_WORDS_LIMIT, MEMO_LIMIT)
+    }
+
+    /// Remember less, if `low_memory`.
+    pub fn with_low_memory(self, low_memory: bool) -> Self {
+        let limit = if low_memory {
+            LOW_MEMORY_MEMO_LIMIT
+        } else {
+            MEMO_LIMIT
+        };
+        Self { limit, ..self }
+    }
+
+    fn with_limits(next_words_limit: usize, limit: usize) -> Self {
+        Self {
+            next_words_limit,
+            limit,
+            states: HashMap::new(),
+            next_words: HashMap::new(),
+            span_tokens: HashMap::new(),
+            first_tokens: FirstTokens::default(),
+            matches_version: None,
+            dag_states: HashMap::new(),
+            dag_span_words: HashMap::new(),
+            dag_index: None,
+        }
     }
 
     /// The context changed.
@@ -355,7 +399,7 @@ impl LmJoiner {
         let dag_index = self.dag_index.take();
         *self = Self {
             dag_index,
-            ..Self::default()
+            ..Self::with_limits(self.next_words_limit, self.limit)
         };
     }
 
@@ -390,6 +434,7 @@ impl LmJoiner {
             .collect();
         let longest = jobs.iter().map(|job| job.groups.len()).max().unwrap_or(0);
         for position in 0..longest {
+            self.make_room();
             let mut active: Vec<&mut Search> = searches
                 .iter_mut()
                 .filter(|search| position < search.job.groups.len())
@@ -401,6 +446,18 @@ impl LmJoiner {
             self.extend(sources, &mut active, position)?;
         }
         best_joins(sources, &searches)
+    }
+
+    /// Forget the partial texts or their next words, if they are too many. Only
+    /// between positions: `extend` reads the states just scored, and has the LM
+    /// evaluate only the texts whose next words are not known when it starts.
+    fn make_room(&mut self) {
+        if self.states.len() > self.limit {
+            self.states.clear();
+        }
+        if self.next_words.len() > self.next_words_limit {
+            self.next_words.clear();
+        }
     }
 
     /// Exact scores for the best estimates at the position.
@@ -513,9 +570,6 @@ impl LmJoiner {
             .iter()
             .map(|(token, word)| Ok((next.logp(sources.lm, *token)?, word.clone())))
             .collect::<Result<Arc<[_]>, String>>()?;
-        if self.next_words.len() > NEXT_WORDS_LIMIT {
-            self.next_words.clear();
-        }
         self.next_words.insert(key, words.clone());
         Ok(words)
     }
@@ -559,14 +613,15 @@ impl LmJoiner {
             if whole && !lexicon.spells(span, word) {
                 continue;
             }
-            let Some((word, first)) = self.first_tokens.get(sources.lm, word, spaced) else {
+            let Some((word, first)) = self.first_tokens.get(sources.lm, word, spaced, self.limit)
+            else {
                 continue;
             };
             if sharing.admits(first) {
                 tokens.push((first.token, word));
             }
         }
-        if self.span_tokens.len() > NEXT_WORDS_LIMIT {
+        if self.span_tokens.len() > self.limit {
             self.span_tokens.clear();
         }
         let tokens: SpanTokens = tokens.into();
@@ -607,7 +662,8 @@ impl LmJoiner {
         let mut words = Vec::new();
         let mut sharing = Sharing::default();
         for word in index.into_iter().flat_map(|index| index.words(span)) {
-            let Some((text, first)) = self.first_tokens.get(sources.lm, word, spaced) else {
+            let Some((text, first)) = self.first_tokens.get(sources.lm, word, spaced, self.limit)
+            else {
                 continue;
             };
             if !sharing.admits(first) {
@@ -616,9 +672,7 @@ impl LmJoiner {
             let chars = word.chars().count();
             let reading_prior = match (priors, word.chars().next()) {
                 (Some(priors), Some(character)) if chars == 1 => priors
-                    .get(&character)
-                    .and_then(|readings| readings.get(span))
-                    .copied()
+                    .get(character, span)
                     .unwrap_or(sources.tuning.reading_prior_floor),
                 _ => 0.0,
             };
@@ -629,7 +683,7 @@ impl LmJoiner {
                 reading_prior,
             });
         }
-        if self.dag_span_words.len() > NEXT_WORDS_LIMIT {
+        if self.dag_span_words.len() > self.limit {
             self.dag_span_words.clear();
         }
         let words: Arc<[DagWord]> = words.into();
@@ -696,7 +750,7 @@ impl LmJoiner {
             } else {
                 weights.keep_partial(sources.lm, estimates, beam, fusion.as_deref_mut())?
             };
-            if self.dag_states.len() > NEXT_WORDS_LIMIT {
+            if self.dag_states.len() > self.limit {
                 self.dag_states.clear();
             }
             self.dag_states.insert(key, kept.clone());

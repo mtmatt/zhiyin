@@ -6,7 +6,8 @@
 //! only (the keys typed), where `\d` and `isalpha()` mean the ASCII classes.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -220,7 +221,7 @@ impl WordSet {
     ) -> Self {
         let mut set = Self::built_in(lists);
         let others = words.into_iter().filter(|word| !set.contains(word));
-        set.others = SortedWords::new(others.collect());
+        set.others = SortedWords::new(others);
         set
     }
 
@@ -267,16 +268,34 @@ impl SortedWords {
         ends: Vec::new(),
     };
 
-    fn new(mut words: Vec<&str>) -> Self {
-        words.sort_unstable();
-        words.dedup();
-        let mut text = String::with_capacity(words.iter().map(|w| w.len()).sum());
-        let mut ends = Vec::with_capacity(words.len());
+    fn new<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut found = Self::EMPTY;
         for word in words {
-            text.push_str(word);
-            ends.push(u32::try_from(text.len()).expect("a word list is under 4 GiB"));
+            found.push(word);
         }
-        Self { text, ends }
+        found.sorted()
+    }
+
+    /// Words pushed in any order, each once and in order.
+    fn sorted(&self) -> Self {
+        let mut order: Vec<u32> = (0..self.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| self.word(i as usize));
+        order.dedup_by_key(|i| self.word(*i as usize));
+        let words = || order.iter().map(|&i| self.word(i as usize));
+        let mut sorted = Self {
+            text: String::with_capacity(words().map(str::len).sum()),
+            ends: Vec::with_capacity(order.len()),
+        };
+        for word in words() {
+            sorted.push(word);
+        }
+        sorted
+    }
+
+    fn push(&mut self, word: &str) {
+        self.text.push_str(word);
+        let end = u32::try_from(self.text.len()).expect("a word list is under 4 GiB");
+        self.ends.push(end);
     }
 
     fn len(&self) -> usize {
@@ -573,33 +592,59 @@ fn sha256(message: &[u8]) -> [u8; 32] {
 
 /// Lowercase 3+ letter ASCII English words for the single-word forgotten-mode
 /// fallback: the bundled word lists, and those of the system word list at
-/// `path` ([`ENGLISH_DICT_PATH`] by default) when present. Read once per path.
+/// `path` ([`ENGLISH_DICT_PATH`] by default, which iOS has not) when present.
+/// Read once per path.
 pub fn load_english_dict(path: Option<&Path>) -> Arc<WordSet> {
     static CACHE: LazyLock<Mutex<HashMap<std::path::PathBuf, Arc<WordSet>>>> =
         LazyLock::new(Mutex::default);
 
+    if cfg!(target_os = "ios") && path.is_none() {
+        return bundled_english_dict();
+    }
     let path = path.unwrap_or(Path::new(ENGLISH_DICT_PATH));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(words) = cache.get(path) {
         return Arc::clone(words);
     }
-    let bytes = std::fs::read(path).unwrap_or_default();
-    // Invalid UTF-8 is dropped, as by Python's errors="ignore".
-    let text: String = bytes.utf8_chunks().map(|chunk| chunk.valid()).collect();
-    // Lowercase, each word at the place it has in `text`.
-    let lowercase = text.to_ascii_lowercase();
-    let is_end = |c| matches!(c, '\n' | '\r');
-    let system = text
-        .split(is_end)
-        .zip(lowercase.split(is_end))
-        .map(|(word, lowercase)| (word.trim(), lowercase.trim()))
-        // Skip capitalized 3-letter proper/archaic entries of BSD web2 (Uru, Ber, Cro).
-        .filter(|(w, _)| w.len() >= 4 || (w.len() == 3 && w.bytes().all(|b| b.is_ascii_lowercase())))
-        .filter(|(w, _)| w.bytes().all(|b| b.is_ascii_alphabetic()))
-        .map(|(_, lowercase)| lowercase);
-    let words = Arc::new(WordSet::with_others(BASE_WORDS, system));
+    let words = Arc::new(match File::open(path) {
+        Ok(file) => with_word_list(BufReader::new(file)),
+        Err(_) => WordSet::built_in(BASE_WORDS),
+    });
     cache.insert(path.to_path_buf(), Arc::clone(&words));
     words
+}
+
+/// [`load_english_dict`] without the system's words, which take 3 MB: for where
+/// memory is short.
+pub fn bundled_english_dict() -> Arc<WordSet> {
+    Arc::new(WordSet::built_in(BASE_WORDS))
+}
+
+/// The bundled words, and those of `list`, one a line; up to where it cannot be read.
+fn with_word_list(mut list: impl BufRead) -> WordSet {
+    let bundled = WordSet::built_in(BASE_WORDS);
+    let mut others = SortedWords::EMPTY;
+    let mut line = Vec::new();
+    while list.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        // Invalid UTF-8 is dropped, as by Python's errors="ignore".
+        let text: String = line.utf8_chunks().map(|chunk| chunk.valid()).collect();
+        for word in text.split(['\n', '\r']).map(str::trim) {
+            // Skip capitalized 3-letter proper/archaic entries of BSD web2 (Uru, Ber, Cro).
+            let is_long_enough = word.len() >= 4
+                || (word.len() == 3 && word.bytes().all(|b| b.is_ascii_lowercase()));
+            if is_long_enough && word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let word = word.to_ascii_lowercase();
+                if !bundled.contains(&word) {
+                    others.push(&word);
+                }
+            }
+        }
+        line.clear();
+    }
+    WordSet {
+        others: others.sorted(),
+        ..bundled
+    }
 }
 
 /// The letters of `[a-z]{3,}\d{1,4}[a-z]?` (gpt4o, qwen3), if `w` is one.

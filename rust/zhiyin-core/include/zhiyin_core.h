@@ -77,7 +77,7 @@ typedef struct ZyEngineConfig {
     int32_t top_k;                /* <= 0 -> default (50) */
     int32_t exact_top;            /* < 0 -> default (9); 0 -> None (score all) */
     int32_t prefix_budget;        /* < 0 -> default (12); 0 -> None (unlimited) */
-    int32_t max_prefix_cache;     /* <= 0 -> default (512 on desktop, pass 64 on iOS: an LM made with 1..64 also has a smaller context and batches) */
+    int32_t max_prefix_cache;     /* <= 0 -> default (512 on desktop, pass 64 on iOS: 1..64 also gives an LM a smaller context and batches, and the engine smaller memos and no system English words) */
     bool enable_swaps;            /* Default true */
     bool enable_fuzzy;            /* Default true */
     bool enable_ngram_fusion;     /* Default true */

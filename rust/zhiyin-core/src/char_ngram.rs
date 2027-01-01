@@ -65,9 +65,11 @@ const SECTION_ALIGN: usize = 64;
 const CHAR_BITS: u32 = 21;
 
 /// Typed prefixes whose beams `SyllableLattice` remembers.
-const LATTICE_MEMO_LIMIT: usize = 5000;
+const LATTICE_MEMO_LIMIT: usize = 1024;
 /// `PrefixLattice`'s: its beams are wider.
 const PREFIX_MEMO_LIMIT: usize = 500;
+/// Either's where memory is short.
+const LOW_MEMORY_MEMO_LIMIT: usize = 256;
 
 // The tables are used as they lie in the file, and u32 counts of up to 8-byte
 // items cannot overflow a 64-bit offset (`Layout::new`).
@@ -1226,6 +1228,7 @@ fn commonest(ngram: &CharNgramTable, chars: &[u32], k: usize) -> Vec<u32> {
         .collect();
     found.sort_by_cached_key(|&code| Reverse(ngram.char_count(code).unwrap_or(0)));
     found.truncate(k);
+    found.shrink_to_fit();
     found
 }
 
@@ -1323,6 +1326,16 @@ impl SyllableLattice {
             chars,
             typings_by_first,
         }
+    }
+
+    /// Remember fewer typed prefixes, if `low_memory`.
+    pub fn with_low_memory(mut self, low_memory: bool) -> Self {
+        self.lattice.memo_limit = if low_memory {
+            LOW_MEMORY_MEMO_LIMIT
+        } else {
+            LATTICE_MEMO_LIMIT
+        };
+        self
     }
 
     /// Read texts as following `left`.
@@ -1454,6 +1467,16 @@ impl PrefixLattice {
             max_piece: longest(&typings),
             typings,
         }
+    }
+
+    /// Remember fewer typed prefixes, if `low_memory`.
+    pub fn with_low_memory(mut self, low_memory: bool) -> Self {
+        self.lattice.memo_limit = if low_memory {
+            LOW_MEMORY_MEMO_LIMIT
+        } else {
+            PREFIX_MEMO_LIMIT
+        };
+        self
     }
 
     /// Read texts as following `left`.
