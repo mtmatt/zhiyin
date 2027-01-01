@@ -257,7 +257,7 @@ fi
   || die "neither IBus nor Fcitx5 frontend could be built (install libibus-1.0-dev and/or libfcitx5core-dev)"
 
 # --- Bundle Assets, Domain Packs, Native mmap Data, GGUF, ZYPLE001, v03 ----
-install -m 0644 "$ROOT/ime/linux/ibus/zhiyin.png" "$STAGE/share/zhiyin/zhiyin.png"
+install -m 0644 "$NATIVE_DIR/zhiyin.png" "$STAGE/share/zhiyin/zhiyin.png"
 install -m 0644 "$NATIVE_DIR/zhiyin.xml.in" "$STAGE/share/zhiyin/zhiyin.xml.in"
 echo "Zhiyin $VERSION" > "$STAGE/share/zhiyin/BUNDLED"
 
