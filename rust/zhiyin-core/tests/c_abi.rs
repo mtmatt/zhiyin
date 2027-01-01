@@ -192,7 +192,9 @@ fn structs_and_constants_are_as_the_c_compiler_has_them() {
     assert!(compiled.success(), "the header does not compile");
     let ran = Command::new(&binary).output().unwrap();
     assert!(ran.status.success(), "ZyStatus has another size");
-    assert_eq!(ours, String::from_utf8(ran.stdout).unwrap());
+    // On Windows the C runtime writes "\n" to stdout as "\r\n".
+    let theirs = String::from_utf8(ran.stdout).unwrap().replace("\r\n", "\n");
+    assert_eq!(ours, theirs);
 }
 
 #[test]
