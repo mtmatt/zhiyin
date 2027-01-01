@@ -1327,10 +1327,13 @@ final class PreferencesWindowController: NSWindowController {
 
     private let displayControl = NSSegmentedControl(
         labels: CompositionDisplay.allCases.map(\.displayName), trackingMode: .selectOne, target: nil, action: nil)
+    private let panelOnArrowButton = NSButton(
+        checkboxWithTitle: "按 ↑／↓ 才顯示選字視窗（選「首選候選字」時生效）",
+        target: nil, action: nil)
     private var recorders: [Place: KeyRecorderButton] = [:]
     private let statusLabel = hintLabel()
 
-    static let preferredSize = NSSize(width: 460, height: 486)
+    static let preferredSize = NSSize(width: 460, height: 516)
     private static let size = preferredSize
     private static let margin: CGFloat = 18
     let paneView: NSView = FlippedView(frame: NSRect(origin: .zero, size: preferredSize))
@@ -1359,6 +1362,11 @@ final class PreferencesWindowController: NSWindowController {
 
     func setDisplay(_ display: CompositionDisplay) {
         UserDefaults.standard.set(display.rawValue, forKey: Settings.compositionDisplayKey)
+        showCurrent()
+    }
+
+    func setPanelOnArrowOnly(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Settings.panelOnArrowOnlyKey)
         showCurrent()
     }
 
@@ -1420,6 +1428,8 @@ final class PreferencesWindowController: NSWindowController {
     private func showCurrent() {
         let bindings = KeyBindings.current
         displayControl.selectedSegment = CompositionDisplay.allCases.firstIndex(of: Settings.compositionDisplay) ?? 0
+        panelOnArrowButton.state = Settings.panelOnArrowOnly ? .on : .off
+        panelOnArrowButton.isEnabled = Settings.compositionDisplay == .candidate
         for (place, recorder) in recorders {
             let strokes = bindings.strokes[place.action] ?? []
             recorder.title = place == recording ? "按下新按鍵…"
@@ -1431,6 +1441,10 @@ final class PreferencesWindowController: NSWindowController {
 
     @objc private func displayChosen(_ sender: NSSegmentedControl) {
         setDisplay(CompositionDisplay.allCases[sender.selectedSegment])
+    }
+
+    @objc private func panelOnArrowToggled(_ sender: NSButton) {
+        setPanelOnArrowOnly(sender.state == .on)
     }
 
     @objc private func swapClicked(_ sender: Any?) { swapArrows() }
@@ -1467,6 +1481,10 @@ final class PreferencesWindowController: NSWindowController {
         displayControl.action = #selector(displayChosen(_:))
         displayControl.segmentDistribution = .fillEqually
         add(displayControl, height: 24, gap: 6)
+        panelOnArrowButton.target = self
+        panelOnArrowButton.action = #selector(panelOnArrowToggled(_:))
+        panelOnArrowButton.font = .systemFont(ofSize: 12)
+        add(panelOnArrowButton, height: 20, gap: 6)
         add(hintLabel("選「首選候選字」時，移動組字游標會暫時改回注音，繼續打字就恢復。"), height: 16, gap: 16)
 
         add(sectionTitle("快捷鍵"), height: 16, gap: 4)

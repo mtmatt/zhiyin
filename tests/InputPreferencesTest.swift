@@ -87,7 +87,12 @@ else {
 NSApplication.shared.setActivationPolicy(.accessory)
 // cfprefsd can outlive the temporary home. Reset only the test executable's settings.
 func resetPreferences() {
-    for key in [Settings.compositionDisplayKey, KeyBindings.defaultsKey, Settings.punctuationCandidatesKey] {
+    for key in [
+        Settings.compositionDisplayKey,
+        Settings.panelOnArrowOnlyKey,
+        KeyBindings.defaultsKey,
+        Settings.punctuationCandidatesKey,
+    ] {
         UserDefaults.standard.removeObject(forKey: key)
     }
 }
@@ -348,6 +353,41 @@ precondition(window.styleMask.contains(.nonactivatingPanel))
 window.close()
 preferences.setDisplay(.candidate)
 precondition(Settings.compositionDisplay == .candidate)
+
+// Deferred candidate panel: hidden while typing in `.candidate` mode until ↑/↓ is pressed.
+preferences.setPanelOnArrowOnly(true)
+precondition(Settings.panelOnArrowOnly && Settings.defersCandidatePanel)
+engine.reply = rankings("你好", "妳好", "泥好")
+type("su3cl3")
+expect("你好", caret: 2)
+precondition(!panel.isVisible, "panel must stay hidden while typing when panelOnArrowOnly is enabled")
+press(Key.down)
+expect("你好", caret: 2)
+precondition(panel.isVisible, "first ↓ should reveal the panel on #1")
+press(Key.down)
+expect("妳好", caret: 2)
+precondition(panel.isVisible)
+press(Key.returnKey)
+precondition(document.text.hasSuffix("妳好") && !panel.isVisible)
+
+// Next word starts hidden again; pressing ↑ opens on #1 without wrapping to the last candidate.
+type("su3cl3")
+expect("你好", caret: 2)
+precondition(!panel.isVisible)
+press(Key.up)
+expect("你好", caret: 2)
+precondition(panel.isVisible)
+press(escape)
+precondition(!panel.isVisible)
+
+// Switching display back to Zhuyin disables deferral immediately.
+preferences.setDisplay(.zhuyin)
+precondition(!Settings.defersCandidatePanel)
+type("su3cl3")
+precondition(panel.isVisible)
+press(escape)
+preferences.setPanelOnArrowOnly(false)
+preferences.setDisplay(.candidate)
 
 // MARK: 4. The user's words
 

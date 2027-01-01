@@ -49,6 +49,13 @@ enum Settings {
     static var compositionDisplay: CompositionDisplay {
         UserDefaults.standard.string(forKey: compositionDisplayKey).flatMap(CompositionDisplay.init) ?? .zhuyin
     }
+    static let panelOnArrowOnlyKey = "PanelOnArrowOnly"
+    static var panelOnArrowOnly: Bool { UserDefaults.standard.bool(forKey: panelOnArrowOnlyKey) }
+    /// True when the candidate panel stays hidden while typing and opens only
+    /// when the user presses ↑/↓ (or a page-turn shortcut).
+    static var defersCandidatePanel: Bool {
+        compositionDisplay == .candidate && panelOnArrowOnly
+    }
 }
 
 /// What the app shows in place of the word being typed.
@@ -308,6 +315,7 @@ final class ZhiyinInputController: IMKInputController {
     private var rankedFor = ""  // the symbols `candidates` answer
     private var hasRanking = false  // the daemon answered for `rankedFor`
     private var selected = 0
+    private var panelRevealed = false  // opened via ↑/↓/page-turn when Settings.defersCandidatePanel is active
     // A menu action has no key event. Keep the client that owns the marked text.
     private var pendingMark: (choices: [Punctuation], client: IMKTextInput)?
     private weak var lastClient: AnyObject?
@@ -363,6 +371,9 @@ final class ZhiyinInputController: IMKInputController {
         addToggle("標點符號選字", Settings.punctuationCandidates, #selector(togglePunctuationCandidates(_:)))
         if Settings.punctuationCandidates {
             addToggle("用數字鍵選標點", Settings.numberPicksMark, #selector(toggleNumberPicksMark(_:)))
+        }
+        if Settings.compositionDisplay == .candidate {
+            addToggle("按 ↑／↓ 才顯示選字視窗", Settings.panelOnArrowOnly, #selector(togglePanelOnArrowOnly(_:)))
         }
         menu.addItem(.separator())
         addScreenItems(to: menu)
@@ -483,6 +494,10 @@ final class ZhiyinInputController: IMKInputController {
 
     @objc func toggleNumberPicksMark(_ sender: Any?) {
         UserDefaults.standard.set(!Settings.numberPicksMark, forKey: Settings.numberPicksMarkKey)
+    }
+
+    @objc func togglePanelOnArrowOnly(_ sender: Any?) {
+        UserDefaults.standard.set(!Settings.panelOnArrowOnly, forKey: Settings.panelOnArrowOnlyKey)
     }
 
     /// One Shift pressed and released within a second, with no key, other
@@ -984,12 +999,18 @@ final class ZhiyinInputController: IMKInputController {
 
     private func move(by step: Int, client: IMKTextInput) {
         guard !candidates.isEmpty else { return }
+        if Settings.defersCandidatePanel && !panelRevealed {
+            panelRevealed = true
+            showHighlighted(client)
+            return
+        }
         selected = (selected + step + candidates.count) % candidates.count
         showHighlighted(client)
     }
 
     private func turnPage(by step: Int, client: IMKTextInput) {
         guard !candidates.isEmpty else { return }
+        panelRevealed = true
         let pages = (candidates.count - 1) / pageSize + 1
         selected = (((selected / pageSize) + step + pages) % pages) * pageSize
         showHighlighted(client)
@@ -1084,6 +1105,7 @@ final class ZhiyinInputController: IMKInputController {
         rankedFor = ""
         hasRanking = false
         selected = 0
+        panelRevealed = false
         status = ""
         serial = EngineClient.shared.nextGeneration(for: engineClientId)  // drop replies still in flight
         Self.panel.hide()
@@ -1093,6 +1115,10 @@ final class ZhiyinInputController: IMKInputController {
 
     private func showPanel(_ client: IMKTextInput) {
         guard composing else {
+            Self.panel.hide()
+            return
+        }
+        if Settings.defersCandidatePanel && !panelRevealed && !(candidates.isEmpty && !status.isEmpty) {
             Self.panel.hide()
             return
         }
