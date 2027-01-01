@@ -1371,6 +1371,22 @@ impl Session {
         taken_back
     }
 
+    /// Clear context and commit history when focus moves to an empty text field,
+    /// without unlearning words committed in the previous field.
+    pub fn reset_empty_context<F>(&mut self, mut on_change: F)
+    where
+        F: FnMut(Option<&str>, &str),
+    {
+        let was_non_empty = !self.context.is_empty();
+        self.context.clear();
+        self.history.clear();
+        self.prev = None;
+        self.after.clear();
+        if was_non_empty {
+            on_change(None, "");
+        }
+    }
+
     #[inline]
     fn shows(&self, text: &str) -> bool {
         self.context.ends_with(text) && (!text.is_empty() || self.context.is_empty())

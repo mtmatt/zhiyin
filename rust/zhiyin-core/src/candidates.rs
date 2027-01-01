@@ -424,40 +424,7 @@ impl Search<'_, '_> {
             .map(|(groups, _)| groups)
             .filter(|groups| groups.len() >= tuning.lm_min_groups && likely_split(groups, fewest))
             .take(tuning.lm_splits)
-            .map(|groups| {
-                // Past this, spelled-out words only: the wider beam is for
-                // abbreviations.
-                let whole = groups.len() > tuning.lm_max_abbreviated_groups;
-                let all_first_symbol = groups.iter().all(|g| g.chars().count() == 1);
-                let wider = |abbr: Option<usize>, first_sym: Option<usize>, usual: usize| {
-                    if !is_wider || whole {
-                        return usual;
-                    }
-                    if let Some(beam) = abbr.filter(|&beam| beam > 0) {
-                        return beam;
-                    }
-                    if all_first_symbol {
-                        if let Some(beam) = first_sym.filter(|&beam| beam > 0) {
-                            return beam;
-                        }
-                    }
-                    usual
-                };
-                JoinJob {
-                    groups: groups.clone(),
-                    beam: wider(
-                        tuning.lm_beam_abbreviated,
-                        tuning.lm_beam_first_symbol,
-                        tuning.lm_beam,
-                    ),
-                    keep: wider(
-                        tuning.lm_keep_abbreviated,
-                        tuning.lm_keep_first_symbol,
-                        tuning.lm_keep,
-                    ),
-                    whole,
-                }
-            })
+            .map(|groups| lm_join_job(groups, tuning, is_wider))
             .collect();
         let joined = joiner.join(&mut sources, &jobs).unwrap_or_default();
         jobs.into_iter().map(|job| job.groups).zip(joined).collect()
@@ -815,6 +782,42 @@ impl MixedHost for Host<'_, '_> {
         }
         parts.lm.set_tail_healing(healing);
         parts.lm.score_tree(texts, 0.0).ok()
+    }
+}
+
+/// Build an LM beam-search job for one segmentation `groups`, choosing wider
+/// beam/keep widths for abbreviated or pure first-symbol inputs.
+fn lm_join_job(groups: &[String], tuning: &Tuning, is_wider: bool) -> JoinJob {
+    // Past this, spelled-out words only: the wider beam is for abbreviations.
+    let whole = groups.len() > tuning.lm_max_abbreviated_groups;
+    let all_first_symbol = groups.iter().all(|g| g.chars().count() == 1);
+    let wider = |abbr: Option<usize>, first_sym: Option<usize>, usual: usize| {
+        if !is_wider || whole {
+            return usual;
+        }
+        if let Some(beam) = abbr.filter(|&beam| beam > 0) {
+            return beam;
+        }
+        if all_first_symbol {
+            if let Some(beam) = first_sym.filter(|&beam| beam > 0) {
+                return beam;
+            }
+        }
+        usual
+    };
+    JoinJob {
+        groups: groups.to_vec(),
+        beam: wider(
+            tuning.lm_beam_abbreviated,
+            tuning.lm_beam_first_symbol,
+            tuning.lm_beam,
+        ),
+        keep: wider(
+            tuning.lm_keep_abbreviated,
+            tuning.lm_keep_first_symbol,
+            tuning.lm_keep,
+        ),
+        whole,
     }
 }
 

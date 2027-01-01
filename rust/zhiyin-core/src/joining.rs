@@ -176,8 +176,22 @@ type StateKey = (bool, usize, String);
 type NextWordsKey = (bool, String, String);
 /// The words that may follow a text, each with its estimated log-probability.
 type NextWords = Arc<[(f64, Arc<str>)]>;
-/// Words, each with its first token and whether the word is a single LM token.
-type SpanTokens = Arc<[(u32, bool, Arc<str>)]>;
+/// Whether a candidate word encodes to one LM token or several.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenCount {
+    One,
+    Several,
+}
+
+/// A lexicon word matching a span of phonetic groups, with its first token.
+struct SpanWord {
+    token: u32,
+    token_count: TokenCount,
+    text: Arc<str>,
+}
+
+/// Words matching a span of phonetic groups.
+type SpanWords = Arc<[SpanWord]>;
 
 /// A word's first LM token.
 #[derive(Clone, Copy)]
@@ -186,6 +200,16 @@ struct FirstToken {
     /// What words of several tokens share their estimate by; `None` for a word
     /// of one token.
     shared: Option<(u32, Option<u32>)>,
+}
+
+impl FirstToken {
+    fn token_count(self) -> TokenCount {
+        if self.shared.is_none() {
+            TokenCount::One
+        } else {
+            TokenCount::Several
+        }
+    }
 }
 
 /// The first tokens of the words seen, without a pending space and with one.
@@ -312,14 +336,14 @@ impl NextToken {
         }
     }
 
-    fn logp(&self, lm: &dyn ContextLm, token: u32, single_token: bool) -> Result<f64, String> {
+    fn logp(&self, lm: &dyn ContextLm, token: u32, token_count: TokenCount) -> Result<f64, String> {
         // When `before`'s last token merges with a single-token `word` into one
         // BPE token (e.g. `不` + `決` -> `不決`), `P(token | ..., last)` is near
         // zero because the LM only saw the merged token in training. Replace with
         // the exact cached ancestor transition `log P(merged | prev) - log P(suffix | prev)`.
         // Restrict to single-token words so multi-token words (e.g. `決心` = [決, 心])
         // do not inherit a false merged bonus across their internal word boundary.
-        if single_token {
+        if token_count == TokenCount::One {
             if let (Some(prefix), Some(first)) = (&self.prefix, self.merge_steps.first()) {
                 if let Some(mut merged) = lm.merged_token(first.token, token) {
                     let mut chosen = first;
@@ -376,7 +400,7 @@ struct DagEstimate {
 /// A word that spells a span of the DAG whole.
 struct DagWord {
     token: u32,
-    single_token: bool,
+    token_count: TokenCount,
     text: Arc<str>,
     chars: usize,
     reading_prior: f64,
@@ -389,9 +413,10 @@ struct DagWord {
 /// is not cut by frequency.
 ///
 /// A partial text's exact score plus the next word's first-token
-/// log-probability estimates the longer text's (only an estimate: tokens can
-/// merge across the join, as 想象 does); the best `2 * beam` estimates at each
-/// position get exact scores and the best `beam` of those go on.
+/// log-probability estimates the longer text's (single-token cross-word BPE
+/// merges such as `不` + `決` -> `不決` are healed from cached ancestor
+/// log-probabilities; multi-token words remain estimates); the best `2 * beam`
+/// estimates at each position get exact scores and the best `beam` of those go on.
 ///
 /// The partial texts at position i depend only on the groups before it and the
 /// beam, and a word's estimate after a text only on the text and the word's
@@ -411,7 +436,7 @@ pub struct LmJoiner {
     /// The words that may follow a text, each with its estimated log-probability.
     next_words: HashMap<NextWordsKey, NextWords>,
     /// By `whole`, whether a space is pending, and the groups typed.
-    span_tokens: HashMap<(bool, bool, String), SpanTokens>,
+    span_tokens: HashMap<(bool, bool, String), SpanWords>,
     first_tokens: FirstTokens,
     matches_version: Option<u64>,
 
@@ -640,8 +665,11 @@ impl LmJoiner {
         let tokens = self.span_tokens(sources, span, typed, whole, next.spaced);
         let words = tokens
             .iter()
-            .map(|(token, single_token, word)| {
-                Ok((next.logp(sources.lm, *token, *single_token)?, word.clone()))
+            .map(|word| {
+                Ok((
+                    next.logp(sources.lm, word.token, word.token_count)?,
+                    word.text.clone(),
+                ))
             })
             .collect::<Result<Arc<[_]>, String>>()?;
         self.next_words.insert(key, words.clone());
@@ -656,7 +684,7 @@ impl LmJoiner {
         typed: &str,
         whole: bool,
         spaced: bool,
-    ) -> SpanTokens {
+    ) -> SpanWords {
         let key = (whole, spaced, typed.to_string());
         if let Some(tokens) = self.span_tokens.get(&key) {
             return tokens.clone();
@@ -692,13 +720,17 @@ impl LmJoiner {
                 continue;
             };
             if sharing.admits(first) {
-                tokens.push((first.token, first.shared.is_none(), word));
+                tokens.push(SpanWord {
+                    token: first.token,
+                    token_count: first.token_count(),
+                    text: word,
+                });
             }
         }
         if self.span_tokens.len() > self.limit {
             self.span_tokens.clear();
         }
-        let tokens: SpanTokens = tokens.into();
+        let tokens: SpanWords = tokens.into();
         self.span_tokens.insert(key, tokens.clone());
         tokens
     }
@@ -752,7 +784,7 @@ impl LmJoiner {
             };
             words.push(DagWord {
                 token: first.token,
-                single_token: first.shared.is_none(),
+                token_count: first.token_count(),
                 text,
                 chars,
                 reading_prior,
@@ -863,7 +895,7 @@ impl LmJoiner {
                 let words = self.dag_words(sources, span, next.spaced, fusion);
                 let chars_before = before.text.chars().count();
                 for word in words.iter() {
-                    let logp = next.logp(sources.lm, word.token, word.single_token)?;
+                    let logp = next.logp(sources.lm, word.token, word.token_count)?;
                     let reading_prior = before.reading_prior + word.reading_prior;
                     let score = before.lm_logp
                         + logp

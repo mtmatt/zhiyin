@@ -459,6 +459,7 @@ fn mapped_dag_matches_owned_with_personal_phrases_and_packs() {
 struct MergingLm {
     chain_three: bool,
     pending_space: bool,
+    tail_heal_prefix: Option<char>,
     last_lp: Vec<f32>,
     evaluated: HashSet<Vec<u32>>,
 }
@@ -477,6 +478,7 @@ impl MergingLm {
         let mut lm = Self {
             chain_three,
             pending_space,
+            tail_heal_prefix: None,
             last_lp: vec![-12.0; 16],
             evaluated: HashSet::new(),
         };
@@ -549,10 +551,13 @@ impl ContextLm for MergingLm {
     }
     fn set_tail_healing(&mut self, _enabled: bool) {}
     fn tail_heal_active(&mut self) -> bool {
-        false
+        self.tail_heal_prefix.is_some()
     }
     fn healed_cand(&mut self, phrase: &str) -> (bool, Vec<u32>) {
-        (false, self.encode_cand(phrase))
+        let healed = self
+            .tail_heal_prefix
+            .is_some_and(|ch| phrase.starts_with(ch));
+        (healed, self.encode_cand(phrase))
     }
     fn encode(&self, text: &str) -> Vec<u32> {
         self.encode_str(text)
@@ -690,86 +695,13 @@ fn bpe_cross_word_merge_is_healed_in_join_and_dag() {
 
 #[test]
 fn tail_healed_prefix_does_not_double_count_merge_delta() {
-    /// Context tail merged with `鳴` in `EvalBase::Prev`, so `last_lp[鳴]` in
-    /// `EvalBase::Current` is `-20.0` (unmerged) while `score_cached("鳴")` is
-    /// `-1.0`. Subtracting `last_lp[鳴]` would falsely add `+12.0` to `鳴天`.
-    struct TailHealedLm(MergingLm);
-    impl ContextLm for TailHealedLm {
-        fn commit_token_id(&self) -> Option<u32> {
-            self.0.commit_token_id()
-        }
-        fn set_tail_healing(&mut self, enabled: bool) {
-            self.0.set_tail_healing(enabled);
-        }
-        fn tail_heal_active(&mut self) -> bool {
-            true
-        }
-        fn healed_cand(&mut self, phrase: &str) -> (bool, Vec<u32>) {
-            (phrase.starts_with('鳴'), self.0.encode_cand(phrase))
-        }
-        fn encode(&self, text: &str) -> Vec<u32> {
-            self.0.encode(text)
-        }
-        fn encode_cand(&self, phrase: &str) -> Vec<u32> {
-            self.0.encode_cand(phrase)
-        }
-        fn reset_text(&mut self, text: &str) -> Result<(), String> {
-            self.0.reset_text(text)
-        }
-        fn feed_text(&mut self, text: &str) -> Result<(), String> {
-            self.0.feed_text(text)
-        }
-        fn clear_prefix_cache(&mut self) {
-            self.0.clear_prefix_cache();
-        }
-        fn trim(&mut self, level: zhiyin_lm::backend::TrimLevel) {
-            self.0.trim(level);
-        }
-        fn first_token(&mut self, phrases: &[&str]) -> Result<(Vec<f64>, Vec<usize>), String> {
-            self.0.first_token(phrases)
-        }
-        fn partial_score(&mut self, phrase: &str, commit_weight: f64) -> Option<(f64, bool)> {
-            self.0.partial_score(phrase, commit_weight)
-        }
-        fn score_tree(&mut self, phrases: &[&str], commit_weight: f64) -> Result<Vec<f64>, String> {
-            self.0.score_tree(phrases, commit_weight)
-        }
-        fn score_cached(&mut self, phrases: &[&str]) -> Result<Vec<f64>, String> {
-            self.0.score_cached(phrases)
-        }
-        fn eval_prefixes(&mut self, prefixes: &[Vec<u32>], base: EvalBase) -> Result<usize, String> {
-            self.0.eval_prefixes(prefixes, base)
-        }
-        fn precompute_tokens(&mut self, tokens: &[u32]) -> Result<usize, String> {
-            self.0.precompute_tokens(tokens)
-        }
-        fn pending_space(&self) -> bool {
-            self.0.pending_space()
-        }
-        fn space_logz(&self) -> f64 {
-            self.0.space_logz()
-        }
-        fn last_lp(&self) -> Option<&[f32]> {
-            self.0.last_lp()
-        }
-        fn prev_last_lp(&self) -> Option<&[f32]> {
-            self.0.prev_last_lp()
-        }
-        fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, base: EvalBase) -> Option<f32> {
-            self.0.prefix_lp_at(prefix, token_id, base)
-        }
-        fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool {
-            self.0.has_prefix(prefix, base)
-        }
-        fn merged_token(&self, left: u32, right: u32) -> Option<u32> {
-            self.0.merged_token(left, right)
-        }
-    }
-
-    let mut inner = MergingLm::new(false, false);
-    inner.last_lp[MergingLm::TOK_MING_RARE as usize] = -20.0;
-    inner.last_lp[MergingLm::TOK_MINGTIAN_RARE as usize] = -8.0;
-    let mut lm = TailHealedLm(inner);
+    // Context tail merged with `鳴` in `EvalBase::Prev`, so `last_lp[鳴]` in
+    // `EvalBase::Current` is `-20.0` (unmerged) while `score_cached("鳴")` is
+    // `-1.0`. Subtracting `last_lp[鳴]` would falsely add `+12.0` to `鳴天`.
+    let mut lm = MergingLm::new(false, false);
+    lm.tail_heal_prefix = Some('鳴');
+    lm.last_lp[MergingLm::TOK_MING_RARE as usize] = -20.0;
+    lm.last_lp[MergingLm::TOK_MINGTIAN_RARE as usize] = -8.0;
     lm.eval_prefixes(&[vec![MergingLm::TOK_MING_RARE]], EvalBase::Current)
         .unwrap();
 
@@ -777,7 +709,11 @@ fn tail_healed_prefix_does_not_double_count_merge_delta() {
     // `NextToken::logp` does NOT compute `-8.0 - (-20.0) = +12.0`.
     let next = NextToken::after(&mut lm, "鳴");
     assert!(next.merge_steps.is_empty());
-    assert!(next.logp(&lm, MergingLm::TOK_TIAN, true).unwrap() <= 0.0);
+    assert!(
+        next.logp(&lm, MergingLm::TOK_TIAN, TokenCount::One)
+            .unwrap()
+            <= 0.0
+    );
 
     // A non-context-merged prefix (`我鳴`) still gets cross-word merge healing
     // for single-token words, while multi-token words skip it.
@@ -788,10 +724,14 @@ fn tail_healed_prefix_does_not_double_count_merge_delta() {
     .unwrap();
     let next_unmerged = NextToken::after(&mut lm, "我鳴");
     assert!(!next_unmerged.merge_steps.is_empty());
-    let delta = next_unmerged.logp(&lm, MergingLm::TOK_TIAN, true).unwrap();
+    let delta = next_unmerged
+        .logp(&lm, MergingLm::TOK_TIAN, TokenCount::One)
+        .unwrap();
     assert!((delta - (-0.5 - (-3.0))).abs() < 1e-6);
     assert_eq!(
-        next_unmerged.logp(&lm, MergingLm::TOK_TIAN, false).unwrap(),
+        next_unmerged
+            .logp(&lm, MergingLm::TOK_TIAN, TokenCount::Several)
+            .unwrap(),
         -25.0
     );
 }

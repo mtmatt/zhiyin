@@ -300,7 +300,7 @@ fn spans_on_the_screen_are_offered_with_their_scores() {
 }
 
 #[test]
-fn first_symbol_beam_tuning_defaults_and_overrides() {
+fn first_symbol_beam_width_selection() {
     let mut t = Tuning::default();
     assert_eq!(t.lm_beam, 8);
     assert_eq!(t.lm_keep, 8);
@@ -308,13 +308,56 @@ fn first_symbol_beam_tuning_defaults_and_overrides() {
     assert_eq!(t.lm_keep_abbreviated, None);
     assert_eq!(t.lm_beam_first_symbol, Some(16));
     assert_eq!(t.lm_keep_first_symbol, Some(16));
-    assert_eq!(t.screen_lm_chars, 200);
-    assert_eq!(t.screen_lm_min_cjk, 8);
-    assert!((t.screen_lm_min_cjk_ratio - 0.25).abs() < 1e-9);
+
+    // Pure first-symbol abbreviations widen to 16/16 when is_wider is true.
+    let first_only = groups("ㄐ ㄊ ㄊ ㄑ");
+    let job = lm_join_job(&first_only, &t, true);
+    assert!(!job.whole);
+    assert_eq!((job.beam, job.keep), (16, 16));
+
+    // Without is_wider, pure first-symbol stays at the base 8/8 beam.
+    let narrow = lm_join_job(&first_only, &t, false);
+    assert_eq!((narrow.beam, narrow.keep), (8, 8));
+
+    // Mixed / partial-syllable inputs stay at 8/8 (avoiding latency cost on full/butlast).
+    let mixed = groups("ㄐㄧㄣ ㄊㄧㄢ ㄏ");
+    let mixed_job = lm_join_job(&mixed, &t, true);
+    assert!(!mixed_job.whole);
+    assert_eq!((mixed_job.beam, mixed_job.keep), (8, 8));
+
+    // Past lm_max_abbreviated_groups, whole=true forces base 8/8 even for pure first-symbol.
+    let long_first: Vec<String> = (0..=t.lm_max_abbreviated_groups)
+        .map(|_| "ㄐ".to_string())
+        .collect();
+    let long_job = lm_join_job(&long_first, &t, true);
+    assert!(long_job.whole);
+    assert_eq!((long_job.beam, long_job.keep), (8, 8));
+
+    // Explicit lm_beam_abbreviated / lm_keep_abbreviated takes precedence over first-symbol.
+    t.lm_beam_abbreviated = Some(12);
+    t.lm_keep_abbreviated = Some(10);
+    assert_eq!(
+        (
+            lm_join_job(&first_only, &t, true).beam,
+            lm_join_job(&first_only, &t, true).keep,
+        ),
+        (12, 10)
+    );
+    assert_eq!(
+        (
+            lm_join_job(&mixed, &t, true).beam,
+            lm_join_job(&mixed, &t, true).keep,
+        ),
+        (12, 10)
+    );
+
+    // Turning off lm_beam_first_symbol via JSON override falls back to base 8/8.
+    t.lm_beam_abbreviated = None;
+    t.lm_keep_abbreviated = None;
     t.apply_overrides_json(
-        r#"{"const": {"lm_beam_first_symbol": null, "screen_lm_chars": 0}}"#,
+        r#"{"const": {"lm_beam_first_symbol": null, "lm_keep_first_symbol": null}}"#,
     )
     .unwrap();
-    assert_eq!(t.lm_beam_first_symbol, None);
-    assert_eq!(t.screen_lm_chars, 0);
+    let disabled = lm_join_job(&first_only, &t, true);
+    assert_eq!((disabled.beam, disabled.keep), (8, 8));
 }

@@ -570,12 +570,18 @@ final class ZhiyinInputController: IMKInputController {
         EngineClient.shared.startServerIfNeeded()
         UpdateChecker.checkInBackgroundIfDue()
         // Preload screen text on focus into an empty field so the one-time LM
-        // KV prefill finishes before the user's first keystroke.
-        if let client = sender as? IMKTextInput,
+        // KV prefill finishes before the user's first keystroke. Call
+        // `messageStarts` first so it synchronously forgets any previous app's
+        // screen text before `focus_empty` clears prior-field context; the
+        // async Accessibility read then delivers the new screen text into the
+        // empty box.
+        if ScreenReader.enabled,
+           let client = sender as? IMKTextInput,
            let before = textBeforeCursor(client),
            isBlank(before),
            isBlank(textAfterCursor(client) ?? "") {
             ScreenReader.messageStarts(in: client.bundleIdentifier())
+            EngineClient.shared.send(["op": "focus_empty"])
         }
     }
 

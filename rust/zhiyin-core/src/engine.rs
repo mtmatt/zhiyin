@@ -518,6 +518,7 @@ impl Engine {
 
     fn rank_once(&mut self, symbols: &[char], raw_keys: Option<&str>) -> Ranked {
         let start = Instant::now();
+        self.clear_expired_screen_lm();
         let raw_keys = raw_keys.filter(|keys| !keys.is_empty());
         let (symbols, raw_keys) = strip_trailing_space_delimiter(symbols, raw_keys);
         let found = self.search(&symbols, raw_keys.as_deref());
@@ -635,6 +636,29 @@ impl Engine {
                 self.context_changed(None, &context);
             }
         }
+    }
+
+    /// Drop a previously preloaded screen-text LM prefix once `on_screen`'s TTL
+    /// has expired while the input box is still empty.
+    fn clear_expired_screen_lm(&mut self) {
+        if self.lm_screen_loaded.is_some()
+            && self.session.context.trim().is_empty()
+            && self.on_screen.active_text().is_empty()
+        {
+            let context = self.session.context.clone();
+            self.context_changed(None, &context);
+        }
+    }
+
+    /// Reset context when focus enters an empty text field (without unlearning
+    /// words committed in the previous field), so a following `set_screen_text`
+    /// sees an empty box and prefills the LM KV cache before the first keystroke.
+    pub fn reset_empty_context(&mut self) {
+        self.last_sent = Some(String::new());
+        self.change_session(|session, _, _, on_change| {
+            session.reset_empty_context(on_change);
+        });
+        self.clear_expired_screen_lm();
     }
 
     // ------------------------------------------------------------ work done ahead
@@ -859,6 +883,7 @@ impl Engine {
         let has_deleted = deleted.is_some_and(|count| count > 0);
         if self.last_sent.as_deref() == Some(before) && !has_deleted {
             self.session.set_after(after);
+            self.clear_expired_screen_lm();
             return Vec::new();
         }
         self.last_sent = Some(before.to_string());

@@ -11,53 +11,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: Linux (Ubuntu + IBus + llama.cpp)
+  rust:
+    name: Rust core & LM unit tests + C ABI + shell checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install IBus and build tools
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-ci-linux-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-ci-linux-
+
+      - name: Run Rust unit tests and C ABI checks
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake build-essential ibus python3-gi gir1.2-ibus-1.0 xvfb dbus-x11
+          cargo test --manifest-path rust/Cargo.toml --lib
+          cargo test --manifest-path rust/Cargo.toml -p zhiyin-core --test c_abi
+
+      - name: Check shell script syntax
+        run: |
+          bash -n tools/build_llama_static.sh
+          bash -n ime/macos/build.sh
+          bash -n release/build_app.sh
+          bash -n release/build_linux.sh
+          bash -n release/pack_data.sh
+          bash -n release/sign.sh
+          bash -n release/pkg.sh
+          bash -n release/notarize.sh
+          bash -n release/release.sh
+
+  python:
+    name: Python reference & header tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Cache llama-cpp-python wheel
-        id: wheel-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/zhiyin-wheels
-          key: wheel-linux-py312-${{ hashFiles('release/requirements-llama.txt') }}
+      - name: Install lightweight test dependencies
+        run: python -m pip install --upgrade pip numpy tokenizers
 
-      - name: Build or install llama.cpp runtime dependencies
-        run: |
-          mkdir -p ~/.cache/zhiyin-wheels
-          if [ "${{ steps.wheel-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m pip wheel --wheel-dir ~/.cache/zhiyin-wheels -r release/requirements-llama.txt
-          fi
-          python -m pip install --no-index --find-links ~/.cache/zhiyin-wheels -r release/requirements-llama.txt
-
-      - name: Run the tests
+      - name: Run Python unit tests
         run: python -m unittest discover -v -s tests
 
-      - name: Verify IBus front end with system python3-gi under xvfb
-        run: |
-          dbus-run-session xvfb-run -a /usr/bin/python3 -m unittest -v \
-            tests.test_cross_platform.TestIBusImport
-
-      - name: Check shell script syntax
-        run: |
-          sh -n ime/linux/agent.sh
-          sh -n ime/linux/ibus/install.sh
-          bash -n release/build_linux.sh
-
   windows:
-    name: Windows (TCP daemon + PIME + llama.cpp)
+    name: PowerShell syntax & Python unit tests (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,32 +74,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache llama-cpp-python wheel
-        id: wheel-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.LOCALAPPDATA }}\zhiyin-wheels
-          key: wheel-windows-py312-${{ hashFiles('release/requirements-llama.txt') }}
+      - name: Install lightweight test dependencies
+        run: python -m pip install --upgrade pip numpy tokenizers
 
-      - name: Build or install llama.cpp runtime dependencies
-        shell: pwsh
-        run: |
-          $wheelDir = Join-Path $env:LOCALAPPDATA "zhiyin-wheels"
-          New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
-          if ("${{ steps.wheel-cache.outputs.cache-hit }}" -ne "true") {
-            python -m pip wheel --wheel-dir $wheelDir -r release/requirements-llama.txt
-          }
-          python -m pip install --no-index --find-links $wheelDir -r release/requirements-llama.txt
-
-      - name: Run the tests (real Windows msvcrt + TCP auth + PIME + llama.cpp)
+      - name: Run Python unit tests
         run: python -m unittest discover -v -s tests
 
       - name: Check PowerShell script syntax
         shell: pwsh
         run: |
           $scripts = @(
-            "ime/windows/agent.ps1",
-            "ime/windows/pime/install.ps1",
             "release/build_windows.ps1"
           )
           foreach ($s in $scripts) {

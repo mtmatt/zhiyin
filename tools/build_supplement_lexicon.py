@@ -25,7 +25,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import collision_stats as cs  # noqa: E402
 from engine import lexicon as lex_mod  # noqa: E402
-from engine import zhuyin  # noqa: E402
 from lm import make_segmenter  # noqa: E402
 import modern_corpus  # noqa: E402
 
@@ -33,8 +32,6 @@ SUPPLEMENT = ROOT / "tools" / "supplement_words.txt"
 DOMAIN_DIR = ROOT / "data" / "corpora" / "domain"
 PTT_DIR = ROOT / "data" / "corpora" / "ptt"
 FW2_DIR = ROOT / "data" / "corpora" / "exp_fw2_150m"
-
-VALID_ZHUYIN = set(zhuyin.DACHEN.values()) | set("ˉˊˇˋ˙")
 
 # Strict linguistic/editorial filters for auto-mined cross-corpus words.
 BAD_START = set(
@@ -75,9 +72,12 @@ def load_curated(path: Path) -> tuple[dict[str, list[tuple[str, ...]]], dict[str
         if not lex_mod.is_traditional(word):
             raise ValueError(f"{path}:{lineno}: {word!r} is not cp950 Traditional")
         for s in syls:
-            if not set(s) <= VALID_ZHUYIN:
-                raise ValueError(f"{path}:{lineno}: invalid Zhuyin syllable {s!r} in {word!r}")
+            norm = cs.normalize_syllable(s)
+            if norm is None or norm != s:
+                raise ValueError(f"{path}:{lineno}: invalid or non-canonical Zhuyin syllable {s!r} in {word!r}")
         count = int(count_str)
+        if count < 1:
+            raise ValueError(f"{path}:{lineno}: count must be >= 1 for {word!r}, got {count}")
         readings.setdefault(word, [])
         if syls not in readings[word]:
             readings[word].append(syls)
@@ -138,7 +138,7 @@ def mine_cross_corpus(existing: set[str], max_words: int = 2000) -> tuple[dict[s
                     ml[sub_l] = c
 
     ranked = []
-    for w, (pc, fc, fcoh, fent) in cands.items():
+    for w, (pc, fc, _fcoh, _fent) in cands.items():
         if max_l_ptt[w] / pc > 0.30 or max_r_ptt[w] / pc > 0.30:
             continue
         if max_l_fw[w] / fc > 0.30 or max_r_fw[w] / fc > 0.30:
@@ -173,7 +173,7 @@ def main() -> None:
     args = ap.parse_args()
 
     # Existing base (McBopomofo + PTT) without domain
-    base_occ, base_readings = lex_mod.load_lexicon(domain_weight=0.0)
+    _base_occ, base_readings = lex_mod.load_lexicon(domain_weight=0.0)
     dom_lex_path = DOMAIN_DIR / "lexicon.txt"
     dom_occ_path = DOMAIN_DIR / "counts.occ"
 

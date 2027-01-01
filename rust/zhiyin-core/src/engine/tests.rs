@@ -737,6 +737,92 @@ fn screen_text_preloads_lm_only_for_empty_box_with_enough_cjk() {
     assert_eq!(watch.heard.borrow().last().unwrap(), "reset ");
 }
 
+#[test]
+fn focus_empty_resets_prior_context_for_screen_preload_without_unlearning() {
+    let (mut engine, _folder) = engine("engine_focus_empty");
+    let watch = Watch::default();
+    engine.attach_lm(watch.lm()).unwrap();
+
+    // Commit a word in a previous field; its count is learned and session.context is non-empty.
+    engine.commit("今天", None);
+    let count_after_commit = engine.personal.unigram("今天");
+    assert!(count_after_commit > 0);
+    assert_eq!(engine.session.context, "今天");
+
+    // Switching focus into a new empty field sends `focus_empty` before `screen`:
+    // context is cleared without unlearning "今天", and the subsequent screen text
+    // immediately preloads the LM KV cache.
+    watch.heard.borrow_mut().clear();
+    assert_eq!(
+        ask(&mut engine, json!({"op": "focus_empty"})),
+        json!({"ok": true})
+    );
+    assert_eq!(engine.session.context, "");
+    assert_eq!(engine.personal.unigram("今天"), count_after_commit);
+
+    let chat = "你等一下晚上要不要一起吃義大利麵？";
+    assert_eq!(
+        ask(&mut engine, json!({"op": "screen", "text": chat})),
+        json!({"ok": true})
+    );
+    assert_eq!(
+        *watch.heard.borrow(),
+        vec!["reset ".to_string(), format!("reset {chat}\n")]
+    );
+}
+
+#[test]
+fn screen_lm_tuning_defaults_and_override() {
+    let (mut engine, _folder) = engine("engine_screen_tuning");
+    assert_eq!(engine.tuning.screen_lm_chars, 200);
+    assert_eq!(engine.tuning.screen_lm_min_cjk, 8);
+    assert!((engine.tuning.screen_lm_min_cjk_ratio - 0.25).abs() < 1e-9);
+
+    engine
+        .tuning
+        .apply_overrides_json(r#"{"const": {"screen_lm_chars": 0}}"#)
+        .unwrap();
+    assert_eq!(engine.tuning.screen_lm_chars, 0);
+
+    let watch = Watch::default();
+    engine.attach_lm(watch.lm()).unwrap();
+    watch.heard.borrow_mut().clear();
+    engine.set_screen_text("你等一下晚上要不要一起吃義大利麵？");
+    assert!(watch.heard.borrow().is_empty());
+}
+
+#[test]
+fn expired_screen_ttl_clears_preloaded_lm_prefix() {
+    let (mut engine, _folder) = engine("engine_screen_ttl");
+    let watch = Watch::default();
+    engine.attach_lm(watch.lm()).unwrap();
+    watch.heard.borrow_mut().clear();
+
+    let chat = "你等一下晚上要不要一起吃義大利麵？";
+    engine.set_screen_text(chat);
+    assert_eq!(*watch.heard.borrow(), vec![format!("reset {chat}\n")]);
+    engine.set_context("", None, None);
+
+    // 1) Repeated empty `set_context` clears the expired screen prefix.
+    engine.on_screen.set_text_at(chat, -1.0e9);
+    watch.heard.borrow_mut().clear();
+    engine.set_context("", None, None);
+    assert_eq!(*watch.heard.borrow(), vec!["reset "]);
+    assert!(engine.lm_screen_loaded.is_none());
+
+    // 2) First keystroke `rank` (when the client skips redundant `set_context`) also clears it.
+    engine.set_screen_text(chat);
+    assert!(engine.lm_screen_loaded.is_some());
+    engine.on_screen.set_text_at(chat, -1.0e9);
+    watch.heard.borrow_mut().clear();
+    let _ = engine.rank(&['ㄇ', 'ㄧ'], None);
+    assert_eq!(
+        watch.heard.borrow().first().map(String::as_str),
+        Some("reset ")
+    );
+    assert!(engine.lm_screen_loaded.is_none());
+}
+
 // ---------------------------------------------------------------- requests
 
 #[test]

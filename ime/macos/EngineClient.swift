@@ -997,6 +997,9 @@ final class EngineClient {
                 if zy_engine_has_lm(eng), paths?.backendMode == ZY_BACKEND_METAL {
                     schedulePrecompute(kind: ZY_PRECOMPUTE_AFTER_CONTEXT, payload: nil)
                 }
+            } else if op == "focus_empty" {
+                lastContext = ""
+                lastAfter = ""
             } else if op == "undo" {
                 lastContext = nil
                 lastAfter = nil

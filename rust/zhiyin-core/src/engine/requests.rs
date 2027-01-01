@@ -92,6 +92,10 @@ impl Engine {
                 }
                 done()
             }
+            "focus_empty" => {
+                self.reset_empty_context();
+                done()
+            }
             "undo" => {
                 self.take_context(request);
                 json!({"ok": true, "text": self.undo()})

@@ -864,6 +864,8 @@ static gint64 zy_monotonic_ms(void) {
  * IBus Engine GObject Subclass
  * ============================================================================ */
 
+/* Classic GObject macros rather than G_DECLARE_FINAL_TYPE because Ubuntu's
+ * libibus-1.0-dev omits G_DEFINE_AUTOPTR_CLEANUP_FUNC(IBusEngine, ...). */
 #define ZHIYIN_TYPE_IBUS_ENGINE (zhiyin_ibus_engine_get_type())
 #define ZHIYIN_IBUS_ENGINE(obj) \
     (G_TYPE_CHECK_INSTANCE_CAST((obj), ZHIYIN_TYPE_IBUS_ENGINE, ZhiyinIBusEngine))
