@@ -865,7 +865,15 @@ static gint64 zy_monotonic_ms(void) {
  * ============================================================================ */
 
 #define ZHIYIN_TYPE_IBUS_ENGINE (zhiyin_ibus_engine_get_type())
-G_DECLARE_FINAL_TYPE(ZhiyinIBusEngine, zhiyin_ibus_engine, ZHIYIN, IBUS_ENGINE, IBusEngine)
+#define ZHIYIN_IBUS_ENGINE(obj) \
+    (G_TYPE_CHECK_INSTANCE_CAST((obj), ZHIYIN_TYPE_IBUS_ENGINE, ZhiyinIBusEngine))
+
+typedef struct _ZhiyinIBusEngine ZhiyinIBusEngine;
+typedef struct _ZhiyinIBusEngineClass {
+    IBusEngineClass parent_class;
+} ZhiyinIBusEngineClass;
+
+GType zhiyin_ibus_engine_get_type(void);
 
 struct _ZhiyinIBusEngine {
     IBusEngine parent;
