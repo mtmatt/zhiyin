@@ -1,53 +1,48 @@
 # 知音 (macOS input method)
 
-Two parts:
+`macos/` is the input method (Swift, InputMethodKit). Since 1.0 the engine
+runs inside it: `macos/build.sh` links `libzhiyin_core` (`rust/zhiyin-core`,
+with the LM of `rust/zhiyin-lm` and a static llama.cpp), so there is no
+daemon, socket or login agent. The first keys are ranked by frequency while the
+LM loads in the background. The personal counts, `config.json`, imported packs
+and, when turned on, the typing log are in `~/Library/Application Support/Zhiyin/`
+([Where the files are](#where-the-files-are)).
 
-- `server.py` — the ranking daemon (Python, MLX). Wraps `engine.Engine`
-  behind a Unix socket at `~/Library/Application Support/Zhiyin/engine.sock`
-  (folder mode 0700, so only this user can connect). Logs to `server.log` in
-  that folder. Personal counts: `data/personal/model.json`, or with sync on
-  this machine's file in the shared folder (see below). With the typing log
-  turned on (off by default: see [Typing log](#typing-log)), each commit is
-  logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word; the
-  first line of a month moves the file holding the previous one to
-  `ime_log-YYYY-MM.jsonl`), and
-  so is each word given up before commit (Esc, or every symbol deleted: the
-  Zhuyin typed and the first page it showed), which is never learned. Both
-  record the last 50 characters of the text they were ranked after. When
-  the last one or two committed words are deleted in the app (with Delete
-  or Backspace) and new input starts within 30 seconds, the daemon takes
-  back what they taught (logged as `taken_back`); deleting a longer stretch,
-  or later, keeps it, and so does moving the cursor back over them.
-- `macos/` — the input method itself (Swift, InputMethodKit). It starts the
-  daemon when it cannot connect, so there is nothing else to launch.
+The Python scripts beside it (`settings.py`, `sync.py`, `log_report.py`,
+`import_text.py`) use the Python engine in `zhiyin/engine/`, which looks for
+those files elsewhere: see [The Python scripts](#the-python-scripts).
 
 This page is about running from this checkout. The installer package for
-other people, and how the installed app differs (its own Python, its files in
-`~/Library/Application Support/Zhiyin/`), is in
-[release/README.md](../release/README.md); see also
-[Installed app vs. checkout](#installed-app-vs-checkout) below.
+other people is in [release/README.md](../release/README.md).
 
-The installed package and a development setup cannot run on one account at
-once: the package's login agent starts its own daemon at every login, the two
-daemons race for the same lock and socket in
-`~/Library/Application Support/Zhiyin/`, and the winner serves both input
-methods with its own code and counts file. If `/Library/Input Methods/Zhiyin.app`
-exists, remove it with its `Contents/Resources/uninstall.sh` before installing
-from this checkout; `ime/agent.sh install` refuses until then, and
+The installed package and a development build cannot be used on one account
+at once: both are `Zhiyin.app` with the same bundle identifier, so macOS may
+start either one. If `/Library/Input Methods/Zhiyin.app` exists, remove it with
+its `Contents/Resources/uninstall.sh` before installing from this checkout;
 `ime/macos/build.sh` warns.
-
-Do not run `tools/proto.py` while the input method is in use: both write the
-personal counts.
 
 ## Build
 
+Needs rustup (a Rust toolchain), CMake and Xcode's Command Line Tools; Ninja is
+optional.
+
 ```bash
+tools/build_llama_static.sh macos-metal   # once: llama.cpp at the pinned commit, in build/llama-static/macos-metal/
 ime/macos/build.sh
 ```
 
-The app lands in `build/macos/Zhiyin.app`, ad-hoc signed. The daemon
-command (this checkout's `.venv` Python and `ime/server.py`) is written into
-its Info.plist at build time, so rebuild after moving the checkout.
+The app lands in `build/macos/Zhiyin.app`, ad-hoc signed. The checkout's
+`data/` and `packs/` are written into its Info.plist at build time, so rebuild
+after moving the checkout. `data/` is made by `tools/fetch_data.sh` and the
+`tools/export_*.py` exports, or unpacked from the prebuilt
+`zhiyin-data-bundle.tar.gz` of the `data-v6` release. `build.sh` warns about
+missing files, and
+
+```bash
+build/macos/Zhiyin.app/Contents/MacOS/Zhiyin --status
+```
+
+lists what the app found.
 
 ## Install
 
@@ -58,7 +53,8 @@ cp -R build/macos/Zhiyin.app ~/Library/Input\ Methods/
 Then System Settings → Keyboard → Text Input → Input Sources → Edit → `+` →
 Chinese, Traditional → 知音. If it does not appear, log out and back in.
 
-After a rebuild, replace the copy and restart the input method:
+After a rebuild, replace the copy and quit the running one; macOS starts the
+new one on the next key, without adding it again in Input Sources:
 
 ```bash
 pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app && cp -R build/macos/Zhiyin.app ~/Library/Input\ Methods/
@@ -68,31 +64,31 @@ pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app && cp -R build/macos
 
 The input method used to be called 首碼注音 (`Shouma.app`, launchd agent
 `org.bestjuein.engine`, folder `~/Library/Application Support/BestJuein`).
-To move over, quit the old one and remove it, then install as above:
+To move over, quit the old one and remove it, with its launchd agent, then
+install as above:
 
 ```bash
-pkill -x Shouma; pkill -f ime/server.py; rm -rf ~/Library/Input\ Methods/Shouma.app
+pkill -x Shouma; rm -rf ~/Library/Input\ Methods/Shouma.app
+launchctl bootout gui/$(id -u)/org.bestjuein.engine; rm -f ~/Library/LaunchAgents/org.bestjuein.engine.plist
 ```
 
-`ime/agent.sh install` removes the old launchd agent. The daemon moves the
-sync setting and this machine's id from the old folder on its first start, so
-synced counts keep their file. It refuses to start while a daemon from before
-the rename still runs. In Input Sources, remove 首碼注音 and add 知音.
+On its first start the input method moves the sync setting and this machine's
+id from the old folder, so synced counts keep their file. In Input Sources,
+remove 首碼注音 and add 知音.
 
-## Start the daemon at login (optional)
+### Upgrading from a 0.x checkout
+
+The ranking daemon and its launchd agent are gone. If `ime/agent.sh install`
+was run, remove the agent:
 
 ```bash
-ime/agent.sh install
+launchctl bootout gui/$(id -u)/org.zhiyin.engine; rm -f ~/Library/LaunchAgents/org.zhiyin.engine.plist
 ```
 
-installs a launchd agent (`~/Library/LaunchAgents/org.zhiyin.engine.plist`)
-that starts the ranking daemon at login and again if it crashes, so it is
-ready before the first keystroke; `ime/agent.sh uninstall` removes it. Without
-it the input method starts the daemon on first use. Either way the daemon
-answers about a second after starting, ranking by frequency until the LM has
-loaded (one to two seconds more), then with the PTT character n-gram too
-(about a third of a second after that; only if `tools/fetch_data.sh` built
-it in `data/corpora/ptt/`); `server.log` records each step's time.
+Without sync, a checkout kept the personal counts and `messages.jsonl` in
+`data/personal/`; the input method now reads them from
+`~/Library/Application Support/Zhiyin/`. Copy them there while the old daemon
+is stopped, if they are not there already.
 
 ## Keys
 
@@ -232,15 +228,15 @@ Turn them on and off in **知音設定…** → **領域詞包** on macOS, or on
 system with
 
 ```bash
+export ZHIYIN_BUNDLED=1   # see The Python scripts
 .venv/bin/python ime/settings.py packs list
 .venv/bin/python ime/settings.py packs enable acg      # or disable
 .venv/bin/python ime/settings.py packs import ~/my-pack
 .venv/bin/python ime/settings.py packs remove my-pack  # imported ones only
 ```
 
-A running daemon uses the change from the next key on, without a restart. The
-choice is `enabled_packs` in `config.json`, and imported packs are in `packs/`
-beside it. A pack is a folder of `pack.json`, `lexicon.txt` and `counts.occ`
+The input method reads the change when it starts. The choice is
+`enabled_packs` in `config.json`, and imported packs are in `packs/` beside it. A pack is a folder of `pack.json`, `lexicon.txt` and `counts.occ`
 (the format is in `zhiyin/engine/packs.py`); `tools/build_packs.py` makes one
 from a plain list of words, adding their Zhuyin, and refuses simplified
 characters and words whose reading it cannot tell. The lists of the packs that
@@ -257,6 +253,7 @@ Add a word the lexicon lacks, stop one from being offered, or delete what was
 learned of one: in **知音設定…** → **自訂詞庫** on macOS, or on any system with
 
 ```bash
+export ZHIYIN_BUNDLED=1   # see The Python scripts
 .venv/bin/python ime/settings.py words list             # or list TEXT
 .venv/bin/python ime/settings.py words add 知音 "ㄓ ㄧㄣ"  # Zhuyin optional
 .venv/bin/python ime/settings.py words remove 知音
@@ -264,7 +261,7 @@ learned of one: in **知音設定…** → **自訂詞庫** on macOS, or on any 
 .venv/bin/python ime/settings.py words forget 指引
 ```
 
-A running daemon uses the change from the next key on. A word to add is 2 to 20
+The input method reads the change when it starts. A word to add is 2 to 20
 Chinese characters. Its Zhuyin can be written with or without spaces and tones,
 or as the keys of the Dachen layout (`5 up `); without any, it gets the usual
 readings of its characters. It can then be typed by its first symbols and
@@ -286,7 +283,7 @@ on all. Words removed, unblocked or forgotten are remembered there as hashes.
 
 English terms are candidates when the Dachen keys typed spell one (`rust`
 → rust). The list is the user's own terms, never a general dictionary: words
-written at least twice in `data/personal/messages.jsonl`, plus words learned
+written at least twice in `messages.jsonl` beside the personal counts, plus words learned
 while typing — each English word typed after Shift, each one picked from the
 candidates, and each one found in the text before the cursor (every
 occurrence counted once). In messages and in the text before the cursor only
@@ -301,52 +298,60 @@ With the input method on two Macs, put the personal counts in a folder both
 sync (iCloud Drive, for example):
 
 ```bash
-.venv/bin/python ime/sync.py enable ~/Library/Mobile\ Documents/com~apple~CloudDocs/Zhiyin
+ZHIYIN_BUNDLED=1 .venv/bin/python ime/sync.py enable ~/Library/Mobile\ Documents/com~apple~CloudDocs/Zhiyin
 ```
 
 Each machine then writes only its own `model-<machine>.json` there and adds
 up all the others', so nothing is overwritten; another machine's learning
 shows within about 20 commits. `ime/sync.py status` lists the machines' files,
 `ime/sync.py disable` brings this machine's counts back to
-`data/personal/model.json`. The folder holds what you typed: choose one only
-you can read. In iCloud Drive, set the folder to Keep Downloaded. If this
-machine's file is missing after it was saved there (iCloud Drive signed out
-or still downloading) or cannot be read, the daemon stops instead of starting
-empty; if that file is really gone, `ime/sync.py disable` then `enable`
-starts over. The file holds no text you typed beyond words and their counts,
-and the words you added or blocked:
+`~/Library/Application Support/Zhiyin/model.json`. The folder holds what you
+typed: choose one only you can read. In iCloud Drive, set the folder to Keep
+Downloaded. If this machine's file there cannot be read (iCloud Drive signed
+out or still downloading, for example), the input method types without your
+counts and does not save over the file; if that file is really gone,
+`ime/sync.py disable` then `enable` starts over. The file holds no text you
+typed beyond words and their counts, and the words you added or blocked:
 English terms' occurrences are kept as hashes.
-If both Macs already learned from the same `data/personal/messages.jsonl`,
+If both Macs already learned from the same `messages.jsonl`,
 enable sync on one with its counts and start the other from an empty
 `model.json` (move it away first), or those messages count twice.
 
 ## Typing log
 
-The daemon can record each word committed or given up (see above) in a
-typing log, for the typing report below. It holds what you typed, so it is
-off unless turned on:
+The input method can record each word committed or given up before commit
+(Esc, or every symbol deleted), with the keys, its rank and the last 50
+characters of the text before it, in a typing log for the typing report below.
+Words given up are never learned. The first line of a month moves the file
+holding the previous one to `ime_log-YYYY-MM.jsonl`. It holds what you typed,
+so it is off unless turned on:
 
 ```bash
-.venv/bin/python ime/settings.py log on      # data/personal/ime_log.jsonl
+export ZHIYIN_BUNDLED=1   # see The Python scripts
+.venv/bin/python ime/settings.py log on      # ime_log.jsonl beside the counts
 .venv/bin/python ime/settings.py log ~/somewhere/ime_log.jsonl
 .venv/bin/python ime/settings.py log off
 .venv/bin/python ime/settings.py status
 ```
 
 The setting is `"log"` in `~/Library/Application Support/Zhiyin/config.json`
-(`true`, or a path), beside the sync folder, which it leaves as it is.
-Changing it stops the daemon, which the input method starts again with the
-new setting on the next keystroke. `ime/server.py --log [PATH]` logs for one
-run whatever the setting, `--no-log` does not. `engine.log_path()` resolves
-the setting, for the daemon and `ime/log_report.py` alike.
+(`true`, or a path), beside the sync folder, which it leaves as it is. The
+input method reads it when it starts: quit it (`pkill -x Zhiyin`) and it logs
+with the new setting from the next key on.
+
+Whether or not the log is on, when the last one or two committed words are
+deleted in the app (with Delete or Backspace) and new input starts within 30
+seconds, the input method takes back what they taught (logged as `taken_back`);
+deleting a longer stretch, or later, keeps it, and so does moving the cursor
+back over them.
 
 ## Typing report
 
 ```bash
-.venv/bin/python ime/log_report.py [--days N] [--now] [--replay]
+ZHIYIN_BUNDLED=1 .venv/bin/python ime/log_report.py [--days N] [--now] [--replay]
 ```
 
-summarises the typing log (`data/personal/ime_log.jsonl`, or where
+summarises the typing log (`ime_log.jsonl` beside the counts, or where
 `ime/settings.py log` put it; `--log PATH` another) for the last N whole days (yesterday
 by default; `--now` ends the window at this moment) next to the N days
 before: first-candidate hits, how much of each word was typed (first symbol
@@ -363,64 +368,53 @@ cases instead (held-out PTT posts, Wikipedia, your own messages), see
 ## Learning from your own writing
 
 ```bash
-.venv/bin/python ime/import_text.py [--dry-run] ~/path/to/blog/content
+ZHIYIN_BUNDLED=1 .venv/bin/python ime/import_text.py [--dry-run] ~/path/to/blog/content
 ```
 
 adds Markdown or text files you wrote to the personal counts, as if typed
 (front matter, code, shortcodes, tags and URLs left out). Each paragraph is
 recorded by hash, so running it again after editing a post counts only the
 changed paragraphs, and with sync on, another machine never counts it again.
-It stops the ranking daemon while saving.
+Quit the input method first ([The Python scripts](#the-python-scripts)).
 
-## Installed app vs. checkout
+## Where the files are
 
-The engine runs either from this checkout or from the installed app
-(`release/build_app.sh` copies `zhiyin/` and `ime/` into
-`Zhiyin.app/Contents/Resources/engine/`), and `zhiyin/engine/paths.py` decides where
-its files are:
+`ime/macos/EngineClient.swift` finds them:
 
-|                                            | Checkout                                | Installed app (`engine.BUNDLED`)                     |
-| ------------------------------------------ | --------------------------------------- | ---------------------------------------------------- |
-| Read-only data (`engine.DATA`)             | `data/`                                 | `Contents/Resources/data/`                           |
-| Personal counts (`engine.PERSONAL`)        | `data/personal/model.json`              | `~/Library/Application Support/Zhiyin/model.json`    |
-| Typing log, when on (`engine.DEFAULT_LOG`) | `data/personal/ime_log.jsonl`           | `~/Library/Application Support/Zhiyin/ime_log.jsonl` |
-| Settings, socket, `server.log`             | `~/Library/Application Support/Zhiyin/` | the same                                             |
+|                                                           | Development build                             | Installed app               |
+| --------------------------------------------------------- | --------------------------------------------- | --------------------------- |
+| Read-only data (lexicon, n-gram, LM)                      | the checkout's `data/` (`ZhiyinDataDir`)      | `Contents/Resources/data/`  |
+| Packs that ship                                           | the checkout's `packs/` (`ZhiyinPacksDir`)    | `Contents/Resources/packs/` |
+| Personal counts, `messages.jsonl`, typing log when on     | `~/Library/Application Support/Zhiyin/`       | the same                    |
+| `config.json`, imported packs (`packs/`)                  | `~/Library/Application Support/Zhiyin/`       | the same                    |
 
-A run is bundled when `ZHIYIN_BUNDLED=1` is set (the app and its login agent
-set it) or when the file `BUNDLED`, which `build_app.sh` writes, is beside
-the `zhiyin/` folder (`Resources/engine/BUNDLED`).
-`ZHIYIN_DATA=DIR` points the read-only data at another folder in either kind
-of run, without moving the personal files. With sync on, both use the same
-file in the shared folder.
+`ZhiyinDataDir` and `ZhiyinPacksDir` are in the app's Info.plist. With sync on,
+the counts are this machine's file in the shared folder. For a copy started by
+hand, `ZHIYIN_DATA`, `ZHIYIN_PERSONAL_DIR`, `ZHIYIN_NO_LM` and the other
+`ZHIYIN_*` variables in `EngineClient.swift` override these.
 
-The installed app loads the LM already quantized, from
-`data/models/zhiyin-1-motif-0.1b-mlx-8bit/` (`engine.MLX_MODEL`), with no network.
-From a checkout, `engine.load_lm` uses that folder too when it exists, and
-otherwise the Hugging Face cache, quantizing at load as before. It is made by
+## The Python scripts
 
-```bash
-.venv/bin/python tools/quantize_mlx.py [--device cpu|gpu] [--verify]
-```
+`ime/settings.py`, `ime/sync.py`, `ime/log_report.py`, `ime/import_text.py` and
+`tools/proto.py` find the user's files with `zhiyin/engine/paths.py`. From a
+checkout that keeps the personal counts, `messages.jsonl` and the typing log in
+`data/personal/`, where the input method does not look. `ZHIYIN_BUNDLED=1`
+makes them use `~/Library/Application Support/Zhiyin/` as the input method
+does, as in the commands above; `config.json` is there either way.
 
-which quantizes exactly as the daemon does (the same function,
-`lm.load_mlx_model`) and checks that the saved model loads into
-identical weights. It runs on the CPU by default, beside the input method;
-CPU and GPU quantization could round a few weights differently, so
-`--verify --device gpu` compares the folder with the GPU's quantization the
-daemon used before.
+Quit the input method before running one that changes the counts or the
+settings (`pkill -x Zhiyin`; macOS starts it again on the next key). It reads
+them when it starts, and when it saves it keeps the larger of its own counts
+and the file's, so what a script took out can come back.
 
 ## Uninstall
 
-This removes a development install; the installed app has
+This removes a development build; the installed app has
 `Contents/Resources/uninstall.sh` (see [release/README.md](../release/README.md)).
 Remove it from Input Sources, then:
 
 ```bash
-ime/agent.sh uninstall
+pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app
 ```
 
-if you installed the launchd agent (or it starts the daemon again at login), and
-
-```bash
-pkill -x Zhiyin; pkill -f ime/server.py; rm -rf ~/Library/Input\ Methods/Zhiyin.app
-```
+The counts and settings stay in `~/Library/Application Support/Zhiyin/`.
