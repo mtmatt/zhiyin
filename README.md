@@ -27,9 +27,11 @@
 2. 安裝完成後大約十幾秒內，輸入法選單裡就會有「知音」（macOS 26 以上會先打開「系統設定」請你確認）。若沒有，到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」（安裝程式會自動刷新鍵盤設定快取，通常不需要登出；若仍找不到或換過安裝位置，再登出並重新登入）。
 3. **1.0.0 起為單一原生行程（Rust + `llama.cpp`，零 Python、零背景常駐服務）**：第一次打字時會立即以詞頻提供候選字，同時在背景載入本機語言模型（Tone-30M 約 0.2 秒、Motif-0.1B 熱啟動約 0.5 秒；記憶體佔用 Motif 約 120–170 MB、Tone 約 57–95 MB），不需要登入項目或背景 daemon。
 
-### Linux（x86_64，IBus — 支援至 v0.8.0）
+### Linux（x86_64，IBus / Fcitx5 — 零 Python 原生版）
 
-> 1.0.0 起 macOS 全面改寫為單一原生 Rust 行程並移除了舊 Python 常駐服務；Linux 既有套件請見 [v0.8.0](https://github.com/mtmatt/zhiyin/releases/tag/v0.8.0) 的 `zhiyin-0.8.0-linux-x86_64.tar.gz`。
+1. 確認系統已安裝 IBus 或 Fcitx5（例如 Ubuntu／Debian：`sudo apt install ibus` 或 `sudo apt install fcitx5`），不需安裝 Python 或背景服務。
+2. 下載 `zhiyin-<版本>-linux-x86_64.tar.gz`，解開後執行 `./install.sh`：將原生 `libzhiyin_core.so`、IBus 引擎與 Fcitx5 模組裝到 `/opt/zhiyin` 並自動註冊（舊版 0.8.0 的 `zhiyin-engine.service` 會自動停用清理）。
+3. 在桌面的輸入法設定（IBus 或 Fcitx5）加入「中文（台灣）」→「知音」。
 
 ### Windows（x64，PIME — 支援至 v0.7.1）
 
