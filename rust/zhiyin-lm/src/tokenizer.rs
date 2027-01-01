@@ -803,6 +803,16 @@ impl BpeTokenizer {
         table(self.image.as_bytes(), &self.sections.merges)
     }
 
+    /// If `(left, right)` is a BPE merge pair, return its merged token ID.
+    #[inline]
+    pub fn merged_token(&self, left: u32, right: u32) -> Option<u32> {
+        let merges = self.merges();
+        let idx = merges
+            .binary_search_by_key(&merge_key(left, right), |m| m.key)
+            .ok()?;
+        Some(merges[idx].merged_id)
+    }
+
     #[inline]
     pub fn vocab_size(&self) -> usize {
         self.sections.vocab_size
@@ -1168,6 +1178,20 @@ pub(crate) mod tests {
             assert_eq!(mapped.decode(&ids, true), json.decode(&ids, true));
         }
         assert_eq!(json.decode(&json.encode("眼睛 help"), false), "眼睛 help");
+    }
+
+    #[test]
+    fn merged_token_matches_bpe_table() {
+        let tok = BpeTokenizer::from_json_str(&sample_json(&["ab", "cd", "眼睛"])).unwrap();
+        let mapped = open_bytes(tok.as_zytok_bytes()).unwrap();
+        let id_a = tok.encode("a")[0];
+        let id_b = tok.encode("b")[0];
+        let id_c = tok.encode("c")[0];
+        let id_ab = tok.encode("ab")[0];
+        assert_eq!(tok.merged_token(id_a, id_b), Some(id_ab));
+        assert_eq!(mapped.merged_token(id_a, id_b), Some(id_ab));
+        assert_eq!(tok.merged_token(id_a, id_c), None);
+        assert_eq!(mapped.merged_token(id_a, id_c), None);
     }
 
     #[test]

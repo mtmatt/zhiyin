@@ -450,3 +450,348 @@ fn mapped_dag_matches_owned_with_personal_phrases_and_packs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- BPE merge healing
+
+/// Mock LM where BPE merges `鳴` + `天` -> single token `鳴天` (and optionally
+/// `我` + `鳴天` -> `我鳴天`), so the unmerged pair `[鳴, 天]` has near-zero
+/// probability `-25.0`, mimicking real BPE models on words absent from the lexicon.
+struct MergingLm {
+    chain_three: bool,
+    pending_space: bool,
+    last_lp: Vec<f32>,
+    evaluated: HashSet<Vec<u32>>,
+}
+
+impl MergingLm {
+    const TOK_WO: u32 = 1;
+    const TOK_MING_RARE: u32 = 2; // 鳴
+    const TOK_MING_COMMON: u32 = 3; // 明
+    const TOK_TIAN: u32 = 4; // 天
+    const TOK_TIAN_RARE: u32 = 5; // 添
+    const TOK_MINGTIAN_RARE: u32 = 6; // merged 鳴天
+    const TOK_WOMINGTIAN_RARE: u32 = 7; // 2-step merged 我鳴天
+    const TOK_OTHER: u32 = 8;
+
+    fn new(chain_three: bool, pending_space: bool) -> Self {
+        let mut lm = Self {
+            chain_three,
+            pending_space,
+            last_lp: vec![-12.0; 16],
+            evaluated: HashSet::new(),
+        };
+        lm.last_lp[Self::TOK_WO as usize] = -1.0;
+        lm.last_lp[Self::TOK_MING_RARE as usize] = -3.0;
+        lm.last_lp[Self::TOK_MING_COMMON as usize] = -2.0;
+        if chain_three {
+            lm.last_lp[Self::TOK_WOMINGTIAN_RARE as usize] = -0.5;
+        }
+        lm
+    }
+
+    fn encode_str(&self, text: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = text
+            .chars()
+            .map(|c| match c {
+                '我' => Self::TOK_WO,
+                '鳴' => Self::TOK_MING_RARE,
+                '明' => Self::TOK_MING_COMMON,
+                '天' => Self::TOK_TIAN,
+                '添' => Self::TOK_TIAN_RARE,
+                _ => Self::TOK_OTHER,
+            })
+            .collect();
+        // Apply BPE merges: first (鳴, 天) -> 鳴天, then optionally (我, 鳴天) -> 我鳴天.
+        let mut i = 0;
+        while i + 1 < ids.len() {
+            if ids[i] == Self::TOK_MING_RARE && ids[i + 1] == Self::TOK_TIAN {
+                ids.splice(i..=i + 1, [Self::TOK_MINGTIAN_RARE]);
+            } else {
+                i += 1;
+            }
+        }
+        if self.chain_three {
+            let mut i = 0;
+            while i + 1 < ids.len() {
+                if ids[i] == Self::TOK_WO && ids[i + 1] == Self::TOK_MINGTIAN_RARE {
+                    ids.splice(i..=i + 1, [Self::TOK_WOMINGTIAN_RARE]);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        ids
+    }
+
+    fn lp_for(&self, prefix: &[u32], tok: u32) -> f32 {
+        if prefix.is_empty() {
+            return self.last_lp.get(tok as usize).copied().unwrap_or(-12.0);
+        }
+        match (prefix, tok) {
+            // After 我: 鳴 is possible (-3.0), 明 is common (-2.0), merged 鳴天 is very likely (-0.5).
+            ([Self::TOK_WO], Self::TOK_MING_RARE) => -3.0,
+            ([Self::TOK_WO], Self::TOK_MING_COMMON) => -2.0,
+            ([Self::TOK_WO], Self::TOK_MINGTIAN_RARE) => -0.5,
+            // After 我明: 天 is -3.0 (so 我明天 total = -1 - 2 - 3 = -6.0).
+            ([Self::TOK_WO, Self::TOK_MING_COMMON], Self::TOK_TIAN) => -3.0,
+            // After 我鳴: unmerged 天 is virtually impossible (-25.0) because BPE always merges 鳴+天!
+            ([Self::TOK_WO, Self::TOK_MING_RARE], Self::TOK_TIAN) => -25.0,
+            // Unmerged 添 is moderately unlikely (-6.0), beating unmerged 天 (-25.0) if unhealed!
+            ([Self::TOK_WO, Self::TOK_MING_RARE], Self::TOK_TIAN_RARE) => -6.0,
+            _ => -12.0,
+        }
+    }
+}
+
+impl ContextLm for MergingLm {
+    fn commit_token_id(&self) -> Option<u32> {
+        None
+    }
+    fn set_tail_healing(&mut self, _enabled: bool) {}
+    fn tail_heal_active(&mut self) -> bool {
+        false
+    }
+    fn healed_cand(&mut self, phrase: &str) -> (bool, Vec<u32>) {
+        (false, self.encode_cand(phrase))
+    }
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.encode_str(text)
+    }
+    fn encode_cand(&self, phrase: &str) -> Vec<u32> {
+        self.encode_str(phrase)
+    }
+    fn reset_text(&mut self, _text: &str) -> Result<(), String> {
+        self.evaluated.clear();
+        Ok(())
+    }
+    fn feed_text(&mut self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn clear_prefix_cache(&mut self) {
+        self.evaluated.clear();
+    }
+    fn trim(&mut self, _level: zhiyin_lm::backend::TrimLevel) {}
+    fn first_token(&mut self, _phrases: &[&str]) -> Result<(Vec<f64>, Vec<usize>), String> {
+        unimplemented!()
+    }
+    fn partial_score(&mut self, _phrase: &str, _commit_weight: f64) -> Option<(f64, bool)> {
+        unimplemented!()
+    }
+    fn score_tree(&mut self, phrases: &[&str], _commit_weight: f64) -> Result<Vec<f64>, String> {
+        let prefixes: Vec<Vec<u32>> = phrases
+            .iter()
+            .map(|p| self.encode_cand(p))
+            .filter(|t| t.len() > 1)
+            .map(|t| t[..t.len() - 1].to_vec())
+            .collect();
+        self.eval_prefixes(&prefixes, EvalBase::Current)?;
+        self.score_cached(phrases)
+    }
+    fn score_cached(&mut self, phrases: &[&str]) -> Result<Vec<f64>, String> {
+        let sz = self.space_logz();
+        phrases
+            .iter()
+            .map(|p| {
+                let ids = self.encode_cand(p);
+                let mut total = f64::from(self.lp_for(&[], ids[0])) - sz;
+                for i in 1..ids.len() {
+                    total += f64::from(self.lp_for(&ids[..i], ids[i]));
+                }
+                Ok(total)
+            })
+            .collect()
+    }
+    fn eval_prefixes(&mut self, prefixes: &[Vec<u32>], _base: EvalBase) -> Result<usize, String> {
+        for p in prefixes {
+            for d in 1..=p.len() {
+                self.evaluated.insert(p[..d].to_vec());
+            }
+        }
+        Ok(prefixes.len())
+    }
+    fn precompute_tokens(&mut self, _tokens: &[u32]) -> Result<usize, String> {
+        Ok(0)
+    }
+    fn pending_space(&self) -> bool {
+        self.pending_space
+    }
+    fn space_logz(&self) -> f64 {
+        if self.pending_space {
+            -2.5
+        } else {
+            0.0
+        }
+    }
+    fn last_lp(&self) -> Option<&[f32]> {
+        Some(&self.last_lp)
+    }
+    fn prev_last_lp(&self) -> Option<&[f32]> {
+        None
+    }
+    fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, _base: EvalBase) -> Option<f32> {
+        self.evaluated
+            .contains(prefix)
+            .then(|| self.lp_for(prefix, token_id))
+    }
+    fn has_prefix(&self, prefix: &[u32], _base: EvalBase) -> bool {
+        self.evaluated.contains(prefix)
+    }
+    fn merged_token(&self, left: u32, right: u32) -> Option<u32> {
+        if left == Self::TOK_MING_RARE && right == Self::TOK_TIAN {
+            Some(Self::TOK_MINGTIAN_RARE)
+        } else if self.chain_three && left == Self::TOK_WO && right == Self::TOK_MINGTIAN_RARE {
+            Some(Self::TOK_WOMINGTIAN_RARE)
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn bpe_cross_word_merge_is_healed_in_join_and_dag() {
+    let lexicon = small_lexicon();
+    let personal = PersonalModel::in_memory();
+    let tuning = Tuning::default();
+
+    for (chain_three, pending_space) in [(false, false), (true, false), (true, true)] {
+        let mut lm = MergingLm::new(chain_three, pending_space);
+        let mut joiner = LmJoiner::new();
+        let mut sources = JoinSources {
+            lexicon: &lexicon,
+            personal: &personal,
+            tuning: &tuning,
+            lm: &mut lm,
+        };
+
+        // Even with tight keep=1 (so only top 2 estimates survive to exact scoring),
+        // BPE merge healing scores 我鳴 + 天 via cached ancestor 我 -> 鳴天 (-0.5),
+        // rescuing 我鳴天 over 我鳴添 (-6.0) and 我明天 (-6.0).
+        let tight = JoinJob {
+            groups: groups("ㄨㄛˇ ㄇㄧㄥˊ ㄊㄧㄢˉ"),
+            beam: 2,
+            keep: 1,
+            whole: false,
+        };
+        let joined = joiner.join(&mut sources, &[tight]).unwrap().remove(0);
+        assert_eq!(
+            joined[0].0, "我鳴天",
+            "chain_three={chain_three}, pending_space={pending_space}"
+        );
+
+        let dag = joiner
+            .dag_join(&mut sources, "ㄨㄛㄇㄧㄥㄊㄧㄢ", 2, 1, None)
+            .unwrap();
+        assert_eq!(
+            dag[0].0, "我鳴天",
+            "dag chain_three={chain_three}, pending_space={pending_space}"
+        );
+    }
+}
+
+#[test]
+fn tail_healed_prefix_does_not_double_count_merge_delta() {
+    /// Context tail merged with `鳴` in `EvalBase::Prev`, so `last_lp[鳴]` in
+    /// `EvalBase::Current` is `-20.0` (unmerged) while `score_cached("鳴")` is
+    /// `-1.0`. Subtracting `last_lp[鳴]` would falsely add `+12.0` to `鳴天`.
+    struct TailHealedLm(MergingLm);
+    impl ContextLm for TailHealedLm {
+        fn commit_token_id(&self) -> Option<u32> {
+            self.0.commit_token_id()
+        }
+        fn set_tail_healing(&mut self, enabled: bool) {
+            self.0.set_tail_healing(enabled);
+        }
+        fn tail_heal_active(&mut self) -> bool {
+            true
+        }
+        fn healed_cand(&mut self, phrase: &str) -> (bool, Vec<u32>) {
+            (phrase.starts_with('鳴'), self.0.encode_cand(phrase))
+        }
+        fn encode(&self, text: &str) -> Vec<u32> {
+            self.0.encode(text)
+        }
+        fn encode_cand(&self, phrase: &str) -> Vec<u32> {
+            self.0.encode_cand(phrase)
+        }
+        fn reset_text(&mut self, text: &str) -> Result<(), String> {
+            self.0.reset_text(text)
+        }
+        fn feed_text(&mut self, text: &str) -> Result<(), String> {
+            self.0.feed_text(text)
+        }
+        fn clear_prefix_cache(&mut self) {
+            self.0.clear_prefix_cache();
+        }
+        fn trim(&mut self, level: zhiyin_lm::backend::TrimLevel) {
+            self.0.trim(level);
+        }
+        fn first_token(&mut self, phrases: &[&str]) -> Result<(Vec<f64>, Vec<usize>), String> {
+            self.0.first_token(phrases)
+        }
+        fn partial_score(&mut self, phrase: &str, commit_weight: f64) -> Option<(f64, bool)> {
+            self.0.partial_score(phrase, commit_weight)
+        }
+        fn score_tree(&mut self, phrases: &[&str], commit_weight: f64) -> Result<Vec<f64>, String> {
+            self.0.score_tree(phrases, commit_weight)
+        }
+        fn score_cached(&mut self, phrases: &[&str]) -> Result<Vec<f64>, String> {
+            self.0.score_cached(phrases)
+        }
+        fn eval_prefixes(&mut self, prefixes: &[Vec<u32>], base: EvalBase) -> Result<usize, String> {
+            self.0.eval_prefixes(prefixes, base)
+        }
+        fn precompute_tokens(&mut self, tokens: &[u32]) -> Result<usize, String> {
+            self.0.precompute_tokens(tokens)
+        }
+        fn pending_space(&self) -> bool {
+            self.0.pending_space()
+        }
+        fn space_logz(&self) -> f64 {
+            self.0.space_logz()
+        }
+        fn last_lp(&self) -> Option<&[f32]> {
+            self.0.last_lp()
+        }
+        fn prev_last_lp(&self) -> Option<&[f32]> {
+            self.0.prev_last_lp()
+        }
+        fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, base: EvalBase) -> Option<f32> {
+            self.0.prefix_lp_at(prefix, token_id, base)
+        }
+        fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool {
+            self.0.has_prefix(prefix, base)
+        }
+        fn merged_token(&self, left: u32, right: u32) -> Option<u32> {
+            self.0.merged_token(left, right)
+        }
+    }
+
+    let mut inner = MergingLm::new(false, false);
+    inner.last_lp[MergingLm::TOK_MING_RARE as usize] = -20.0;
+    inner.last_lp[MergingLm::TOK_MINGTIAN_RARE as usize] = -8.0;
+    let mut lm = TailHealedLm(inner);
+    lm.eval_prefixes(&[vec![MergingLm::TOK_MING_RARE]], EvalBase::Current)
+        .unwrap();
+
+    // Because `鳴` merged with the context tail, `merge_steps` must be empty so
+    // `NextToken::logp` does NOT compute `-8.0 - (-20.0) = +12.0`.
+    let next = NextToken::after(&mut lm, "鳴");
+    assert!(next.merge_steps.is_empty());
+    assert!(next.logp(&lm, MergingLm::TOK_TIAN, true).unwrap() <= 0.0);
+
+    // A non-context-merged prefix (`我鳴`) still gets cross-word merge healing
+    // for single-token words, while multi-token words skip it.
+    lm.eval_prefixes(
+        &[vec![MergingLm::TOK_WO, MergingLm::TOK_MING_RARE]],
+        EvalBase::Current,
+    )
+    .unwrap();
+    let next_unmerged = NextToken::after(&mut lm, "我鳴");
+    assert!(!next_unmerged.merge_steps.is_empty());
+    let delta = next_unmerged.logp(&lm, MergingLm::TOK_TIAN, true).unwrap();
+    assert!((delta - (-0.5 - (-3.0))).abs() < 1e-6);
+    assert_eq!(
+        next_unmerged.logp(&lm, MergingLm::TOK_TIAN, false).unwrap(),
+        -25.0
+    );
+}

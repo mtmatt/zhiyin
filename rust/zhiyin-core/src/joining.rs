@@ -176,8 +176,8 @@ type StateKey = (bool, usize, String);
 type NextWordsKey = (bool, String, String);
 /// The words that may follow a text, each with its estimated log-probability.
 type NextWords = Arc<[(f64, Arc<str>)]>;
-/// Words, each with its first token.
-type SpanTokens = Arc<[(u32, Arc<str>)]>;
+/// Words, each with its first token and whether the word is a single LM token.
+type SpanTokens = Arc<[(u32, bool, Arc<str>)]>;
 
 /// A word's first LM token.
 #[derive(Clone, Copy)]
@@ -241,31 +241,102 @@ impl Sharing {
     }
 }
 
+/// One cached tail step of a partial text's BPE prefix, used to heal cross-word
+/// BPE merges (e.g. `不` + `決` -> single BPE token `不決`) without extra LM passes.
+struct MergeStep {
+    /// Length of `prefix` before `token` (`0` means root `lm.last_lp()`).
+    prev_len: usize,
+    /// Token at `prefix[prev_len]`.
+    token: u32,
+    /// Sum of `log P(prefix[j] | prefix[..j])` for `j in prev_len..prefix.len()`.
+    suffix_logp: f64,
+}
+
 /// The LM's next-token distribution after a text: one it has evaluated, or the
 /// context itself for an empty one.
 struct NextToken {
     prefix: Option<Vec<u32>>,
     space_logz: f64,
     spaced: bool,
+    /// Tail tokens of `prefix` from last backwards while their ancestor log-probs
+    /// are cached in `EvalBase::Current`.
+    merge_steps: Vec<MergeStep>,
 }
 
 impl NextToken {
-    fn after(lm: &dyn ContextLm, text: &str) -> Self {
+    fn logp_at(lm: &dyn ContextLm, prefix: &[u32], token: u32) -> Option<f64> {
+        let lp = if prefix.is_empty() {
+            lm.last_lp()?.get(token as usize).copied()?
+        } else {
+            lm.prefix_lp_at(prefix, token, EvalBase::Current)?
+        };
+        Some(f64::from(lp))
+    }
+
+    fn after(lm: &mut dyn ContextLm, text: &str) -> Self {
         if text.is_empty() {
             return Self {
                 prefix: None,
                 space_logz: lm.space_logz(),
                 spaced: lm.pending_space(),
+                merge_steps: Vec::new(),
             };
         }
+        let prefix = lm.encode_cand(text);
+        let mut merge_steps = Vec::new();
+        // When `text` merged with the context tail, `score_cached` scored it in
+        // `EvalBase::Prev` rather than `EvalBase::Current`; subtracting `Current`
+        // log-probs (e.g. near-zero `last_lp()[prefix[0]]`) would double-count
+        // the heal and inflate the estimate.
+        let merged_with_context = lm.tail_heal_active() && lm.healed_cand(text).0;
+        if !merged_with_context {
+            let mut suffix_logp = 0.0;
+            for prev_len in (0..prefix.len()).rev() {
+                let tok = prefix[prev_len];
+                let Some(step_lp) = Self::logp_at(lm, &prefix[..prev_len], tok) else {
+                    break;
+                };
+                suffix_logp += step_lp;
+                merge_steps.push(MergeStep {
+                    prev_len,
+                    token: tok,
+                    suffix_logp,
+                });
+            }
+        }
         Self {
-            prefix: Some(lm.encode_cand(text)),
+            prefix: Some(prefix),
             space_logz: 0.0,
             spaced: false,
+            merge_steps,
         }
     }
 
-    fn logp(&self, lm: &dyn ContextLm, token: u32) -> Result<f64, String> {
+    fn logp(&self, lm: &dyn ContextLm, token: u32, single_token: bool) -> Result<f64, String> {
+        // When `before`'s last token merges with a single-token `word` into one
+        // BPE token (e.g. `不` + `決` -> `不決`), `P(token | ..., last)` is near
+        // zero because the LM only saw the merged token in training. Replace with
+        // the exact cached ancestor transition `log P(merged | prev) - log P(suffix | prev)`.
+        // Restrict to single-token words so multi-token words (e.g. `決心` = [決, 心])
+        // do not inherit a false merged bonus across their internal word boundary.
+        if single_token {
+            if let (Some(prefix), Some(first)) = (&self.prefix, self.merge_steps.first()) {
+                if let Some(mut merged) = lm.merged_token(first.token, token) {
+                    let mut chosen = first;
+                    for step in &self.merge_steps[1..] {
+                        if let Some(deeper) = lm.merged_token(step.token, merged) {
+                            merged = deeper;
+                            chosen = step;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(merged_lp) = Self::logp_at(lm, &prefix[..chosen.prev_len], merged) {
+                        return Ok(merged_lp - chosen.suffix_logp);
+                    }
+                }
+            }
+        }
         let logp = match &self.prefix {
             Some(prefix) => lm.prefix_lp_at(prefix, token, EvalBase::Current),
             None => lm
@@ -305,6 +376,7 @@ struct DagEstimate {
 /// A word that spells a span of the DAG whole.
 struct DagWord {
     token: u32,
+    single_token: bool,
     text: Arc<str>,
     chars: usize,
     reading_prior: f64,
@@ -568,7 +640,9 @@ impl LmJoiner {
         let tokens = self.span_tokens(sources, span, typed, whole, next.spaced);
         let words = tokens
             .iter()
-            .map(|(token, word)| Ok((next.logp(sources.lm, *token)?, word.clone())))
+            .map(|(token, single_token, word)| {
+                Ok((next.logp(sources.lm, *token, *single_token)?, word.clone()))
+            })
             .collect::<Result<Arc<[_]>, String>>()?;
         self.next_words.insert(key, words.clone());
         Ok(words)
@@ -618,7 +692,7 @@ impl LmJoiner {
                 continue;
             };
             if sharing.admits(first) {
-                tokens.push((first.token, word));
+                tokens.push((first.token, first.shared.is_none(), word));
             }
         }
         if self.span_tokens.len() > self.limit {
@@ -678,6 +752,7 @@ impl LmJoiner {
             };
             words.push(DagWord {
                 token: first.token,
+                single_token: first.shared.is_none(),
                 text,
                 chars,
                 reading_prior,
@@ -788,7 +863,7 @@ impl LmJoiner {
                 let words = self.dag_words(sources, span, next.spaced, fusion);
                 let chars_before = before.text.chars().count();
                 for word in words.iter() {
-                    let logp = next.logp(sources.lm, word.token)?;
+                    let logp = next.logp(sources.lm, word.token, word.single_token)?;
                     let reading_prior = before.reading_prior + word.reading_prior;
                     let score = before.lm_logp
                         + logp

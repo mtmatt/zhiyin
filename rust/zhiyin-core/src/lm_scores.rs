@@ -43,6 +43,10 @@ pub trait ContextLm {
     fn prev_last_lp(&self) -> Option<&[f32]>;
     fn prefix_lp_at(&self, prefix: &[u32], token_id: u32, base: EvalBase) -> Option<f32>;
     fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool;
+    /// If `(left, right)` merges into a single BPE token, return that token's ID.
+    fn merged_token(&self, _left: u32, _right: u32) -> Option<u32> {
+        None
+    }
 }
 
 impl ContextLm for NativeContextLM {
@@ -111,6 +115,9 @@ impl ContextLm for NativeContextLM {
     }
     fn has_prefix(&self, prefix: &[u32], base: EvalBase) -> bool {
         NativeContextLM::has_prefix(self, prefix, base)
+    }
+    fn merged_token(&self, left: u32, right: u32) -> Option<u32> {
+        self.tokenizer.merged_token(left, right)
     }
 }
 
