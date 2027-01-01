@@ -58,11 +58,6 @@ pub fn f32_to_f16(v: f32) -> u16 {
 }
 
 #[inline]
-fn quantize_lp_f16(lp: &[f32]) -> Vec<u16> {
-    lp.iter().map(|&x| f32_to_f16(x)).collect()
-}
-
-#[inline]
 fn checked_lp(arr: &[f32], id: u32) -> Result<f64, String> {
     arr.get(id as usize)
         .copied()
@@ -138,8 +133,12 @@ impl PrefixCache {
         self.lps.len()
     }
 
-    fn clear(&mut self) {
-        self.lps.clear();
+    fn clear_into(&mut self, pool: &mut Vec<Vec<u16>>, cap: usize) {
+        for (_, v) in self.lps.drain() {
+            if pool.len() < cap {
+                pool.push(v);
+            }
+        }
         self.order.clear();
     }
 
@@ -152,21 +151,35 @@ impl PrefixCache {
     }
 
     /// One already there keeps its age.
-    fn insert(&mut self, prefix: Vec<u32>, lp: Vec<u16>) {
-        if self.lps.insert(prefix.clone(), lp).is_none() {
+    fn insert(&mut self, prefix: Vec<u32>, lp: Vec<u16>, pool: &mut Vec<Vec<u16>>, cap: usize) {
+        if let Some(old) = self.lps.insert(prefix.clone(), lp) {
+            if pool.len() < cap {
+                pool.push(old);
+            }
+        } else {
             self.order.push_back(prefix);
         }
     }
 
     /// Drop the `count` oldest but those in `keep`, or as many as there are.
-    /// Returns how many.
-    fn evict(&mut self, count: usize, keep: &HashSet<Vec<u32>>) -> usize {
+    /// Returns how many, recycling dropped f16 slabs into `pool`.
+    fn evict(
+        &mut self,
+        count: usize,
+        keep: &HashSet<Vec<u32>>,
+        pool: &mut Vec<Vec<u16>>,
+        cap: usize,
+    ) -> usize {
         let before = self.lps.len();
         let lps = &mut self.lps;
         self.order.retain(|prefix| {
             let stays = before - lps.len() == count || keep.contains(prefix);
             if !stays {
-                lps.remove(prefix);
+                if let Some(v) = lps.remove(prefix) {
+                    if pool.len() < cap {
+                        pool.push(v);
+                    }
+                }
             }
             stays
         });
@@ -233,6 +246,9 @@ pub struct NativeContextLM {
     // over vocab), matching Python's float16 cache and RFC §5.2's 4 MiB iOS budget (64 * 32K * 2B).
     prefix_lp: PrefixCache,
     prev_prefix_lp: PrefixCache,
+    /// Recycled f16 log-prob slabs (capped at `max_prefix_cache`) to eliminate
+    /// libmalloc `Malloc Large` churn across keystrokes and context resets.
+    lp_pool: Vec<Vec<u16>>,
 
     // Trailing-space healing state.
     pending_space: bool,
@@ -260,6 +276,7 @@ impl NativeContextLM {
             max_prefix_cache: DEFAULT_MAX_PREFIX_CACHE,
             prefix_lp: PrefixCache::default(),
             prev_prefix_lp: PrefixCache::default(),
+            lp_pool: Vec::new(),
             pending_space: false,
             can_pend_space: false,
             space_logz: 0.0,
@@ -297,8 +314,9 @@ impl NativeContextLM {
     }
 
     pub fn clear_prefix_cache(&mut self) {
-        self.prefix_lp.clear();
-        self.prev_prefix_lp.clear();
+        let cap = self.max_prefix_cache;
+        self.prefix_lp.clear_into(&mut self.lp_pool, cap);
+        self.prev_prefix_lp.clear_into(&mut self.lp_pool, cap);
     }
 
     /// `Aggressive` also gives back the memory of the caches, and the tables for
@@ -306,15 +324,16 @@ impl NativeContextLM {
     pub fn trim(&mut self, level: TrimLevel) {
         match level {
             TrimLevel::Light => {
-                self.prefix_lp.clear();
-                self.prev_prefix_lp.clear();
+                self.clear_prefix_cache();
                 self.heal_cache.clear();
             }
             TrimLevel::Aggressive => {
                 self.prefix_lp = PrefixCache::default();
                 self.prev_prefix_lp = PrefixCache::default();
+                self.lp_pool = Vec::new();
                 self.heal_cache = HashMap::new();
                 self.cjk_index = None;
+                self.tail_ready_epoch = 0;
                 self.tokenizer.trim();
             }
         }
@@ -335,8 +354,7 @@ impl NativeContextLM {
 
     /// Reset context from UTF-8 text (exact trailing-space healing & EOS sink prepending).
     pub fn reset_text(&mut self, text: &str) -> Result<(), String> {
-        self.prefix_lp.clear();
-        self.prev_prefix_lp.clear();
+        self.clear_prefix_cache();
         self.heal_cache.clear();
         self.last_tok_text.clear();
         self.tail_logz = 0.0;
@@ -388,7 +406,8 @@ impl NativeContextLM {
             &owned
         } else if can_heal && text == " " && self.can_pend_space {
             self.pending_space = true;
-            self.prefix_lp.clear();
+            let cap = self.max_prefix_cache;
+            self.prefix_lp.clear_into(&mut self.lp_pool, cap);
             self.tail_state_epoch = self.tail_state_epoch.wrapping_add(1);
             self.update_space_logz();
             return Ok(());
@@ -412,8 +431,7 @@ impl NativeContextLM {
         };
 
         let ids = self.tokenizer.encode(body);
-        self.prefix_lp.clear();
-        self.prev_prefix_lp.clear();
+        self.clear_prefix_cache();
         self.heal_cache.clear();
         self.tail_state_epoch = self.tail_state_epoch.wrapping_add(1);
         if !ids.is_empty() {
@@ -437,7 +455,8 @@ impl NativeContextLM {
         if self.tail_ready_epoch != self.tail_state_epoch {
             self.tail_ready_epoch = self.tail_state_epoch;
             self.heal_cache.clear();
-            self.prev_prefix_lp.clear();
+            let cap = self.max_prefix_cache;
+            self.prev_prefix_lp.clear_into(&mut self.lp_pool, cap);
 
             let last_id = self.backend.last_token_id().unwrap();
             let index = self
@@ -536,9 +555,10 @@ impl NativeContextLM {
         }
 
         let evaluated = tree_nodes.len();
-        let lps = self.backend.eval_tree(&tree_nodes, base)?;
 
         // Bounded cache eviction protecting every requested prefix & ancestor.
+        // Evict BEFORE calling `eval_tree_f16` so evicted slabs immediately go into `lp_pool`
+        // and get reused in-place with zero new 64 KiB / 128 KiB heap allocations!
         let mut protect: HashSet<Vec<u32>> = HashSet::new();
         for p in prefixes {
             for d in 1..=p.len() {
@@ -551,63 +571,70 @@ impl NativeContextLM {
 
         // Enforce a COMBINED cap (`prefix_lp.len() + prev_prefix_lp.len() <= max_prefix_cache`)
         // so both caches together stay within RFC §5.2's 4 MiB iOS dirty footprint budget.
+        let cap = self.max_prefix_cache;
         let total_after = self.prefix_lp.len() + self.prev_prefix_lp.len() + evaluated;
-        let mut overflow = total_after.saturating_sub(self.max_prefix_cache);
+        let mut overflow = total_after.saturating_sub(cap);
         if overflow > 0 {
             let (primary, secondary) = match base {
                 EvalBase::Current => (&mut self.prefix_lp, &mut self.prev_prefix_lp),
                 EvalBase::Prev => (&mut self.prev_prefix_lp, &mut self.prefix_lp),
             };
             // Evict from the inactive cache first (it holds no protected entries for this call).
-            overflow -= secondary.evict(overflow, &HashSet::new());
-            primary.evict(overflow, &protect);
+            overflow -= secondary.evict(overflow, &HashSet::new(), &mut self.lp_pool, cap);
+            primary.evict(overflow, &protect, &mut self.lp_pool, cap);
         }
+
+        let lps = self
+            .backend
+            .eval_tree_f16(&tree_nodes, base, &mut self.lp_pool)?;
 
         let cache = match base {
             EvalBase::Current => &mut self.prefix_lp,
             EvalBase::Prev => &mut self.prev_prefix_lp,
         };
         for (p, lp) in trie_prefixes.into_iter().zip(lps.into_iter()) {
-            cache.insert(p, quantize_lp_f16(&lp));
+            cache.insert(p, lp, &mut self.lp_pool, cap);
         }
         Ok(evaluated)
     }
 
     /// `(log P(first token | context), token count)` for each phrase (exact Bayes healing).
     pub fn first_token(&mut self, phrases: &[&str]) -> Result<(Vec<f64>, Vec<usize>), String> {
-        let lp0 = self
-            .backend
-            .last_lp()
-            .ok_or_else(|| "context not initialized".to_string())?
-            .to_vec();
+        if self.backend.last_lp().is_none() {
+            return Err("context not initialized".to_string());
+        }
         let heal = self.tail_heal_active();
         let mut firsts = Vec::with_capacity(phrases.len());
         let mut lens = Vec::with_capacity(phrases.len());
         if heal {
-            let lp_prev = self
-                .backend
-                .prev_last_lp()
-                .ok_or_else(|| "missing prev_last_lp".to_string())?
-                .to_vec();
+            if self.backend.prev_last_lp().is_none() {
+                return Err("missing prev_last_lp".to_string());
+            }
+            let mut encoded: Vec<(bool, Vec<u32>)> = Vec::with_capacity(phrases.len());
+            for &p in phrases {
+                encoded.push(self.healed_cand(p));
+            }
+            let lp0 = self.backend.last_lp().unwrap();
+            let lp_prev = self.backend.prev_last_lp().unwrap();
             let space_logz = self.space_logz;
             let t_logz = self.tail_logz;
             let t_shift = self.tail_unmerged_shift;
-            for &p in phrases {
-                let (merged, s) = self.healed_cand(p);
+            for (merged, s) in encoded {
                 if s.is_empty() {
                     firsts.push(0.0);
                     lens.push(0);
                     continue;
                 }
                 let sc = if merged {
-                    checked_lp(&lp_prev, s[0])? - t_logz
+                    checked_lp(lp_prev, s[0])? - t_logz
                 } else {
-                    checked_lp(&lp0, s[0])? - space_logz + t_shift
+                    checked_lp(lp0, s[0])? - space_logz + t_shift
                 };
                 firsts.push(sc);
                 lens.push(s.len());
             }
         } else {
+            let lp0 = self.backend.last_lp().unwrap();
             let space_logz = self.space_logz;
             for &p in phrases {
                 let s = self.encode_cand(p);
@@ -616,7 +643,7 @@ impl NativeContextLM {
                     lens.push(0);
                     continue;
                 }
-                firsts.push(checked_lp(&lp0, s[0])? - space_logz);
+                firsts.push(checked_lp(lp0, s[0])? - space_logz);
                 lens.push(s.len());
             }
         }
@@ -903,16 +930,19 @@ mod tests {
     #[test]
     fn the_oldest_prefixes_go_first() {
         let mut cache = PrefixCache::default();
+        let mut pool = Vec::new();
         for token in 0..5 {
-            cache.insert(vec![token], Vec::new());
+            cache.insert(vec![token], vec![token as u16], &mut pool, 8);
         }
-        cache.insert(vec![0], Vec::new()); // as old as before
+        cache.insert(vec![0], vec![0], &mut pool, 8); // as old as before; old slab recycled
+        assert_eq!(pool.len(), 1);
         let keep = HashSet::from([vec![1]]);
-        assert_eq!(cache.evict(2, &keep), 2);
+        assert_eq!(cache.evict(2, &keep, &mut pool, 8), 2);
+        assert_eq!(pool.len(), 3);
         let has = |token| cache.contains_key(&[token]);
         assert_eq!([0, 1, 2, 3, 4].map(has), [false, true, false, true, true]);
-        assert_eq!(cache.evict(9, &keep), 2);
+        assert_eq!(cache.evict(9, &keep, &mut pool, 8), 2);
         assert_eq!((cache.len(), cache.order.len()), (1, 1));
-        assert_eq!(cache.evict(1, &keep), 0);
+        assert_eq!(cache.evict(1, &keep, &mut pool, 8), 0);
     }
 }

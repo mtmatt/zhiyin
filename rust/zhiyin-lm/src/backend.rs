@@ -110,7 +110,7 @@ pub trait LmBackend {
     fn trim(&mut self, level: TrimLevel);
 }
 
-fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
+fn log_softmax_into_f32(logits: &[f32], out: &mut Vec<f32>) {
     let mut max_v = f32::NEG_INFINITY;
     for &x in logits {
         if x > max_v {
@@ -122,11 +122,36 @@ fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
         sum_exp += ((x - max_v) as f64).exp();
     }
     let logz = (max_v as f64 + sum_exp.ln()) as f32;
-    let mut out = Vec::with_capacity(logits.len());
+    out.clear();
+    out.reserve(logits.len().saturating_sub(out.capacity()));
     for &x in logits {
         out.push(x - logz);
     }
+}
+
+fn log_softmax_f32(logits: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(logits.len());
+    log_softmax_into_f32(logits, &mut out);
     out
+}
+
+fn log_softmax_into_f16(logits: &[f32], out: &mut Vec<u16>) {
+    let mut max_v = f32::NEG_INFINITY;
+    for &x in logits {
+        if x > max_v {
+            max_v = x;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &x in logits {
+        sum_exp += ((x - max_v) as f64).exp();
+    }
+    let logz = (max_v as f64 + sum_exp.ln()) as f32;
+    out.clear();
+    out.reserve(logits.len().saturating_sub(out.capacity()));
+    for &x in logits {
+        out.push(crate::context_lm::f32_to_f16(x - logz));
+    }
 }
 
 pub struct LlamaBackend {
@@ -440,6 +465,16 @@ impl LlamaBackend {
         Ok(log_softmax_f32(logits))
     }
 
+    fn read_logprobs_into_f16(&self, row: usize, dst: &mut Vec<u16>) -> Result<(), String> {
+        let ptr = unsafe { (self.api.llama_get_logits_ith)(self.ctx, row as i32) };
+        if ptr.is_null() {
+            return Err(format!("llama_get_logits_ith({}) returned NULL", row));
+        }
+        let logits = unsafe { std::slice::from_raw_parts(ptr, self.n_vocab) };
+        log_softmax_into_f16(logits, dst);
+        Ok(())
+    }
+
     fn feed_tokens_internal(&mut self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty() {
             return Ok(());
@@ -695,6 +730,352 @@ impl LlamaBackend {
         }
 
         res
+    }
+
+    /// Zero-churn f16 variant of `eval_tree_single_batch`: writes directly into
+    /// recycled `Vec<u16>` slabs from `pool` (zero 128 KiB `Vec<f32>` allocations)
+    /// and skips logits for already-computed ancestors (`!want_logits[i]`).
+    fn eval_tree_single_batch_f16(
+        &mut self,
+        nodes: &[TreeNode],
+        base: EvalBase,
+        want_logits: &[bool],
+        pool: &mut Vec<Vec<u16>>,
+    ) -> Result<Vec<Option<Vec<u16>>>, String> {
+        let m = nodes.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let base_pos = match base {
+            EvalBase::Current => self.pos,
+            EvalBase::Prev => {
+                if self.pos < 2 {
+                    return Err("EvalBase::Prev requires context length >= 2".into());
+                }
+                self.pos - 1
+            }
+        };
+        if base_pos + m > self.n_ctx {
+            return Err(format!(
+                "tree eval overflows n_ctx ({} + {} > {})",
+                base_pos, m, self.n_ctx
+            ));
+        }
+
+        let mut depths = vec![0usize; m];
+        let mut seqs: Vec<Vec<i32>> = (0..m).map(|i| vec![(i + 1) as i32]).collect();
+        for i in 0..m {
+            if let Some(p) = nodes[i].parent {
+                if p >= i {
+                    return Err(format!(
+                        "tree nodes must be topologically sorted (node {} has parent {})",
+                        i, p
+                    ));
+                }
+                depths[i] = depths[p] + 1;
+                let mut anc = Some(p);
+                while let Some(a) = anc {
+                    seqs[a].push((i + 1) as i32);
+                    anc = nodes[a].parent;
+                }
+            }
+        }
+
+        if self.ple.is_some() {
+            let tail: &[u32] = match base {
+                EvalBase::Current => &self.ctx_tail,
+                EvalBase::Prev => &self.prev_ctx_tail,
+            };
+            let n_tail = tail.len();
+            let mut t0 = vec![0u32; m];
+            let mut t1 = vec![0i64; m];
+            let mut t2 = vec![0i64; m];
+            let mut has_p = vec![false; m];
+            let mut has_gp = vec![false; m];
+
+            for i in 0..m {
+                t0[i] = nodes[i].token;
+                match nodes[i].parent {
+                    None => {
+                        if n_tail >= 1 {
+                            t1[i] = tail[n_tail - 1] as i64;
+                            has_p[i] = true;
+                        }
+                        if n_tail >= 2 {
+                            t2[i] = tail[n_tail - 2] as i64;
+                            has_gp[i] = true;
+                        }
+                    }
+                    Some(p1) => {
+                        t1[i] = nodes[p1].token as i64;
+                        has_p[i] = true;
+                        match nodes[p1].parent {
+                            None => {
+                                if n_tail >= 1 {
+                                    t2[i] = tail[n_tail - 1] as i64;
+                                    has_gp[i] = true;
+                                }
+                            }
+                            Some(p2) => {
+                                t2[i] = nodes[p2].token as i64;
+                                has_gp[i] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut embd = vec![0.0f32; m * self.n_embd];
+            self.compute_ple_embd(&t0, &t1, &t2, &has_p, &has_gp, &mut embd)?;
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.batch.embd, m * self.n_embd) };
+            dst.copy_from_slice(&embd);
+        }
+
+        let (cp_p0, cp_p1) = match base {
+            EvalBase::Current => (-1i32, -1i32),
+            EvalBase::Prev => (0i32, base_pos as i32),
+        };
+        for i in 0..m {
+            unsafe {
+                (self.api.llama_memory_seq_cp)(self.mem, 0, (i + 1) as i32, cp_p0, cp_p1);
+            }
+        }
+        for i in 0..m {
+            unsafe {
+                self.batch_set_row(
+                    i,
+                    nodes[i].token,
+                    base_pos + depths[i],
+                    &seqs[i],
+                    want_logits[i],
+                );
+            }
+        }
+
+        let res = (|| -> Result<Vec<Option<Vec<u16>>>, String> {
+            self.decode_batch(m)?;
+            let mut out = Vec::with_capacity(m);
+            for i in 0..m {
+                if want_logits[i] {
+                    let mut buf = pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(self.n_vocab));
+                    self.read_logprobs_into_f16(i, &mut buf)?;
+                    out.push(Some(buf));
+                } else {
+                    out.push(None);
+                }
+            }
+            Ok(out)
+        })();
+
+        for i in 0..m {
+            unsafe {
+                (self.api.llama_memory_seq_rm)(self.mem, (i + 1) as i32, -1, -1);
+            }
+        }
+
+        res
+    }
+
+    fn eval_chain_f16(
+        &mut self,
+        chain: &[u32],
+        base: EvalBase,
+        want_logits: &[bool],
+        pool: &mut Vec<Vec<u16>>,
+    ) -> Result<Vec<Option<Vec<u16>>>, String> {
+        let base_pos = match base {
+            EvalBase::Current => self.pos,
+            EvalBase::Prev => {
+                if self.pos < 2 {
+                    return Err("EvalBase::Prev requires context length >= 2".into());
+                }
+                self.pos - 1
+            }
+        };
+        let n = chain.len();
+        if base_pos + n > self.n_ctx {
+            return Err("chain overflows n_ctx".into());
+        }
+
+        let all_embd = if self.ple.is_some() {
+            let tail: &[u32] = match base {
+                EvalBase::Current => &self.ctx_tail,
+                EvalBase::Prev => &self.prev_ctx_tail,
+            };
+            let mut full = Vec::with_capacity(tail.len() + n);
+            full.extend_from_slice(tail);
+            full.extend_from_slice(chain);
+            let off_tail = tail.len();
+            let mut t1 = vec![0i64; n];
+            let mut t2 = vec![0i64; n];
+            let mut has_p = vec![false; n];
+            let mut has_gp = vec![false; n];
+            for i in 0..n {
+                let idx = off_tail + i;
+                if idx >= 1 {
+                    t1[i] = full[idx - 1] as i64;
+                    has_p[i] = true;
+                }
+                if idx >= 2 {
+                    t2[i] = full[idx - 2] as i64;
+                    has_gp[i] = true;
+                }
+            }
+            let mut embd = vec![0.0f32; n * self.n_embd];
+            self.compute_ple_embd(chain, &t1, &t2, &has_p, &has_gp, &mut embd)?;
+            Some(embd)
+        } else {
+            None
+        };
+
+        let (cp_p0, cp_p1) = match base {
+            EvalBase::Current => (-1i32, -1i32),
+            EvalBase::Prev => (0i32, base_pos as i32),
+        };
+        unsafe {
+            (self.api.llama_memory_seq_cp)(self.mem, 0, 1, cp_p0, cp_p1);
+        }
+
+        let res = (|| -> Result<Vec<Option<Vec<u16>>>, String> {
+            let mut out = Vec::with_capacity(n);
+            let mut start = 0usize;
+            while start < n {
+                let end = (start + self.n_batch).min(n);
+                let chunk_len = end - start;
+                if let Some(ref embd) = all_embd {
+                    let src = &embd[start * self.n_embd..end * self.n_embd];
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(self.batch.embd, chunk_len * self.n_embd)
+                    };
+                    dst.copy_from_slice(src);
+                }
+                for i in 0..chunk_len {
+                    unsafe {
+                        self.batch_set_row(
+                            i,
+                            chain[start + i],
+                            base_pos + start + i,
+                            &[1],
+                            want_logits[start + i],
+                        );
+                    }
+                }
+                self.decode_batch(chunk_len)?;
+                for i in 0..chunk_len {
+                    if want_logits[start + i] {
+                        let mut buf = pool
+                            .pop()
+                            .unwrap_or_else(|| Vec::with_capacity(self.n_vocab));
+                        self.read_logprobs_into_f16(i, &mut buf)?;
+                        out.push(Some(buf));
+                    } else {
+                        out.push(None);
+                    }
+                }
+                start = end;
+            }
+            Ok(out)
+        })();
+
+        unsafe {
+            (self.api.llama_memory_seq_rm)(self.mem, 1, -1, -1);
+        }
+        res
+    }
+
+    /// Evaluate a topologically ordered token tree directly into recycled f16 buffers from `pool`.
+    pub fn eval_tree_f16(
+        &mut self,
+        nodes: &[TreeNode],
+        base: EvalBase,
+        pool: &mut Vec<Vec<u16>>,
+    ) -> Result<Vec<Vec<u16>>, String> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = self.tree_limit();
+        if nodes.len() <= limit {
+            let want = vec![true; nodes.len()];
+            let res = self.eval_tree_single_batch_f16(nodes, base, &want, pool)?;
+            return Ok(res.into_iter().map(|r| r.unwrap()).collect());
+        }
+
+        let mut results: Vec<Option<Vec<u16>>> = vec![None; nodes.len()];
+        let mut pending: Vec<usize> = (0..nodes.len()).collect();
+
+        while !pending.is_empty() {
+            let mut included = vec![false; nodes.len()];
+            let mut batch_orig: Vec<usize> = Vec::with_capacity(limit);
+
+            let first = pending[0];
+            let mut chain_indices = Vec::new();
+            let mut cur = Some(first);
+            while let Some(idx) = cur {
+                chain_indices.push(idx);
+                cur = nodes[idx].parent;
+            }
+            chain_indices.reverse();
+            if chain_indices.len() > limit {
+                let chain_toks: Vec<u32> = chain_indices.iter().map(|&i| nodes[i].token).collect();
+                let want: Vec<bool> = chain_indices.iter().map(|&i| results[i].is_none()).collect();
+                let lps = self.eval_chain_f16(&chain_toks, base, &want, pool)?;
+                for (orig_idx, lp_opt) in chain_indices.into_iter().zip(lps.into_iter()) {
+                    if let Some(lp) = lp_opt {
+                        results[orig_idx] = Some(lp);
+                    }
+                }
+                pending.retain(|&idx| results[idx].is_none());
+                continue;
+            }
+
+            for &target in &pending {
+                let mut needed = Vec::new();
+                let mut cur = Some(target);
+                while let Some(idx) = cur {
+                    if !included[idx] {
+                        needed.push(idx);
+                    }
+                    cur = nodes[idx].parent;
+                }
+                if batch_orig.len() + needed.len() > limit {
+                    if batch_orig.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                needed.reverse();
+                for idx in needed {
+                    included[idx] = true;
+                    batch_orig.push(idx);
+                }
+            }
+
+            batch_orig.sort_unstable();
+            let mut orig_to_local = vec![usize::MAX; nodes.len()];
+            let mut sub_nodes = Vec::with_capacity(batch_orig.len());
+            let mut want = Vec::with_capacity(batch_orig.len());
+            for (local_i, &orig_i) in batch_orig.iter().enumerate() {
+                orig_to_local[orig_i] = local_i;
+                let local_parent = nodes[orig_i].parent.map(|p| orig_to_local[p]);
+                sub_nodes.push(TreeNode {
+                    token: nodes[orig_i].token,
+                    parent: local_parent,
+                });
+                want.push(results[orig_i].is_none());
+            }
+
+            let lps = self.eval_tree_single_batch_f16(&sub_nodes, base, &want, pool)?;
+            for (orig_i, lp_opt) in batch_orig.into_iter().zip(lps.into_iter()) {
+                if let Some(lp) = lp_opt {
+                    results[orig_i] = Some(lp);
+                }
+            }
+            pending.retain(|&idx| results[idx].is_none());
+        }
+
+        Ok(results.into_iter().map(|r| r.unwrap()).collect())
     }
 
     /// Evaluate a single long chain `tokens` (> batch limit) in sequence 1.
