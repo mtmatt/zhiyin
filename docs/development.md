@@ -12,15 +12,14 @@ v1.0 的正式輸入法採用**原生單行程 Rust 架構**：核心引擎（`r
 | `rust/zhiyin-core/include/zhiyin_core.h`                       | 跨平台 C-ABI 標頭檔（單一序列執行緒擁有 `ZyEngine`，離線背景執行緒載入 LM / n-gram 後交接所有權）          |
 | `rust/zhiyin-lm/`                                              | v1.0 原生語言模型引擎（Rust + llama.cpp）：GGUF + `ZYPLE001` Layer-0 PLE 與前綴快取（macOS Metal / CPU）   |
 | `ime/macos/`                                                   | macOS InputMethodKit 前端（Swift），直接連結 `libzhiyin_core`（單行程、無 Python）；安裝見 [ime/README.md](../ime/README.md) |
-| `ime/linux/native/`                                            | Linux 原生 IBus（C）與 Fcitx5（C++17）前端，直接連結 `libzhiyin_core.so`（另有舊版 Python 前端在 `ime/linux/ibus/`） |
-| `ime/windows/native/`                                          | Windows 原生 TSF COM DLL（C++17），直接連結 `zhiyin_core.dll`（另有舊版 PIME Python 前端在 `ime/windows/pime/`） |
+| `ime/linux/native/`                                            | Linux 原生 IBus（C）與 Fcitx5（C++17）前端，直接連結 `libzhiyin_core.so` |
+| `ime/windows/native/`                                          | Windows 原生 TSF COM DLL（C++17），直接連結 `zhiyin_core.dll` |
 | `zhiyin/engine/`                                               | Python 參考引擎（候選產生、排序、學習），供評測與對照驗證；要改什麼見它的 `__init__.py`                     |
 | `zhiyin/lm.py`                                                 | Python 語言模型（MLX）依前文為候選打分；依詞頻斷詞（供評測與開發）                                         |
 | `zhiyin/char_ngram.py`                                         | PTT 字 n-gram 和兩種 lattice：和語言模型一起排序，補不打聲調時的候選                                       |
 | `zhiyin/collision_stats.py`                                    | 讀詞庫；只打首注音時的碰撞統計                                                                             |
 | `zhiyin/llama_lm.py`                                           | 沒有 MLX 時改用 llama.cpp 的 Python 語言模型（供評測與轉換驗證）                                           |
 | `zhiyin/progress.py`                                           | 長時間工作的進度檔（`results/progress/*.json`）                                                            |
-| `ime/server.py`                                                | 舊版 Python 排序服務（Unix socket / TCP），保留供舊前端與相容測試                                           |
 | `ime/settings.py`、`ime/sync.py`                               | 設定（打字紀錄開關）、在多台 Mac 之間同步個人詞頻                                                          |
 | `release/`                                                     | 建置、簽署、公證各平台原生安裝包（見 [release/README.md](../release/README.md)）                            |
 | `evals/typing_eval.py`                                         | 逐鍵打字評測：不同設定在同一批題目上的命中率與延遲                                                         |
@@ -44,7 +43,7 @@ v1.0 的正式輸入法採用**原生單行程 Rust 架構**：核心引擎（`r
 
 ## 開發環境
 
-原生建置需要 Rust 工具鏈（`rustup`）與 CMake；macOS 與 iOS 前端還需要 Xcode。跑 Python 評測與語料工具需要 Python 3。
+原生建置需要 Rust 工具鏈（`rustup`）與 CMake（Ninja 可有可無）；macOS 前端還需要 Xcode 的 Command Line Tools。跑 Python 評測與語料工具需要 Python 3。
 
 ```bash
 # 1. 建置原生 Rust 引擎與測試
@@ -55,10 +54,14 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 tools/fetch_data.sh
 
 # 3. 建置 macOS 原生輸入法（直接內嵌 libzhiyin_core，單行程無 Python）
+tools/build_llama_static.sh macos-metal   # 只需一次：釘選版本的 llama.cpp → build/llama-static/macos-metal/
 ime/macos/build.sh
+build/macos/Zhiyin.app/Contents/MacOS/Zhiyin --status   # 列出找到的資料檔
 ```
 
-接著照 [ime/README.md](../ime/README.md) 安裝輸入法（Linux 原生 IBus / Fcitx5 見 `ime/linux/native/`，Windows 原生 TSF 見 `ime/windows/native/`）。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。執行原生輸入法時，個人詞頻預設存在各平台使用者資料目錄（macOS 為 `~/Library/Application Support/Zhiyin/model.json`，Linux 為 `~/.local/share/zhiyin/model.json`，Windows 為 `%LOCALAPPDATA%\Zhiyin\model.json`），打字紀錄預設關閉。若需改用舊版 Python socket 服務，安裝包與開發版不可同時啟動（兩者會搶同一個 socket）。
+原生輸入法讀的是 `tools/fetch_data.sh` 之後再匯出的二進位格式（`data/lexicon.zylx`、`data/corpora/ptt/char3.zyng`、`data/models/` 裡的 GGUF、`.zyple` 和 `tokenizer.zytok`），匯出指令見 [release/README.md](../release/README.md#exporting-native-runtime-assets)。只想建置輸入法、不跑 Python 評測的話，可以改用 `data-v6` release 的 `zhiyin-data-bundle.tar.gz`，解開到 `data/` 即可，不必跑要好幾個小時的 `tools/fetch_data.sh`。
+
+接著照 [ime/README.md](../ime/README.md) 安裝輸入法（Linux 原生 IBus / Fcitx5 見 `ime/linux/native/`，Windows 原生 TSF 見 `ime/windows/native/`）。個人語料（Python 評測讀 `data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。執行原生輸入法時，個人詞頻預設存在各平台使用者資料目錄（macOS 為 `~/Library/Application Support/Zhiyin/model.json`，Linux 為 `~/.local/share/zhiyin/model.json`，Windows 為 `%LOCALAPPDATA%\Zhiyin\model.json`），打字紀錄預設關閉。macOS 上安裝包（`/Library/Input Methods/`）與開發版不可同時安裝：兩者是同一個 bundle identifier。
 
 ## 排序
 
@@ -74,7 +77,7 @@ McBopomofo 的詞庫會併入從 PTT 文章找出的新詞和現代用法的詞�
 
 README 的 `docs/demo.gif` 和 `docs/demo.mp4` 由 `tools/demo/` 產生。視窗是照 macOS 前端的候選視窗重繪的示意畫面，候選字、頁數和排序時間則是引擎實際排出的結果：
 
-1. `.venv/bin/python tools/demo/trace.py`：照 `SCENES` 逐鍵打字，每打一鍵就排序一次，把第一頁的四個候選、總頁數（和 `ime/server.py` 一樣最多送 400 個候選，所以最多 100 頁）、排序時間，以及 `release/VERSION` 的版本號寫進 `tools/demo/trace.json`。場景有三種寫法：`style` 從目標的讀音推出按鍵（只打首注音、不打聲調等），`zhuyin` 照實際按的順序寫注音（示範打反時用，`meant` 是正確的順序），`raw_keys` 直接寫按鍵，大寫字母代表按著 Shift（中英混打和指令）。引擎不載入個人詞頻、自己的訊息和從訊息學到的英文術語，所以看到的是剛安裝時的排序；途中若有程式要開個人資料的檔案，就停下。影片按 Enter 送出第一個候選，所以打完時目標若不是第一個候選就停下。排序時間依機器而定，現在的檔案是在 Apple Silicon Mac 上用 MLX 跑的。
+1. `.venv/bin/python tools/demo/trace.py`：照 `SCENES` 逐鍵打字，每打一鍵就排序一次，把第一頁的四個候選、總頁數（和輸入法的 `maxCandidates` 一樣最多 400 個候選，所以最多 100 頁）、排序時間，以及 `release/VERSION` 的版本號寫進 `tools/demo/trace.json`。場景有三種寫法：`style` 從目標的讀音推出按鍵（只打首注音、不打聲調等），`zhuyin` 照實際按的順序寫注音（示範打反時用，`meant` 是正確的順序），`raw_keys` 直接寫按鍵，大寫字母代表按著 Shift（中英混打和指令）。引擎不載入個人詞頻、自己的訊息和從訊息學到的英文術語，所以看到的是剛安裝時的排序；途中若有程式要開個人資料的檔案，就停下。影片按 Enter 送出第一個候選，所以打完時目標若不是第一個候選就停下。排序時間依機器而定，現在的檔案是在 Apple Silicon Mac 上用 MLX 跑的。
 2. `uv run --no-project --with playwright python tools/demo/record.py`：用已安裝的 Google Chrome（無頭模式、臨時的設定檔）打開 `tools/demo/demo.html`，依它自己的時間軸一格一格截圖（1920×1080、30 fps），再用 ffmpeg 編成 MP4 和 GIF（960 寬、15 fps）。需要 ffmpeg；Playwright 不是專案的依賴，由 `uv` 臨時裝。
 
 要即時預覽，在 `tools/demo/` 裡執行 `python3 -m http.server`，再用瀏覽器打開 `http://localhost:8000/demo.html`（它會讀同一個資料夾的 `trace.json`；直接打開檔案時，瀏覽器不讓網頁讀本機檔案）。改了 `SCENES` 或改版後，重跑兩步；只改字幕樣式或時間軸，重跑第二步就好。
