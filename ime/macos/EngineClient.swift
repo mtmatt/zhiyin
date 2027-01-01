@@ -810,7 +810,7 @@ final class EngineClient {
         cfg.messages_path = arena.cString(paths.messagesPath)
         cfg.log_path = arena.cString(paths.logPath)
         cfg.v03_dir = arena.cString(paths.v03Dir)
-        cfg.max_prefix_cache = paths.lowMemoryMode ? 128 : 512
+        cfg.max_prefix_cache = paths.lowMemoryMode ? 64 : 512
 
         var created: OpaquePointer?
         let status = withExtendedLifetime(arena) {
@@ -882,7 +882,7 @@ final class EngineClient {
             let backend = Int32(paths.backendMode.rawValue)
             let backendDesc = paths.backendDescription
             let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
-            let maxPrefixCache: Int32 = paths.lowMemoryMode ? 128 : 512
+            let maxPrefixCache: Int32 = paths.lowMemoryMode ? 64 : 512
             let group = loaderGroup
             group.enter()
             loaderQueue.async { [weak self] in

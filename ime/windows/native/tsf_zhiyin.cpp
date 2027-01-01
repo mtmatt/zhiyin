@@ -186,6 +186,9 @@ zhiyin::BridgeConfig resolveWindowsConfig() {
     if (cfg.tokenizer_path.empty() && fileExistsW(dataDir + L"\\models\\tokenizer.json")) {
         cfg.tokenizer_path = wideToUtf8((dataDir + L"\\models\\tokenizer.json").c_str());
     }
+    if (cfg.tokenizer_path.empty() && fileExistsW(dataDir + L"\\models\\tokenizer.zytok")) {
+        cfg.tokenizer_path = wideToUtf8((dataDir + L"\\models\\tokenizer.zytok").c_str());
+    }
     if (dirExistsW(rootDir + L"\\packs")) {
         cfg.builtin_packs_dir = wideToUtf8((rootDir + L"\\packs").c_str());
     }

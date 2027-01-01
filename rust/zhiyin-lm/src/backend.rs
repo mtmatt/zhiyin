@@ -860,7 +860,13 @@ impl LlamaBackend {
                     let mut buf = pool
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(self.n_vocab));
-                    self.read_logprobs_into_f16(i, &mut buf)?;
+                    if let Err(err) = self.read_logprobs_into_f16(i, &mut buf) {
+                        pool.push(buf);
+                        for v in out.into_iter().flatten() {
+                            pool.push(v);
+                        }
+                        return Err(err);
+                    }
                     out.push(Some(buf));
                 } else {
                     out.push(None);
@@ -962,13 +968,24 @@ impl LlamaBackend {
                         );
                     }
                 }
-                self.decode_batch(chunk_len)?;
+                if let Err(err) = self.decode_batch(chunk_len) {
+                    for v in out.into_iter().flatten() {
+                        pool.push(v);
+                    }
+                    return Err(err);
+                }
                 for i in 0..chunk_len {
                     if want_logits[start + i] {
                         let mut buf = pool
                             .pop()
                             .unwrap_or_else(|| Vec::with_capacity(self.n_vocab));
-                        self.read_logprobs_into_f16(i, &mut buf)?;
+                        if let Err(err) = self.read_logprobs_into_f16(i, &mut buf) {
+                            pool.push(buf);
+                            for v in out.into_iter().flatten() {
+                                pool.push(v);
+                            }
+                            return Err(err);
+                        }
                         out.push(Some(buf));
                     } else {
                         out.push(None);
@@ -995,6 +1012,20 @@ impl LlamaBackend {
         if nodes.is_empty() {
             return Ok(Vec::new());
         }
+        // Validate topological order (`parent < i`) and precompute depths up front so
+        // cyclic or out-of-bounds parents always return `Err` instead of looping or panicking.
+        let mut depths = vec![0usize; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            if let Some(p) = node.parent {
+                if p >= i {
+                    return Err(format!(
+                        "tree nodes must be topologically sorted (node {} has parent {})",
+                        i, p
+                    ));
+                }
+                depths[i] = depths[p] + 1;
+            }
+        }
         let limit = self.tree_limit();
         if nodes.len() <= limit {
             let want = vec![true; nodes.len()];
@@ -1005,74 +1036,88 @@ impl LlamaBackend {
         let mut results: Vec<Option<Vec<u16>>> = vec![None; nodes.len()];
         let mut pending: Vec<usize> = (0..nodes.len()).collect();
 
-        while !pending.is_empty() {
-            let mut included = vec![false; nodes.len()];
-            let mut batch_orig: Vec<usize> = Vec::with_capacity(limit);
+        let run = (|| -> Result<(), String> {
+            while !pending.is_empty() {
+                // If any pending node exceeds `limit` in depth, evaluate the DEEPEST pending
+                // chain in a single `eval_chain_f16` pass (O(D) instead of O(D^2)).
+                let deepest = *pending.iter().max_by_key(|&&i| depths[i]).unwrap();
+                if depths[deepest] + 1 > limit {
+                    let mut chain_indices = Vec::with_capacity(depths[deepest] + 1);
+                    let mut cur = Some(deepest);
+                    while let Some(idx) = cur {
+                        chain_indices.push(idx);
+                        cur = nodes[idx].parent;
+                    }
+                    chain_indices.reverse();
+                    let chain_toks: Vec<u32> =
+                        chain_indices.iter().map(|&i| nodes[i].token).collect();
+                    let want: Vec<bool> =
+                        chain_indices.iter().map(|&i| results[i].is_none()).collect();
+                    let lps = self.eval_chain_f16(&chain_toks, base, &want, pool)?;
+                    for (orig_idx, lp_opt) in chain_indices.into_iter().zip(lps.into_iter()) {
+                        if let Some(lp) = lp_opt {
+                            results[orig_idx] = Some(lp);
+                        }
+                    }
+                    pending.retain(|&idx| results[idx].is_none());
+                    continue;
+                }
 
-            let first = pending[0];
-            let mut chain_indices = Vec::new();
-            let mut cur = Some(first);
-            while let Some(idx) = cur {
-                chain_indices.push(idx);
-                cur = nodes[idx].parent;
-            }
-            chain_indices.reverse();
-            if chain_indices.len() > limit {
-                let chain_toks: Vec<u32> = chain_indices.iter().map(|&i| nodes[i].token).collect();
-                let want: Vec<bool> = chain_indices.iter().map(|&i| results[i].is_none()).collect();
-                let lps = self.eval_chain_f16(&chain_toks, base, &want, pool)?;
-                for (orig_idx, lp_opt) in chain_indices.into_iter().zip(lps.into_iter()) {
+                let mut included = vec![false; nodes.len()];
+                let mut batch_orig: Vec<usize> = Vec::with_capacity(limit);
+
+                for &target in &pending {
+                    let mut needed = Vec::new();
+                    let mut cur = Some(target);
+                    while let Some(idx) = cur {
+                        if !included[idx] {
+                            needed.push(idx);
+                        }
+                        cur = nodes[idx].parent;
+                    }
+                    if batch_orig.len() + needed.len() > limit {
+                        if batch_orig.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    needed.reverse();
+                    for idx in needed {
+                        included[idx] = true;
+                        batch_orig.push(idx);
+                    }
+                }
+
+                batch_orig.sort_unstable();
+                let mut orig_to_local = vec![usize::MAX; nodes.len()];
+                let mut sub_nodes = Vec::with_capacity(batch_orig.len());
+                let mut want = Vec::with_capacity(batch_orig.len());
+                for (local_i, &orig_i) in batch_orig.iter().enumerate() {
+                    orig_to_local[orig_i] = local_i;
+                    let local_parent = nodes[orig_i].parent.map(|p| orig_to_local[p]);
+                    sub_nodes.push(TreeNode {
+                        token: nodes[orig_i].token,
+                        parent: local_parent,
+                    });
+                    want.push(results[orig_i].is_none());
+                }
+
+                let lps = self.eval_tree_single_batch_f16(&sub_nodes, base, &want, pool)?;
+                for (orig_i, lp_opt) in batch_orig.into_iter().zip(lps.into_iter()) {
                     if let Some(lp) = lp_opt {
-                        results[orig_idx] = Some(lp);
+                        results[orig_i] = Some(lp);
                     }
                 }
                 pending.retain(|&idx| results[idx].is_none());
-                continue;
             }
+            Ok(())
+        })();
 
-            for &target in &pending {
-                let mut needed = Vec::new();
-                let mut cur = Some(target);
-                while let Some(idx) = cur {
-                    if !included[idx] {
-                        needed.push(idx);
-                    }
-                    cur = nodes[idx].parent;
-                }
-                if batch_orig.len() + needed.len() > limit {
-                    if batch_orig.is_empty() {
-                        break;
-                    }
-                    continue;
-                }
-                needed.reverse();
-                for idx in needed {
-                    included[idx] = true;
-                    batch_orig.push(idx);
-                }
+        if let Err(err) = run {
+            for v in results.into_iter().flatten() {
+                pool.push(v);
             }
-
-            batch_orig.sort_unstable();
-            let mut orig_to_local = vec![usize::MAX; nodes.len()];
-            let mut sub_nodes = Vec::with_capacity(batch_orig.len());
-            let mut want = Vec::with_capacity(batch_orig.len());
-            for (local_i, &orig_i) in batch_orig.iter().enumerate() {
-                orig_to_local[orig_i] = local_i;
-                let local_parent = nodes[orig_i].parent.map(|p| orig_to_local[p]);
-                sub_nodes.push(TreeNode {
-                    token: nodes[orig_i].token,
-                    parent: local_parent,
-                });
-                want.push(results[orig_i].is_none());
-            }
-
-            let lps = self.eval_tree_single_batch_f16(&sub_nodes, base, &want, pool)?;
-            for (orig_i, lp_opt) in batch_orig.into_iter().zip(lps.into_iter()) {
-                if let Some(lp) = lp_opt {
-                    results[orig_i] = Some(lp);
-                }
-            }
-            pending.retain(|&idx| results[idx].is_none());
+            return Err(err);
         }
 
         Ok(results.into_iter().map(|r| r.unwrap()).collect())
@@ -1214,6 +1259,18 @@ impl LmBackend for LlamaBackend {
         if nodes.is_empty() {
             return Ok(Vec::new());
         }
+        let mut depths = vec![0usize; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            if let Some(p) = node.parent {
+                if p >= i {
+                    return Err(format!(
+                        "tree nodes must be topologically sorted (node {} has parent {})",
+                        i, p
+                    ));
+                }
+                depths[i] = depths[p] + 1;
+            }
+        }
         let limit = self.tree_limit();
         if nodes.len() <= limit {
             return self.eval_tree_single_batch(nodes, base);
@@ -1224,28 +1281,29 @@ impl LmBackend for LlamaBackend {
         let mut pending: Vec<usize> = (0..nodes.len()).collect();
 
         while !pending.is_empty() {
-            // Collect nodes + their ancestors into a sub-batch up to `limit`.
-            let mut included = vec![false; nodes.len()];
-            let mut batch_orig: Vec<usize> = Vec::with_capacity(limit);
-
-            let first = pending[0];
-            // Check depth of `first` to see if it requires chain evaluation.
-            let mut chain_indices = Vec::new();
-            let mut cur = Some(first);
-            while let Some(idx) = cur {
-                chain_indices.push(idx);
-                cur = nodes[idx].parent;
-            }
-            chain_indices.reverse();
-            if chain_indices.len() > limit {
+            let deepest = *pending.iter().max_by_key(|&&i| depths[i]).unwrap();
+            if depths[deepest] + 1 > limit {
+                let mut chain_indices = Vec::with_capacity(depths[deepest] + 1);
+                let mut cur = Some(deepest);
+                while let Some(idx) = cur {
+                    chain_indices.push(idx);
+                    cur = nodes[idx].parent;
+                }
+                chain_indices.reverse();
                 let chain_toks: Vec<u32> = chain_indices.iter().map(|&i| nodes[i].token).collect();
                 let lps = self.eval_chain(&chain_toks, base)?;
                 for (orig_idx, lp) in chain_indices.into_iter().zip(lps.into_iter()) {
-                    results[orig_idx] = Some(lp);
+                    if results[orig_idx].is_none() {
+                        results[orig_idx] = Some(lp);
+                    }
                 }
                 pending.retain(|&idx| results[idx].is_none());
                 continue;
             }
+
+            // Collect nodes + their ancestors into a sub-batch up to `limit`.
+            let mut included = vec![false; nodes.len()];
+            let mut batch_orig: Vec<usize> = Vec::with_capacity(limit);
 
             for &target in &pending {
                 let mut needed = Vec::new();

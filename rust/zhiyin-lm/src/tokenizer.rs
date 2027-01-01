@@ -560,7 +560,33 @@ impl BpeTokenizer {
             .read_to_end(&mut magic)
             .map_err(io_error)?;
         if magic == ZYTOK_MAGIC {
-            return Self::from_zytok_mmap(path);
+            let eos = configured_eos(path);
+            let sibling_json = path.with_extension("json");
+            let json_size = fs::metadata(&sibling_json).ok().map(|m| m.len());
+            match Self::from_zytok_mmap(path) {
+                Ok(mut tok) => {
+                    if let Some(expected_size) = json_size {
+                        if tok.source_size() != expected_size {
+                            if let Ok(raw) = fs::read_to_string(&sibling_json) {
+                                if let Ok(fresh) = Self::from_json(&raw, eos.as_deref()) {
+                                    return Ok(fresh);
+                                }
+                            }
+                        }
+                    }
+                    let configured = eos.as_deref().and_then(|e| tok.token_to_id(e));
+                    tok.eos_token_id = configured.or(tok.eos_token_id);
+                    return Ok(tok);
+                }
+                Err(err) => {
+                    if json_size.is_some() {
+                        if let Ok(raw) = fs::read_to_string(&sibling_json) {
+                            return Self::from_json(&raw, eos.as_deref());
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
         let eos = configured_eos(path);
         for sibling in zytok_siblings(path) {

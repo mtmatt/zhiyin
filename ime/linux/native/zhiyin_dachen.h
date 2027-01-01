@@ -500,6 +500,13 @@ ZY_INLINE void zy_linux_resolve_paths(ZyLinuxPaths *out, const char *override_da
             snprintf(probe, sizeof(probe), "%s/models/tokenizer.json", out->data_dir);
             if (zy_file_exists(probe)) {
                 snprintf(out->tokenizer_path, sizeof(out->tokenizer_path), "%s", probe);
+                found_tok = true;
+            }
+        }
+        if (!found_tok) {
+            snprintf(probe, sizeof(probe), "%s/models/tokenizer.zytok", out->data_dir);
+            if (zy_file_exists(probe)) {
+                snprintf(out->tokenizer_path, sizeof(out->tokenizer_path), "%s", probe);
             }
         }
     }

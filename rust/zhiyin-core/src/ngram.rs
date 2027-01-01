@@ -134,10 +134,14 @@ pub struct NgramFusion {
     has_context: bool,
     logps: HashMap<String, f64>,
     right_logps: HashMap<(String, String), f64>,
+    score_memo_limit: usize,
     variant_table: HashMap<char, char>,
 }
 
 impl NgramFusion {
+    const DESKTOP_SCORE_MEMO_LIMIT: usize = 2_048;
+    const LOW_MEMORY_SCORE_MEMO_LIMIT: usize = 256;
+
     pub fn new(parts: NgramParts, lexicon: &dyn TypingLexicon) -> Self {
         let typing = TypingModel::new(lexicon, parts.prior, parts.toned_prior);
         Self {
@@ -149,12 +153,18 @@ impl NgramFusion {
             has_context: false,
             logps: HashMap::new(),
             right_logps: HashMap::new(),
+            score_memo_limit: Self::DESKTOP_SCORE_MEMO_LIMIT,
             variant_table: build_variant_canonical(),
         }
     }
 
     /// Remember less for the typed keys, if `low_memory`.
     pub fn with_low_memory(mut self, low_memory: bool) -> Self {
+        self.score_memo_limit = if low_memory {
+            Self::LOW_MEMORY_SCORE_MEMO_LIMIT
+        } else {
+            Self::DESKTOP_SCORE_MEMO_LIMIT
+        };
         self.typing = self.typing.with_low_memory(low_memory);
         self.lattice = self.lattice.with_low_memory(low_memory);
         self.prefix_lattice = self
@@ -229,6 +239,9 @@ impl NgramFusion {
             return v;
         }
         let v = self.ngram.logp(text, &self.left);
+        if self.logps.len() >= self.score_memo_limit {
+            self.logps.clear();
+        }
         self.logps.insert(text.to_string(), v);
         v
     }
@@ -243,6 +256,9 @@ impl NgramFusion {
         left_word.push_str(&self.left);
         left_word.push_str(word);
         let v = self.ngram.logp(right, &left_word);
+        if self.right_logps.len() >= self.score_memo_limit {
+            self.right_logps.clear();
+        }
         self.right_logps.insert(key, v);
         v
     }
