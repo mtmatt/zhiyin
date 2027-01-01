@@ -174,6 +174,55 @@ impl PrefixCache {
     }
 }
 
+/// The token's text if it is ordinary and only CJK (`U+4E00..=U+9FFF`).
+fn cjk_text(tokenizer: &BpeTokenizer, id: u32) -> Option<&str> {
+    if tokenizer.is_special(id) {
+        return None;
+    }
+    let text = std::str::from_utf8(tokenizer.id_to_bytes(id)?).ok()?;
+    let cjk = |c| ('\u{4E00}'..='\u{9FFF}').contains(&c);
+    (!text.is_empty() && text.chars().all(cjk)).then_some(text)
+}
+
+/// The tokens that exact `BPE_TOKEN_HEALING` sums over (matches
+/// `zhiyin/lm.py::_ensure_cjk_prefix_map`).
+///
+/// Only the ids of the CJK tokens, sorted by their bytes: those that start with a
+/// given text are then one run. The bytes stay in the tokenizer.
+pub struct CjkPrefixIndex {
+    by_text: Vec<u32>,
+}
+
+impl CjkPrefixIndex {
+    pub fn build(tokenizer: &BpeTokenizer) -> Self {
+        let mut by_text: Vec<u32> = (0..tokenizer.vocab_size() as u32)
+            .filter(|&id| cjk_text(tokenizer, id).is_some())
+            .collect();
+        by_text.sort_unstable_by_key(|&id| (tokenizer.id_to_bytes(id), id));
+        by_text.shrink_to_fit();
+        Self { by_text }
+    }
+
+    /// The ids of the CJK tokens that start with `text`, its own included, in
+    /// ascending order. `None` unless `text` is a token and a longer one starts with it.
+    /// `tokenizer` must be the one the index was built from.
+    pub fn ids_with_prefix(&self, tokenizer: &BpeTokenizer, text: &str) -> Option<Vec<u32>> {
+        let prefix = text.as_bytes();
+        let bytes = |id: u32| tokenizer.id_to_bytes(id).unwrap_or_default();
+        let run = &self.by_text[self.by_text.partition_point(|&id| bytes(id) < prefix)..];
+        let run = &run[..run.partition_point(|&id| bytes(id).starts_with(prefix))];
+        // The text itself sorts first. Of several tokens with it, the last counts,
+        // as in Python's dict.
+        let own = run.partition_point(|&id| bytes(id) == prefix);
+        if own == 0 || own == run.len() {
+            return None;
+        }
+        let mut ids = run[own - 1..].to_vec();
+        ids.sort_unstable();
+        Some(ids)
+    }
+}
+
 pub struct NativeContextLM {
     pub tokenizer: BpeTokenizer,
     pub backend: LlamaBackend,
@@ -192,8 +241,7 @@ pub struct NativeContextLM {
     space_tok_ids: Vec<u32>,
 
     // Exact BPE cross-commit token healing state (matches zhiyin/lm.py).
-    cjk_id_to_text: Option<HashMap<u32, String>>,
-    cjk_prefix_map: Option<HashMap<String, Vec<u32>>>,
+    cjk_index: Option<CjkPrefixIndex>,
     last_tok_text: String,
     tail_logz: f64,
     tail_unmerged_shift: f64,
@@ -216,8 +264,7 @@ impl NativeContextLM {
             can_pend_space: false,
             space_logz: 0.0,
             space_tok_ids,
-            cjk_id_to_text: None,
-            cjk_prefix_map: None,
+            cjk_index: None,
             last_tok_text: String::new(),
             tail_logz: 0.0,
             tail_unmerged_shift: 0.0,
@@ -267,8 +314,8 @@ impl NativeContextLM {
                 self.prefix_lp = PrefixCache::default();
                 self.prev_prefix_lp = PrefixCache::default();
                 self.heal_cache = HashMap::new();
-                self.cjk_id_to_text = None;
-                self.cjk_prefix_map = None;
+                self.cjk_index = None;
+                self.tokenizer.trim();
             }
         }
         self.backend.trim(level);
@@ -284,14 +331,6 @@ impl NativeContextLM {
             return;
         };
         self.space_logz = logsumexp_subset(lp0, &self.space_tok_ids).unwrap_or(0.0);
-    }
-
-    fn ensure_cjk_prefix_map(&mut self) {
-        if self.cjk_prefix_map.is_none() {
-            let (id_to_text, prefix_map) = self.tokenizer.build_cjk_prefix_map();
-            self.cjk_id_to_text = Some(id_to_text);
-            self.cjk_prefix_map = Some(prefix_map);
-        }
     }
 
     /// Reset context from UTF-8 text (exact trailing-space healing & EOS sink prepending).
@@ -396,28 +435,23 @@ impl NativeContextLM {
             return false;
         }
         if self.tail_ready_epoch != self.tail_state_epoch {
-            self.ensure_cjk_prefix_map();
             self.tail_ready_epoch = self.tail_state_epoch;
             self.heal_cache.clear();
             self.prev_prefix_lp.clear();
 
             let last_id = self.backend.last_token_id().unwrap();
-            let text_opt = self
-                .cjk_id_to_text
-                .as_ref()
-                .and_then(|m| m.get(&last_id))
-                .cloned();
-            let ids_opt = text_opt
-                .as_ref()
-                .and_then(|t| self.cjk_prefix_map.as_ref().and_then(|pm| pm.get(t)))
-                .cloned();
+            let index = self
+                .cjk_index
+                .get_or_insert_with(|| CjkPrefixIndex::build(&self.tokenizer));
+            let text_opt = cjk_text(&self.tokenizer, last_id);
+            let ids_opt = text_opt.and_then(|t| index.ids_with_prefix(&self.tokenizer, t));
 
             match (text_opt, ids_opt) {
                 (Some(text), Some(ids)) => {
                     let lp_prev = self.backend.prev_last_lp().unwrap();
                     if let Some(&last_lp_val) = lp_prev.get(last_id as usize) {
                         let logz = logsumexp_subset(lp_prev, &ids).unwrap_or(0.0);
-                        self.last_tok_text = text;
+                        self.last_tok_text = text.to_owned();
                         self.tail_logz = logz;
                         self.tail_unmerged_shift = (last_lp_val as f64) - logz;
                     } else {
@@ -829,6 +863,33 @@ impl NativeContextLM {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::tests::sample_json;
+
+    #[test]
+    fn the_prefix_index_finds_what_the_maps_of_python_do() {
+        let words = ["眼睛", "眼光", "眼睛人", "人", "人a", "睛眼人", "中文", "中"];
+        let tokenizer = BpeTokenizer::from_json_str(&sample_json(&words)).unwrap();
+        let index = CjkPrefixIndex::build(&tokenizer);
+
+        let texts: Vec<(u32, &str)> = (0..tokenizer.vocab_size() as u32)
+            .filter_map(|id| cjk_text(&tokenizer, id).map(|text| (id, text)))
+            .collect();
+        for &(_, text) in &texts {
+            let starting: Vec<u32> = texts
+                .iter()
+                .filter(|(_, other)| other.starts_with(text))
+                .map(|&(id, _)| id)
+                .collect();
+            let expected = (starting.len() > 1).then_some(starting);
+            assert_eq!(index.ids_with_prefix(&tokenizer, text), expected, "{text}");
+        }
+        let id = |text: &str| tokenizer.token_to_id(text).unwrap();
+        let mut eye = vec![id("眼"), id("眼睛"), id("眼光"), id("眼睛人")];
+        eye.sort_unstable();
+        assert_eq!(index.ids_with_prefix(&tokenizer, "眼"), Some(eye));
+        assert_eq!(index.ids_with_prefix(&tokenizer, "人"), None, "人a is not CJK");
+        assert_eq!(index.ids_with_prefix(&tokenizer, "文"), None, "not a token");
+    }
 
     #[test]
     fn a_context_too_long_keeps_its_end() {

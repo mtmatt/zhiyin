@@ -278,12 +278,12 @@ pub struct PleHeader {
 }
 
 #[inline]
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+pub(crate) fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline]
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         buf[off],
         buf[off + 1],
