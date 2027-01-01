@@ -28,8 +28,7 @@
 # Usage: release/build_app.sh [VERSION]   (default: release/VERSION)
 # Needs: Xcode swiftc, cargo (Rust), static llama.cpp archives
 #        (tools/build_llama_static.sh macos-metal), and exported native assets
-#        in data/ (release/README.md) or, as tools/stage_ios_data.sh lists
-#        them, in build/native_models/.
+#        in data/ (release/README.md) or build/native_models/.
 #
 # Environment (for a git worktree, whose data/ and build/ are not the main
 # checkout's):

@@ -12,7 +12,6 @@ v1.0 的正式輸入法採用**原生單行程 Rust 架構**：核心引擎（`r
 | `rust/zhiyin-core/include/zhiyin_core.h`                       | 跨平台 C-ABI 標頭檔（單一序列執行緒擁有 `ZyEngine`，離線背景執行緒載入 LM / n-gram 後交接所有權）          |
 | `rust/zhiyin-lm/`                                              | v1.0 原生語言模型引擎（Rust + llama.cpp）：GGUF + `ZYPLE001` Layer-0 PLE 與前綴快取（macOS Metal / CPU）   |
 | `ime/macos/`                                                   | macOS InputMethodKit 前端（Swift），直接連結 `libzhiyin_core`（單行程、無 Python）；安裝見 [ime/README.md](../ime/README.md) |
-| `ime/ios/`                                                     | iOS 鍵盤和主 app（Swift），直接連結 `ZhiyinCore.xcframework`（CPU-only）；建置見 [ime/ios/README.md](../ime/ios/README.md) |
 | `ime/linux/native/`                                            | Linux 原生 IBus（C）與 Fcitx5（C++17）前端，直接連結 `libzhiyin_core.so`（另有舊版 Python 前端在 `ime/linux/ibus/`） |
 | `ime/windows/native/`                                          | Windows 原生 TSF COM DLL（C++17），直接連結 `zhiyin_core.dll`（另有舊版 PIME Python 前端在 `ime/windows/pime/`） |
 | `zhiyin/engine/`                                               | Python 參考引擎（候選產生、排序、學習），供評測與對照驗證；要改什麼見它的 `__init__.py`                     |
@@ -59,7 +58,7 @@ tools/fetch_data.sh
 ime/macos/build.sh
 ```
 
-接著照 [ime/README.md](../ime/README.md) 安裝輸入法（iOS 見 [ime/ios/README.md](../ime/ios/README.md)，Linux 原生 IBus / Fcitx5 見 `ime/linux/native/`，Windows 原生 TSF 見 `ime/windows/native/`）。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。執行原生輸入法時，個人詞頻預設存在各平台使用者資料目錄（macOS 為 `~/Library/Application Support/Zhiyin/model.json`，Linux 為 `~/.local/share/zhiyin/model.json`，Windows 為 `%LOCALAPPDATA%\Zhiyin\model.json`），打字紀錄預設關閉。若需改用舊版 Python socket 服務，安裝包與開發版不可同時啟動（兩者會搶同一個 socket）。
+接著照 [ime/README.md](../ime/README.md) 安裝輸入法（Linux 原生 IBus / Fcitx5 見 `ime/linux/native/`，Windows 原生 TSF 見 `ime/windows/native/`）。個人語料（`data/personal/`）是選用的：沒有時就只用前文和公開詞頻排序，送出的詞會邊用邊學。執行原生輸入法時，個人詞頻預設存在各平台使用者資料目錄（macOS 為 `~/Library/Application Support/Zhiyin/model.json`，Linux 為 `~/.local/share/zhiyin/model.json`，Windows 為 `%LOCALAPPDATA%\Zhiyin\model.json`），打字紀錄預設關閉。若需改用舊版 Python socket 服務，安裝包與開發版不可同時啟動（兩者會搶同一個 socket）。
 
 ## 排序
 

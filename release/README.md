@@ -272,38 +272,18 @@ To uninstall: run `C:\Program Files\Zhiyin\uninstall.bat` (or
 
 ---
 
-## iOS keyboard extension & host app
+## Fast / low-memory desktop build (`Zhiyin-2.1-Tone-30M`, CPU-only)
 
-The iOS keyboard (`ime/ios/`) embeds `rust/zhiyin-core` + CPU-only static
-`llama.cpp` inside the keyboard extension process (`ZhiyinCore.xcframework`)
-with zero Python, no Metal/Accelerate, and `RequestsOpenAccess = false` (no
-Full Access).
-
-### Building and verifying on macOS with Xcode
-
-Install Xcode (with iOS SDKs), Rust (`rustup`), CMake, and XcodeGen
-(`brew install cmake xcodegen`):
+`Zhiyin-2.1-Tone-30M` is retained as a fast, low-memory desktop option
+(~21.5 MiB idle / ~40 MiB typing peak `phys_footprint`, ~200 ms cold-to-LM
+startup, zero Metal shader compilation):
 
 ```bash
-tools/build_ios_xcframework.sh   # build/ios/ZhiyinCore.xcframework (ios-arm64 + ios-arm64-simulator)
-tools/stage_ios_data.sh          # build/ios/ZhiyinData (auto-discovers build/native_models/ or data/)
-DEVELOPMENT_TEAM=XXXXXXXXXX xcodegen generate --spec ime/ios/project.yml
-open ime/ios/Zhiyin.xcodeproj
+# Bundle Tone-30M instead of Motif-0.1B on macOS:
+GGUF_MODEL_NAME=zhiyin-2.1-tone-30m-q8_0.gguf release/build_app.sh
 ```
 
-- `tools/build_ios_xcframework.sh` verifies every slice exports all `zy_*`
-  symbols from `rust/zhiyin-core/include/zhiyin_core.h` and references no
-  Metal, BLAS, or Accelerate symbols.
-- `tools/stage_ios_data.sh` automatically discovers
-  `build/native_models/{lexicon.zylx,char3.zyng,tone-30m-q8_0.gguf,tone-30m.zyple,tone-30m-tokenizer.json}`
-  when present, falls back to `data/`, and honors `ZHIYIN_LEXICON`,
-  `ZHIYIN_NGRAM`, `ZHIYIN_GGUF`, `ZHIYIN_PLE`, and `ZHIYIN_TOKENIZER` overrides.
-- Verify Swift typechecking across both iOS SDKs and the off-queue engine
-  wrapper tests before archiving:
+At runtime, Tone-30M defaults to `ZY_BACKEND_CPU` automatically; users can also
+force low-memory mode (`max_prefix_cache = 64`, `n_ctx = 256`, `max_seq = 17`,
+CPU backend) via `ZHIYIN_LOW_MEMORY=1` or `"low_memory": true` in `config.json`.
 
-```bash
-ime/ios/typecheck.sh
-python3 -m unittest tests/test_ios_keyboard.py -v
-```
-
-See `ime/ios/README.md` for device installation and TestFlight details.

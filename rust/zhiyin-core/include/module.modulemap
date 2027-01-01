@@ -1,5 +1,0 @@
-module ZhiyinCore {
-    header "zhiyin_core.h"
-    link "c++"
-    export *
-}
