@@ -248,7 +248,7 @@ if [ "$SKIP_FCITX5" -eq 0 ]; then
       cmake --install "$FCITX_BUILD"
       BUILT_FCITX5=1
     else
-      echo "warning: cannot configure the Fcitx5 addon (needs libfcitx5core-dev, fcitx5-modules-dev); skipping Fcitx5 build:" >&2
+      echo "warning: cannot configure the Fcitx5 addon (needs libfcitx5core-dev); skipping Fcitx5 build:" >&2
       tail -n 25 "$WORK/fcitx5-configure.log" >&2
     fi
   fi

@@ -31,7 +31,6 @@ find_library(ZHIYIN_CORE_LIBRARY
 
 if(BUILD_FCITX5_ADDON)
     find_package(Fcitx5Core REQUIRED)
-    find_package(Fcitx5Module REQUIRED)
 
     add_library(zhiyin MODULE fcitx5_zhiyin.cpp)
     set_target_properties(zhiyin PROPERTIES
