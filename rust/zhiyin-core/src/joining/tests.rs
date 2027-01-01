@@ -243,3 +243,166 @@ fn the_ngram_has_a_say_in_the_joins() {
     let first = fixture.dag_join("ㄨㄛㄇㄧㄥ", Some(&mut likely_crying));
     assert_eq!(first[0].0, "我鳴");
 }
+
+// ---------------------------------------------------------------- mapped DAG parity
+
+fn assert_dag_index_parity(lexicon: &Lexicon, personal: &PersonalModel, expect_mapped: bool) {
+    let built = WholeSyllableIndex::new(lexicon, personal);
+    let owned = WholeSyllableIndex::new_owned(lexicon, personal);
+    assert_eq!(built.is_mapped(), expect_mapped);
+    assert_eq!(built.longest(), owned.longest(), "longest mismatch");
+    let built_keys = built.all_keys();
+    let owned_keys = owned.all_keys();
+    assert_eq!(built_keys, owned_keys, "key set mismatch");
+    for key in &owned_keys {
+        assert!(built.contains(key), "missing key {key}");
+        let got: Vec<&str> = built.words(key).collect();
+        let expected: Vec<&str> = owned.words(key).collect();
+        assert_eq!(got, expected, "words mismatch for key {key}");
+    }
+}
+
+#[test]
+fn mapped_dag_matches_owned_with_personal_phrases_and_packs() {
+    use crate::lexicon::zylx;
+    use crate::lexicon::{load_lexicon, Lexicon};
+    use crate::personal::PackWords;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("zhiyin_dag_parity_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("mcbopomofo")).unwrap();
+    // Includes:
+    // - exact score ties (earlier/later in file order)
+    // - occ == 0 multi-char words promoted by personal unigram
+    // - non-Traditional word activated by a pack
+    // - polyphones with shared toneless keys
+    // - standalone & joinable single characters
+    fs::write(
+        dir.join("mcbopomofo/BPMFMappings.txt"),
+        "\
+擬好 ㄋㄧˇ ㄏㄠˇ
+你好 ㄋㄧˇ ㄏㄠˇ
+尼好 ㄋㄧˊ ㄏㄠˇ
+您好 ㄋㄧㄣˊ ㄏㄠˇ
+銀行 ㄧㄣˊ ㄏㄤˊ
+行人 ㄒㄧㄥˊ ㄖㄣˊ
+国会 ㄍㄨㄛˊ ㄏㄨㄟˋ
+那個 ㄋㄚˋ ㄍㄜ˙
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mcbopomofo/BPMFBase.txt"),
+        "\
+你 ㄋㄧˇ su3 x big5
+好 ㄏㄠˇ cl3 x big5
+好 ㄏㄠˋ cl4 x big5
+行 ㄏㄤˊ c;6 x big5
+行 ㄒㄧㄥˊ vu/6 x big5
+人 ㄖㄣˊ bp6 x big5
+的 ㄉㄜ˙ 2k7 x big5
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mcbopomofo/phrase.occ"),
+        "\
+你好 100
+尼好 100
+您好 100
+銀行 40
+行人 60
+国会 10
+那個 30
+你 50
+好 70
+行 20
+人 90
+的 100
+",
+    )
+    .unwrap();
+
+    let data = load_lexicon(&dir, None, None).unwrap();
+    let zylx_path = dir.join("lexicon.zylx");
+    fs::write(&zylx_path, zylx::encode(&data).unwrap()).unwrap();
+    let mut lexicon = Lexicon::from_mmap(&zylx_path).unwrap();
+    let mut personal = PersonalModel::in_memory();
+
+    // 1. Clean base: Mapped with 0 overrides.
+    assert_dag_index_parity(&lexicon, &personal, true);
+    assert_eq!(WholeSyllableIndex::new(&lexicon, &personal).override_count(), 0);
+
+    // 2. Personal counts:
+    //    - 擬好 (occ=0, earlier than 你好) + uni=1 => score=100, exact tie with 你好 & 尼好!
+    //    - 銀行 (occ=40) + uni=1 => score=140
+    //    - 你好 (occ=100) + uni=0
+    personal.own.uni.insert("擬好".to_string(), 1);
+    personal.own.uni.insert("銀行".to_string(), 1);
+    personal.own.uni.insert("行人好".to_string(), 3); // learned phrase (3 chars)
+    personal.own.uni.insert("行人好你好".to_string(), 2); // learned phrase (5 chars > MAX_PIECE)
+    personal.re_sum();
+    lexicon.index_learned_phrases(&personal);
+    assert_dag_index_parity(&lexicon, &personal, true);
+
+    // Also test a learned phrase with uni == 0 (still included by WholeSyllableIndex).
+    lexicon.add_phrase("好行人", None);
+    assert_dag_index_parity(&lexicon, &personal, true);
+
+    // Also test tie where later word ties earlier word: 尼好 boosted to 200, 你好 boosted to 200.
+    personal.own.uni.insert("尼好".to_string(), 1);
+    personal.own.uni.insert("你好".to_string(), 1);
+    personal.re_sum();
+    assert_dag_index_parity(&lexicon, &personal, true);
+
+    // 3. Packs:
+    //    - pack-only short word ("港墘")
+    //    - pack-only long word > MAX_PIECE ("超級無敵好", raises longest!)
+    //    - non-Traditional base word ("国会") activated by pack
+    //    - existing base word ("你好") with new reading and higher occ
+    //    - pack-only word with occ=0 (excluded unless uni > 0)
+    let mut pack_words = PackWords::default();
+    let add = |pw: &mut PackWords, w: &str, r: &str, occ: i64| {
+        pw.readings
+            .entry(w.to_string())
+            .or_default()
+            .push(r.split(' ').map(str::to_string).collect());
+        pw.occ.insert(w.to_string(), occ);
+    };
+    add(&mut pack_words, "港墘", "ㄍㄤˇ ㄑㄧㄢˊ", 5);
+    add(
+        &mut pack_words,
+        "超級無敵好",
+        "ㄔㄠˉ ㄐㄧˊ ㄨˊ ㄉㄧˊ ㄏㄠˇ",
+        10,
+    );
+    add(&mut pack_words, "国会", "ㄍㄨㄛˊ ㄏㄨㄟˋ", 3);
+    add(&mut pack_words, "你好", "ㄋㄧㄣˊ ㄏㄠˇ", 500);
+    add(&mut pack_words, "零次詞", "ㄌㄧㄥˊ ㄘˋ ㄘˊ", 0);
+    lexicon.use_packs(&pack_words, &personal);
+    assert_dag_index_parity(&lexicon, &personal, true);
+
+    // 4. Packs turned off again + forgotten phrases dropped.
+    lexicon.use_packs(&PackWords::default(), &personal);
+    personal.own.uni.remove("行人好");
+    personal.re_sum();
+    lexicon.drop_forgotten_phrases(&personal);
+    assert_dag_index_parity(&lexicon, &personal, true);
+
+    // 5. Custom lm_char_share / lm_reading_share falls back cleanly to Owned.
+    let mut custom_tuning = Tuning::default();
+    custom_tuning.lm_char_share = 0.01;
+    let custom_lex = Lexicon::from_mmap(&zylx_path)
+        .unwrap()
+        .with_tuning(&custom_tuning);
+    assert_dag_index_parity(&custom_lex, &personal, false);
+
+    // 6. ZYLX v1 backward compatibility: falls back cleanly to Owned.
+    let v1_path = dir.join("lexicon_v1.zylx");
+    fs::write(&v1_path, zylx::encode_v1(&data).unwrap()).unwrap();
+    let v1_lex = Lexicon::from_mmap(&v1_path).unwrap();
+    assert_dag_index_parity(&v1_lex, &personal, false);
+
+    let _ = fs::remove_dir_all(&dir);
+}

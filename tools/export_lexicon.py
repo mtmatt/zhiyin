@@ -28,10 +28,11 @@ import types
 ROOT = Path(__file__).resolve().parent.parent
 
 MAGIC = b"ZYLX0001"
-VERSION = 1
+VERSION = 2
 HEADER_BYTES = 96
 BLOCK_WORDS = 16
 SYLLABLE_BYTES = 16
+MAX_PIECE = 4
 NEVER_ALONE = -1.0  # no character by itself is read as this syllable
 
 
@@ -116,6 +117,67 @@ def encode(lexicon):
             use_counts.append(count)
     use_chars += [0, len(use_counts)]  # where the last character's end
 
+    # Pre-baked base WholeSyllableIndex for zero-copy mmap DAG joins (version 2).
+    if str(ROOT / "zhiyin") not in sys.path:
+        sys.path.insert(0, str(ROOT / "zhiyin"))
+    from char_ngram import toneless
+    from engine import tuning
+    from engine.lexicon import is_traditional
+
+    standalone = {
+        (ch, syl) for ch, syls in tuning.STANDALONE_READINGS.items() for syl in syls
+    }
+    dag_candidates = []
+    for word, rs in readings.items():
+        if len(word) > MAX_PIECE or not is_traditional(word):
+            continue
+        count = float(occ.get(word, 0))
+        if len(word) > 1 and count <= 0.0:
+            continue
+        dag_candidates.append((count, word, rs))
+    dag_candidates.sort(key=lambda item: -item[0])
+
+    joinable = lexicon.joinable
+    spellings = []
+    for rank, (_, word, rs) in enumerate(dag_candidates):
+        is_single = len(word) == 1
+        for r in rs:
+            if is_single and (word, r[0]) not in joinable and (word, r[0]) not in standalone:
+                continue
+            spellings.append((toneless("".join(r)), rank))
+    spellings.sort()
+
+    dag_keys_parts, dag_keys_ends, dag_keys_bytes = [], [], 0
+    dag_words_parts, dag_words_ends, dag_words_bytes = [], [], 0
+    dag_first_words = []
+    dag_longest = 0
+    last = None
+    for key, rank in spellings:
+        if last == (key, rank):
+            continue
+        if last is None or last[0] != key:
+            if len(key) > dag_longest:
+                dag_longest = len(key)
+            key_bytes = key.encode("utf-8")
+            dag_keys_parts.append(key_bytes)
+            dag_keys_bytes += len(key_bytes)
+            dag_keys_ends.append(dag_keys_bytes)
+            dag_first_words.append(len(dag_words_ends))
+        word_bytes = dag_candidates[rank][1].encode("utf-8")
+        dag_words_parts.append(word_bytes)
+        dag_words_bytes += len(word_bytes)
+        dag_words_ends.append(dag_words_bytes)
+        last = (key, rank)
+    dag_first_words.append(len(dag_words_ends))
+
+    dag_meta = struct.pack(
+        "<ddII",
+        float(tuning.LM_CHAR_SHARE),
+        float(tuning.LM_READING_SHARE),
+        dag_longest,
+        MAX_PIECE,
+    )
+
     sections = [
         pack("d", counts),
         pack("Q", bucket_keys),
@@ -133,6 +195,12 @@ def encode(lexicon):
         pack("H", refs),
         pack("H", use_syllables),
         b"".join(texts),
+        dag_meta,
+        pack("I", dag_keys_ends),
+        pack("I", dag_words_ends),
+        pack("I", dag_first_words),
+        b"".join(dag_keys_parts),
+        b"".join(dag_words_parts),
     ]
     body = b"".join(section.ljust(-(-len(section) // 8) * 8, b"\0") for section in sections)
     header = MAGIC + pack("I", [
@@ -142,6 +210,7 @@ def encode(lexicon):
     ])
     total = math.fsum(count for count in occ.values() if count > 0)
     header += pack("d", [total]) + pack("Q", [HEADER_BYTES + len(body)])
+    header += pack("I", [len(dag_keys_ends), len(dag_words_ends), dag_keys_bytes, dag_words_bytes])
     return header.ljust(HEADER_BYTES, b"\0") + body
 
 

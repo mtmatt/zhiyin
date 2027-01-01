@@ -1,17 +1,19 @@
-//! `ZYLX0001`: the merged base lexicon in one read-only file, looked up in
-//! place. Mapped, its pages are clean and shared, so they do not count towards
-//! an iOS keyboard's memory limit, and opening it reads only the header, the
-//! syllables and the counts of their commonest characters.
+//! `ZYLX0001` (v1 / v2): the merged base lexicon in one read-only file, looked
+//! up in place. Mapped, its pages are clean and shared, so they do not count
+//! towards an iOS keyboard's memory limit, and opening it reads only the header,
+//! the syllables and the counts of their commonest characters.
 //!
 //! Little-endian. A 96-byte header, then the sections below in this order,
 //! each padded to 8 bytes; their sizes follow from the header's counts.
 //! `tools/export_lexicon.py` writes the same bytes as [`encode`].
 //!
 //! ```text
-//! header   magic[8] "ZYLX0001", then u32 each: version (1), count_width
+//! header   magic[8] "ZYLX0001", then u32 each: version (1 or 2), count_width
 //!          (2 or 4), words, ordered, counts, text_bytes, syllable_refs,
 //!          syllables, buckets, entries, use_chars, uses, leads, max_chars;
-//!          f64 total; u64 file_size; 16 zero bytes
+//!          f64 total; u64 file_size;
+//!          v1: 16 zero bytes
+//!          v2: u32 each: dag_keys, dag_words, dag_keys_bytes, dag_words_bytes
 //!
 //! counts         f64 [counts]         the distinct corpus counts, ascending
 //! bucket_keys    u64 [buckets]        hash of a bucket's first symbols, ascending
@@ -33,6 +35,15 @@
 //! syllable_refs  u16 [syllable_refs]  each word's readings end to end
 //! use_syllables  u16 [uses]
 //! text           UTF-8                the words end to end, ascending
+//!
+//! --- version 2 only (pre-baked base WholeSyllableIndex for zero-copy DAG) ---
+//! dag_meta        24 bytes            f64 lm_char_share, f64 lm_reading_share,
+//!                                     u32 longest, u32 max_piece
+//! dag_keys_ends   u32 [dag_keys]      byte ends in dag_keys_text
+//! dag_words_ends  u32 [dag_words]     byte ends in dag_words_text
+//! dag_first_words u32 [dag_keys + 1]  range in dag_words for each key
+//! dag_keys_text   UTF-8 [dag_keys_bytes]   sorted toneless spelling keys
+//! dag_words_text  UTF-8 [dag_words_bytes]  words per key, commonest first
 //! ```
 //!
 //! Words are numbered in the order of their text, so finding one is a binary
@@ -52,12 +63,17 @@ use std::path::Path;
 
 use super::source::LexiconData;
 use crate::cp950::is_traditional;
+use crate::joining::MAX_PIECE;
+use crate::personal::toneless;
+use crate::tuning::{Tuning, STANDALONE_READINGS};
 #[cfg(windows)]
 use crate::win32;
 
 pub const MAGIC: &[u8; 8] = b"ZYLX0001";
-const VERSION: u32 = 1;
+const VERSION_V1: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 96;
+const DAG_META_BYTES: usize = 24;
 const BLOCK_WORDS: usize = 16;
 const SYLLABLE_BYTES: usize = 16;
 const READING_BITS: u32 = 8;
@@ -130,12 +146,20 @@ enum Section {
     SyllableRefs,
     UseSyllables,
     Text,
+    DagMeta,
+    DagKeysEnds,
+    DagWordsEnds,
+    DagFirstWords,
+    DagKeysText,
+    DagWordsText,
 }
 
-const SECTIONS: usize = Section::Text as usize + 1;
+const BASE_SECTIONS: usize = Section::Text as usize + 1;
+const SECTIONS: usize = Section::DagWordsText as usize + 1;
 
 #[derive(Debug, Clone, Default)]
 struct Header {
+    version: u32,
     count_width: u32,
     words: u32,
     ordered: u32,
@@ -150,12 +174,16 @@ struct Header {
     leads: u32,
     max_chars: u32,
     total: f64,
+    dag_keys: u32,
+    dag_words: u32,
+    dag_keys_bytes: u32,
+    dag_words_bytes: u32,
 }
 
 impl Header {
     fn numbers(&self) -> [u32; 14] {
         [
-            VERSION,
+            self.version,
             self.count_width,
             self.words,
             self.ordered,
@@ -179,6 +207,16 @@ impl Header {
         }
         bytes.extend(self.total.to_le_bytes());
         bytes.extend((file_size as u64).to_le_bytes());
+        if self.version >= VERSION {
+            for number in [
+                self.dag_keys,
+                self.dag_words,
+                self.dag_keys_bytes,
+                self.dag_words_bytes,
+            ] {
+                bytes.extend(number.to_le_bytes());
+            }
+        }
         bytes.resize(HEADER_BYTES, 0);
         bytes
     }
@@ -188,10 +226,22 @@ impl Header {
             return Err(format_error("it does not start as a ZYLX0001 file"));
         }
         let number = |index: usize| u32::from_le_bytes(array_at(bytes, 8 + 4 * index));
-        if number(0) != VERSION {
-            return Err(format_error(format!("version {} is unknown", number(0))));
+        let version = number(0);
+        if !matches!(version, VERSION_V1 | VERSION) {
+            return Err(format_error(format!("version {version} is unknown")));
         }
+        let (dag_keys, dag_words, dag_keys_bytes, dag_words_bytes) = if version >= VERSION {
+            (
+                u32::from_le_bytes(array_at(bytes, 80)),
+                u32::from_le_bytes(array_at(bytes, 84)),
+                u32::from_le_bytes(array_at(bytes, 88)),
+                u32::from_le_bytes(array_at(bytes, 92)),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
         let header = Self {
+            version,
             count_width: number(1),
             words: number(2),
             ordered: number(3),
@@ -206,6 +256,10 @@ impl Header {
             leads: number(12),
             max_chars: number(13),
             total: f64::from_le_bytes(array_at(bytes, 64)),
+            dag_keys,
+            dag_words,
+            dag_keys_bytes,
+            dag_words_bytes,
         };
         if !matches!(header.count_width, 2 | 4) {
             return Err(format_error("its count numbers are neither 2 nor 4 bytes"));
@@ -224,6 +278,18 @@ impl Header {
     fn section_sizes(&self) -> [u64; SECTIONS] {
         let [words, syllables, buckets, uses] =
             [self.words, self.syllables, self.buckets, self.uses].map(u64::from);
+        let dag = if self.version >= VERSION {
+            [
+                DAG_META_BYTES as u64,
+                4 * u64::from(self.dag_keys),
+                4 * u64::from(self.dag_words),
+                4 * (u64::from(self.dag_keys) + 1),
+                u64::from(self.dag_keys_bytes),
+                u64::from(self.dag_words_bytes),
+            ]
+        } else {
+            [0; 6]
+        };
         [
             8 * u64::from(self.counts),
             8 * buckets,
@@ -241,6 +307,12 @@ impl Header {
             2 * u64::from(self.syllable_refs),
             2 * uses,
             u64::from(self.text_bytes),
+            dag[0],
+            dag[1],
+            dag[2],
+            dag[3],
+            dag[4],
+            dag[5],
         ]
     }
 
@@ -492,7 +564,8 @@ impl Image {
 
     fn text_bytes(&self, range: Range<usize>) -> &[u8] {
         let start = self.starts[Section::Text as usize];
-        self.bytes[start..].get(range).unwrap_or_default()
+        let end = start + self.header.text_bytes as usize;
+        self.bytes[start..end].get(range).unwrap_or_default()
     }
 
     pub fn text(&self, word: u32) -> &str {
@@ -681,17 +754,137 @@ impl Image {
             })
             .collect()
     }
+
+    // -------------------------------------------------------- pre-baked DAG (v2)
+
+    /// Whether this image carries the pre-baked base `WholeSyllableIndex` (v2).
+    pub fn has_dag(&self) -> bool {
+        self.header.version >= VERSION
+    }
+
+    /// `(max_piece, lm_char_share, lm_reading_share)` used to bake the DAG
+    /// section, or `None` for v1 files.
+    pub fn dag_params(&self) -> Option<(usize, f64, f64)> {
+        if !self.has_dag() {
+            return None;
+        }
+        let lm_char_share = self.f64_at(Section::DagMeta, 0);
+        let lm_reading_share = self.f64_at(Section::DagMeta, 1);
+        let max_piece = self.u32_at(Section::DagMeta, 5) as usize;
+        Some((max_piece, lm_char_share, lm_reading_share))
+    }
+
+    /// Symbols of the longest key in the pre-baked DAG, 0 for v1 files.
+    pub fn dag_longest(&self) -> usize {
+        if !self.has_dag() {
+            return 0;
+        }
+        // Clamp to byte length so damaged bytes can never overflow callers.
+        (self.u32_at(Section::DagMeta, 4) as usize).min(self.header.dag_keys_bytes as usize)
+    }
+
+    pub fn dag_keys_len(&self) -> usize {
+        self.header.dag_keys as usize
+    }
+
+    fn dag_slice(&self, text_section: Section, text_bytes: u32, ends: Section, index: usize) -> &str {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |prev| self.u32_at(ends, prev) as usize);
+        let end = self.u32_at(ends, index) as usize;
+        let base = self.starts[text_section as usize];
+        let limit = base + text_bytes as usize;
+        self.bytes[base..limit]
+            .get(start..end)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn dag_key(&self, index: usize) -> &str {
+        if index >= self.header.dag_keys as usize {
+            return "";
+        }
+        self.dag_slice(
+            Section::DagKeysText,
+            self.header.dag_keys_bytes,
+            Section::DagKeysEnds,
+            index,
+        )
+    }
+
+    pub fn dag_find(&self, key: &str) -> Option<usize> {
+        if !self.has_dag() {
+            return None;
+        }
+        let (mut low, mut high) = (0, self.header.dag_keys as usize);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.dag_key(middle).cmp(key) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Some(middle),
+            }
+        }
+        None
+    }
+
+    pub fn dag_word(&self, index: usize) -> &str {
+        if index >= self.header.dag_words as usize {
+            return "";
+        }
+        self.dag_slice(
+            Section::DagWordsText,
+            self.header.dag_words_bytes,
+            Section::DagWordsEnds,
+            index,
+        )
+    }
+
+    pub fn dag_words_range(&self, key_index: usize) -> Range<usize> {
+        if !self.has_dag() || key_index >= self.header.dag_keys as usize {
+            return 0..0;
+        }
+        let total = self.header.dag_words as usize;
+        let start = self.u32_at(Section::DagFirstWords, key_index) as usize;
+        let end = (self.u32_at(Section::DagFirstWords, key_index + 1) as usize).min(total);
+        if start <= end {
+            start..end
+        } else {
+            0..0
+        }
+    }
+
+    pub fn dag_words(&self, key: &str) -> impl Iterator<Item = &str> + '_ {
+        let range = self
+            .dag_find(key)
+            .map_or(0..0, |place| self.dag_words_range(place));
+        range.map(|place| self.dag_word(place))
+    }
 }
 
 // ---------------------------------------------------------------- writing
 
-/// The lexicon as a `ZYLX0001` file, all that `Lexicon._index_words` and
-/// `_judge_characters` find out included.
+/// The lexicon as a `ZYLX0001` v2 file, including the pre-baked base
+/// `WholeSyllableIndex` for zero-copy DAG joins.
 pub fn encode(lexicon: &LexiconData) -> Result<Vec<u8>, LexiconError> {
+    encode_with_version(lexicon, VERSION)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_v1(lexicon: &LexiconData) -> Result<Vec<u8>, LexiconError> {
+    encode_with_version(lexicon, VERSION_V1)
+}
+
+fn encode_with_version(lexicon: &LexiconData, version: u32) -> Result<Vec<u8>, LexiconError> {
     let numbering = Numbering::new(lexicon)?;
     let words = encode_words(lexicon, &numbering)?;
     let index = encode_index(lexicon, &numbering)?;
     let characters = encode_characters(lexicon, &numbering);
+    let dag = if version >= VERSION {
+        Some(encode_dag(lexicon, &numbering, &characters)?)
+    } else {
+        None
+    };
     let order: Vec<u32> = lexicon
         .readings
         .iter()
@@ -699,7 +892,17 @@ pub fn encode(lexicon: &LexiconData) -> Result<Vec<u8>, LexiconError> {
         .collect();
     let positive_counts = lexicon.occ.iter().map(|(_, &count)| count.max(0.0));
 
+    let (dag_keys, dag_words, dag_keys_bytes, dag_words_bytes) = match &dag {
+        Some(dag) => (
+            dag.keys_ends.len() as u32,
+            dag.words_ends.len() as u32,
+            file_number(dag.keys_text.len(), "the DAG keys' text")?,
+            file_number(dag.words_text.len(), "the DAG words' text")?,
+        ),
+        None => (0, 0, 0, 0),
+    };
     let header = Header {
+        version,
         count_width: numbering.count_width(),
         words: numbering.words_ascending.len() as u32,
         ordered: order.len() as u32,
@@ -714,7 +917,30 @@ pub fn encode(lexicon: &LexiconData) -> Result<Vec<u8>, LexiconError> {
         leads: (index.leads.len() / 2) as u32,
         max_chars: index.max_chars as u32,
         total: exact_sum(positive_counts),
+        dag_keys,
+        dag_words,
+        dag_keys_bytes,
+        dag_words_bytes,
     };
+    let (dag_meta, dag_keys_ends, dag_words_ends, dag_first_words, dag_keys_text, dag_words_text) =
+        match dag {
+            Some(dag) => (
+                dag.meta,
+                le_bytes(&dag.keys_ends, |n| n.to_le_bytes()),
+                le_bytes(&dag.words_ends, |n| n.to_le_bytes()),
+                le_bytes(&dag.first_words, |n| n.to_le_bytes()),
+                dag.keys_text,
+                dag.words_text,
+            ),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
     let sections: [Vec<u8>; SECTIONS] = [
         le_bytes(&numbering.counts, |n| n.to_le_bytes()),
         le_bytes(&index.bucket_keys, |n| n.to_le_bytes()),
@@ -732,14 +958,29 @@ pub fn encode(lexicon: &LexiconData) -> Result<Vec<u8>, LexiconError> {
         le_bytes(&words.syllable_refs, |n| n.to_le_bytes()),
         le_bytes(&characters.use_syllables, |n| n.to_le_bytes()),
         words.text,
+        dag_meta,
+        dag_keys_ends,
+        dag_words_ends,
+        dag_first_words,
+        dag_keys_text,
+        dag_words_text,
     ];
 
     let starts = header.section_starts();
-    let file_size = starts[SECTIONS] as usize;
+    let active_sections = if version >= VERSION {
+        SECTIONS
+    } else {
+        BASE_SECTIONS
+    };
+    let file_size = starts[active_sections] as usize;
     let mut file = header.encode(file_size);
     file.reserve_exact(file_size - file.len());
     let expected_sizes = header.section_sizes();
-    for ((section, size), end) in sections.iter().zip(expected_sizes).zip(&starts[1..]) {
+    for ((section, size), end) in sections[..active_sections]
+        .iter()
+        .zip(expected_sizes)
+        .zip(&starts[1..=active_sections])
+    {
         debug_assert_eq!(section.len() as u64, size, "a section is out of its place");
         file.extend(section);
         file.resize(*end as usize, 0);
@@ -1019,6 +1260,154 @@ fn encode_characters(lexicon: &LexiconData, numbering: &Numbering) -> CharacterS
     sections.use_chars.push(0);
     sections.use_chars.push(sections.use_counts.len() as u32);
     sections
+}
+
+struct DagSections {
+    meta: Vec<u8>,
+    keys_ends: Vec<u32>,
+    words_ends: Vec<u32>,
+    first_words: Vec<u32>,
+    keys_text: Vec<u8>,
+    words_text: Vec<u8>,
+}
+
+/// Pre-bake the base lexicon's `WholeSyllableIndex` (no packs, no learned
+/// phrases, no personal counts) with default `lm_char_share` /
+/// `lm_reading_share` so `LmJoiner` maps it in O(1) with 0 dirty heap.
+fn encode_dag(
+    lexicon: &LexiconData,
+    numbering: &Numbering,
+    characters: &CharacterSections,
+) -> Result<DagSections, LexiconError> {
+    let default_tuning = Tuning::default();
+    let lm_char_share = default_tuning.lm_char_share;
+    let lm_reading_share = default_tuning.lm_reading_share;
+    let use_char_count = characters.use_chars.len() / 2 - 1;
+
+    let reading_in_use = |character: char, syllable_num: u16| -> bool {
+        let (mut low, mut high) = (0, use_char_count);
+        while low < high {
+            let middle = (low + high) / 2;
+            if characters.use_chars[2 * middle] < character as u32 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low == use_char_count || characters.use_chars[2 * low] != character as u32 {
+            return true;
+        }
+        let start = characters.use_chars[2 * low + 1] as usize;
+        let end = characters.use_chars[2 * low + 3] as usize;
+        let in_words: f64 = characters.use_counts[start..end].iter().copied().sum();
+        if in_words == 0.0 {
+            return true;
+        }
+        let used = (start..end)
+            .find(|&at| characters.use_syllables[at] == syllable_num)
+            .map_or(0.0, |at| characters.use_counts[at]);
+        used >= lm_reading_share * in_words
+    };
+
+    let is_joined_as = |word: &str, character: char, syllable: &str| -> bool {
+        let syllable_num = numbering.syllables[syllable];
+        let commonest = characters.commonest[usize::from(syllable_num)];
+        let threshold = lm_char_share * commonest.max(0.0);
+        let joinable = threshold > 0.0
+            && count_of(lexicon, word) >= threshold
+            && reading_in_use(character, syllable_num);
+        if joinable {
+            return true;
+        }
+        STANDALONE_READINGS
+            .iter()
+            .find(|(ch, _)| *ch == word)
+            .is_some_and(|(_, syllables)| syllables.contains(&syllable))
+    };
+
+    let mut words: Vec<(f64, &str, &[Vec<String>])> = Vec::new();
+    for (word, readings) in lexicon.readings.iter() {
+        if word.chars().nth(MAX_PIECE).is_some() || !is_traditional(word) {
+            continue;
+        }
+        let count = count_of(lexicon, word);
+        let is_single = word.chars().nth(1).is_none();
+        if !is_single && count <= 0.0 {
+            continue;
+        }
+        words.push((count, word, readings));
+    }
+    words.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut spellings_text = String::new();
+    let mut spellings_ends: Vec<u32> = Vec::new();
+    let mut spelled_words: Vec<u32> = Vec::new();
+    for (rank, &(_, word, readings)) in (0u32..).zip(&words) {
+        let mut chars = word.chars();
+        let single_char = chars.next().filter(|_| chars.next().is_none());
+        for reading in readings {
+            if let Some(ch) = single_char {
+                if !is_joined_as(word, ch, &reading[0]) {
+                    continue;
+                }
+            }
+            let joined: String = reading.iter().map(String::as_str).collect();
+            spellings_text.push_str(&toneless(&joined));
+            spellings_ends.push(file_number(spellings_text.len(), "the DAG spellings")?);
+            spelled_words.push(rank);
+        }
+    }
+
+    let spelling_at = |place: usize| -> &str {
+        let start = place
+            .checked_sub(1)
+            .map_or(0, |last| spellings_ends[last] as usize);
+        &spellings_text[start..spellings_ends[place] as usize]
+    };
+    let mut order: Vec<u32> = (0..spelled_words.len() as u32).collect();
+    order.sort_unstable_by_key(|&place| (spelling_at(place as usize), place));
+
+    let mut keys_text = Vec::new();
+    let mut keys_ends = Vec::new();
+    let mut words_text = Vec::new();
+    let mut words_ends = Vec::new();
+    let mut first_words = Vec::new();
+    let mut longest: u32 = 0;
+
+    let mut last: Option<(&str, u32)> = None;
+    for place in order {
+        let key = spelling_at(place as usize);
+        let word_rank = spelled_words[place as usize];
+        if last == Some((key, word_rank)) {
+            continue;
+        }
+        if last.is_none_or(|(last_key, _)| last_key != key) {
+            longest = longest.max(key.chars().count() as u32);
+            keys_text.extend_from_slice(key.as_bytes());
+            keys_ends.push(file_number(keys_text.len(), "the DAG keys")?);
+            first_words.push(file_number(words_ends.len(), "the DAG words")?);
+        }
+        let word_str = words[word_rank as usize].1;
+        words_text.extend_from_slice(word_str.as_bytes());
+        words_ends.push(file_number(words_text.len(), "the DAG words' text")?);
+        last = Some((key, word_rank));
+    }
+    first_words.push(file_number(words_ends.len(), "the DAG words")?);
+
+    let mut meta = Vec::with_capacity(DAG_META_BYTES);
+    meta.extend(lm_char_share.to_le_bytes());
+    meta.extend(lm_reading_share.to_le_bytes());
+    meta.extend(longest.to_le_bytes());
+    meta.extend((MAX_PIECE as u32).to_le_bytes());
+
+    Ok(DagSections {
+        meta,
+        keys_ends,
+        words_ends,
+        first_words,
+        keys_text,
+        words_text,
+    })
 }
 
 /// The correctly rounded sum (Python's `math.fsum`), so that it does not

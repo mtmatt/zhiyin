@@ -1018,7 +1018,7 @@ impl<'t> Spans<'t> {
             if !reached[start] {
                 continue;
             }
-            for stop in start + 1..=end.min(start + index.longest()) {
+            for stop in start + 1..=end.min(start.saturating_add(index.longest())) {
                 if index.contains(&typed[offsets[start]..offsets[stop]]) {
                     reached[stop] = true;
                     starts_by_end[stop].push(start);

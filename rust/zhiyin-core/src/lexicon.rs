@@ -111,6 +111,18 @@ enum Known {
     Base(u32),
 }
 
+/// Which source table supplies a word to `WholeSyllableIndex` (matching the
+/// exact iteration order of `Lexicon::words` followed by `Lexicon::phrases`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WordOrigin {
+    /// A base lexicon word in `image.words_in_order()` (by image word ID).
+    Base(u32),
+    /// A word known only from packs/custom words (by index in `extras`).
+    PackOnly(usize),
+    /// A learned phrase (by index in `extras`).
+    Phrase(usize),
+}
+
 /// The packs' readings and phrases' by first symbols, after the base lexicon's:
 /// (place in `extras`, reading number).
 type ExtraIndex = HashMap<Vec<u8>, Vec<(usize, usize)>>;
@@ -282,7 +294,7 @@ impl LentReadings {
 /// A new one knows no learned phrase: call `index_learned_phrases` with the
 /// personal counts first, and `counts_changed` whenever they change after that.
 pub struct Lexicon {
-    image: Image,
+    image: Arc<Image>,
     tuning: Tuning,
     log_total: f64,
     syllable_table: Syllables,
@@ -353,7 +365,7 @@ impl Lexicon {
             syllable_subseqs: build_valid_groups(syllables.iter().map(String::as_str)),
             syllables,
             syllable_table,
-            image,
+            image: Arc::new(image),
             tuning: Tuning::default(),
             extras: Vec::new(),
             extra_index: HashMap::new(),
@@ -736,6 +748,41 @@ impl Lexicon {
     /// Traditional characters, and all of the packs' (which check their own).
     pub fn is_offered(&self, word: &str) -> bool {
         self.pack_words.contains_key(word) || is_traditional(word)
+    }
+
+    pub(crate) fn image(&self) -> &Arc<Image> {
+        &self.image
+    }
+
+    pub(crate) fn tuning(&self) -> &Tuning {
+        &self.tuning
+    }
+
+    pub(crate) fn has_pack_words(&self) -> bool {
+        !self.pack_words.is_empty()
+    }
+
+    pub(crate) fn has_phrases(&self) -> bool {
+        !self.phrases.is_empty()
+    }
+
+    pub(crate) fn pack_word_names(&self) -> impl Iterator<Item = &str> {
+        self.pack_words.keys().map(String::as_str)
+    }
+
+    /// Which source list (`words_in_order`, pack-only extras, or phrases) holds
+    /// `word`, for exact `WholeSyllableIndex` overlay parity.
+    pub(crate) fn word_origin(&self, word: &str) -> Option<WordOrigin> {
+        if let Some(id) = self.image.find(word).filter(|&id| self.image.has_readings(id)) {
+            return Some(WordOrigin::Base(id));
+        }
+        if let Some(&place) = self.pack_words.get(word) {
+            return Some(WordOrigin::PackOnly(place));
+        }
+        if let Some(&place) = self.phrases.get(word) {
+            return Some(WordOrigin::Phrase(place));
+        }
+        None
     }
 
     /// Whether a word only the packs know, of as many characters, may match the

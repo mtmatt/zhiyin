@@ -247,7 +247,29 @@ fn damaged_contents_never_panic() {
         lexicon.is_joinable("行", "ㄏㄤˊ");
         lexicon.leads('ㄋ');
         lexicon.words().for_each(drop);
+        let image = lexicon.image();
+        let _ = image.dag_longest();
+        let _ = image.dag_find("ㄋㄧㄏㄠ");
+        image.dag_words("ㄋㄧㄏㄠ").for_each(drop);
     }
+}
+
+#[test]
+fn v1_file_is_still_readable_without_dag() {
+    let data = data();
+    let v1_bytes = zylx::encode_v1(&data).unwrap();
+    let folder = TempFolder::new();
+    let path = folder.0.join("lexicon_v1.zylex");
+    fs::write(&path, &v1_bytes).unwrap();
+    let lexicon = Lexicon::from_mmap(&path).unwrap();
+
+    assert!(!lexicon.image().has_dag());
+    assert_eq!(lexicon.image().dag_params(), None);
+    assert_eq!(lexicon.image().dag_longest(), 0);
+    assert_eq!(lexicon.image().dag_find("ㄋㄧㄏㄠ"), None);
+    assert_eq!(lexicon.image().dag_words("ㄋㄧㄏㄠ").count(), 0);
+    assert_eq!(matched(&lexicon, &personal(&[]), &["ㄋ", "ㄏ"]), ["你好", "您好"]);
+    assert_eq!(lexicon.occ("你好"), 100.0);
 }
 
 #[test]
