@@ -13,7 +13,7 @@ for p in (os.path.join(REPO, "zhiyin"), os.path.join(REPO, "tests")):
         sys.path.insert(0, p)
 
 import engine as eg  # noqa: E402
-from test_cross_platform import write_synthetic_data  # noqa: E402
+from synthetic_data import write_synthetic_data  # noqa: E402
 
 
 class TestEnglishPhrases(unittest.TestCase):
