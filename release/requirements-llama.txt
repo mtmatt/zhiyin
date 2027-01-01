@@ -1,6 +1,0 @@
-# Runtime Python packages for Linux and Windows standalone bundles
-# (release/build_linux.sh, release/build_windows.ps1, and CI).
-# Uses llama.cpp (CPU) instead of MLX; llama-cpp-python==0.3.38 provides
-# kv_unified required by zhiyin/llama_lm.py.
-llama-cpp-python==0.3.38
-numpy>=2.0,<3

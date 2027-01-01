@@ -1,5 +1,5 @@
 """Unit & integration tests for space-delimited mixed Chinese-English input
-(zhiyin/engine/mixed.py, candidates.py, ngram.py, ranking.py, ime/server.py)."""
+(zhiyin/engine/mixed.py, candidates.py, ngram.py, ranking.py)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from engine.mixed import (  # noqa: E402
     raw_keys_to_zhuyin,
 )
 from engine.zhuyin import DACHEN  # noqa: E402
-from server import Service  # noqa: E402
 
 
 def _keys_to_symbols(raw: str) -> list[str]:
@@ -155,21 +154,6 @@ class TestMixedEngineNoLM(unittest.TestCase):
         segs2 = parse_mixed_segments("20g clone dksgcuvmul", self.eng)
         self.assertIsNotNone(segs2)
         self.assertEqual([(s["kind"], s["raw"]) for s in segs2], [("zh", "20g"), ("en", "clone"), ("zh", "dksgcuvmul")])
-
-    def test_server_ipc_rank_accepts_raw_keys(self):
-        svc = Service(self.eng, log_path=None, precompute=False)
-        try:
-            raw = "ji3m/4 PyTorch vmp4xu04"
-            reply = svc.handle({
-                "op": "rank",
-                "symbols": "".join(_keys_to_symbols(raw)),
-                "raw_keys": raw,
-                "context": "",
-            })
-            self.assertTrue(reply["ok"])
-            self.assertTrue(any("PyTorch" in c for c in reply["candidates"]), reply["candidates"][:5])
-        finally:
-            svc.stop_background()
 
 
 class TestMixedWithRealLM(unittest.TestCase):

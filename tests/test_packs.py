@@ -31,7 +31,44 @@ from engine import config, packs, paths  # noqa: E402
 from engine.english import _lexicon_syllable_tables  # noqa: E402
 from engine.lexicon import Lexicon  # noqa: E402
 import platforms  # noqa: E402
-from test_cross_platform import write_synthetic_data  # noqa: E402
+def write_synthetic_data(data_dir):
+    """Write a minimal McBopomofo lexicon so engine.Engine runs offline."""
+    mc = os.path.join(data_dir, "mcbopomofo")
+    os.makedirs(mc, exist_ok=True)
+    with open(os.path.join(mc, "BPMFBase.txt"), "w", encoding="utf-8") as f:
+        f.write(
+            "我 ㄨㄛˇ wo3 ji3 big5\n"
+            "不 ㄅㄨˋ bu4 1j4 big5\n"
+            "知 ㄓ zhi 5 big5\n"
+            "道 ㄉㄠˋ dao4 2l4 big5\n"
+            "你 ㄋㄧˇ ni3 su3 big5\n"
+            "好 ㄏㄠˇ hao3 cl3 big5\n"
+            "嗎 ㄇㄚ˙ ma5 a87 big5\n"
+            "的 ㄉㄜ˙ de5 2k7 big5\n"
+            "是 ㄕˋ shi4 g4 big5\n"
+        )
+    with open(os.path.join(mc, "BPMFMappings.txt"), "w", encoding="utf-8") as f:
+        f.write(
+            "我不知道 ㄨㄛˇ ㄅㄨˋ ㄓ ㄉㄠˋ\n"
+            "我不到 ㄨㄛˇ ㄅㄨˋ ㄉㄠˋ\n"
+            "你好 ㄋㄧˇ ㄏㄠˇ\n"
+            "你好嗎 ㄋㄧˇ ㄏㄠˇ ㄇㄚ˙\n"
+            "知道 ㄓ ㄉㄠˋ\n"
+            "不是 ㄅㄨˋ ㄕˋ\n"
+        )
+    with open(os.path.join(mc, "phrase.occ"), "w", encoding="utf-8") as f:
+        f.write(
+            "我不知道 5000\n"
+            "我不到 100\n"
+            "你好 8000\n"
+            "你好嗎 1200\n"
+            "知道 4000\n"
+            "不是 3000\n"
+            "你 6000\n"
+            "我 9000\n"
+            "好 5000\n"
+            "是 7000\n"
+        )
 
 SHIPPED = ("acg", "medical", "taiwan_local")
 HAS_LEXICON = os.path.isfile(os.path.join(paths.DATA, "mcbopomofo", "BPMFBase.txt"))
@@ -167,36 +204,9 @@ class DaemonHome(TemporaryHome):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def start_daemon(self):
-        self.support.mkdir(parents=True, exist_ok=True)
-        self.socket = str(self.support / "engine.sock")
-        log = open(self.home / "daemon.log", "w+", encoding="utf-8")
-        self.addCleanup(log.close)
-        daemon = subprocess.Popen(
-            [sys.executable, "ime/server.py", "--no-lm", "--no-log", "--personal", str(self.home / "personal.json")],
-            cwd=REPO, env=self.env, stdout=log, stderr=log,
-        )
-        self.addCleanup(daemon.wait)
-        self.addCleanup(daemon.terminate)
-        for _ in range(150):
-            with contextlib.suppress(OSError, ValueError):
-                if self.ask(op="ping")["ok"]:
-                    return
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                daemon.wait(0.1)
-                break
-        log.seek(0)
-        self.fail(f"the daemon did not start:\n{log.read()}")
-
-    def ask(self, **request):
-        return platforms.request(request, timeout=10, path=self.socket)
-
-    def rank(self, keys):
-        return self.ask(op="rank", symbols=keys, context=None)["candidates"]
-
 
 class TestDaemonAndSettings(DaemonHome):
-    """A daemon without the LM, on a tiny lexicon, and ime/settings.py."""
+    """CLI settings for domain packs (native daemon tests live in Rust `engine::tests`)."""
 
     WORD, KEYS = "稻你好", "ㄉㄠㄋㄧㄏㄠ"  # of write_pack's; in syllables the tiny lexicon has
 
@@ -210,56 +220,6 @@ class TestDaemonAndSettings(DaemonHome):
     def enabled(self):
         """The settings file's choice."""
         return json.loads((self.support / "config.json").read_text(encoding="utf-8"))["enabled_packs"]
-
-    def test_the_daemon_turns_packs_on_and_off_at_once(self):
-        self.packs("import", str(self.source))
-        self.start_daemon()
-        keys = [self.KEYS, "ㄓㄋㄧ", "ㄓㄋ", "ㄨㄅㄓㄉ", "ㄋㄧㄏㄠ"]
-        before = [self.rank(k) for k in keys]
-        self.assertNotIn(self.WORD, before[0])
-
-        listed = {p["id"]: p for p in self.ask(op="list_packs")["packs"]}
-        self.assertEqual(set(listed), {*SHIPPED, "demo"})
-        self.assertFalse(any(p["enabled"] for p in listed.values()))
-        self.assertEqual(listed["demo"], {
-            "id": "demo", "name": "示範", "description": "測試用", "version": "1", "count": 2,
-            "builtin": False, "enabled": False,
-        })
-
-        reply = self.ask(op="set_packs", enabled=["demo"])
-        self.assertEqual([p["id"] for p in reply["packs"] if p["enabled"]], ["demo"])
-        self.assertIn(self.WORD, self.rank(self.KEYS))
-        self.assertIn("知你", self.rank("ㄓㄋ"))
-        self.assertEqual(self.enabled(), ["demo"])
-
-        for wrong in (["demo", "absent"], "demo", [1], None):
-            with self.subTest(enabled=wrong):
-                self.assertFalse(self.ask(op="set_packs", enabled=wrong)["ok"])
-        self.assertEqual(self.enabled(), ["demo"])
-        self.assertIn(self.WORD, self.rank(self.KEYS))
-
-        self.assertTrue(self.ask(op="set_packs", enabled=[])["ok"])
-        self.assertEqual([self.rank(k) for k in keys], before)
-        self.assertEqual(self.enabled(), [])
-
-    def test_the_cli_reaches_a_running_daemon(self):
-        self.start_daemon()
-        self.assertIn("[off] acg", self.packs("list"))
-        self.assertIn("turn it on", self.packs("import", str(self.source)))
-        self.assertNotIn(self.WORD, self.rank(self.KEYS))
-        self.assertIn("uses the change now", self.packs("enable", "demo"))
-        self.assertIn(self.WORD, self.rank(self.KEYS))
-        self.assertIn("[on ] demo", self.packs("list"))
-        self.packs("disable", "demo")
-        self.assertNotIn(self.WORD, self.rank(self.KEYS))
-
-        self.packs("enable", "demo")
-        (self.source / packs.WORDS).write_text("知你 ㄓ ㄋㄧˇ\n", encoding="utf-8")
-        self.packs("import", str(self.source))  # a new version of a pack in use
-        self.assertNotIn(self.WORD, self.rank(self.KEYS))
-        self.packs("remove", "demo")
-        self.assertNotIn("demo", self.packs("list"))
-        self.assertEqual(self.enabled(), [])
 
     def test_the_cli_without_a_daemon(self):
         self.assertIn("not running", self.packs("enable", "medical"))
