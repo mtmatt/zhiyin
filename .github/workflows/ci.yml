@@ -41,7 +41,7 @@ jobs:
 
       - name: Rust tests
         working-directory: rust
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Cache the runtime data
         id: data-cache
@@ -124,7 +124,7 @@ jobs:
 
       - name: Rust tests
         working-directory: rust
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Python tests
         run: python -m unittest discover -v -s tests
@@ -177,4 +177,4 @@ jobs:
 
       - name: Rust tests
         working-directory: rust
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
