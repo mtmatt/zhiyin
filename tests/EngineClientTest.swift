@@ -161,6 +161,26 @@ precondition(resolvedGGUF() == nil, "a model without a PLE sidecar was chosen: \
 precondition(FileManager.default.createFile(atPath: "\(modelsDir)/tuned.zyple", contents: nil))
 precondition(resolvedGGUF() == "\(modelsDir)/tuned-q8_0.gguf", "unexpected model: \(String(describing: resolvedGGUF()))")
 
+// Tokenizer resolution prefers .zytok over .json, with model-specific sidecars before shared.
+func resolvedTok(env: [String: String] = [:]) -> String? {
+    var fullEnv = env
+    fullEnv["ZHIYIN_DATA"] = tildeData
+    return NativeEnginePaths.resolve(environment: fullEnv, homeDirectory: fakeHome).tokenizerPath
+}
+precondition(resolvedTok() == nil, "unexpected tokenizer when absent: \(String(describing: resolvedTok()))")
+precondition(FileManager.default.createFile(atPath: "\(modelsDir)/tokenizer.json", contents: nil))
+precondition(resolvedTok() == "\(modelsDir)/tokenizer.json", "expected shared tokenizer.json fallback")
+precondition(FileManager.default.createFile(atPath: "\(modelsDir)/tokenizer.zytok", contents: nil))
+precondition(resolvedTok() == "\(modelsDir)/tokenizer.zytok", "expected shared tokenizer.zytok over .json")
+precondition(FileManager.default.createFile(atPath: "\(modelsDir)/tuned.tokenizer.json", contents: nil))
+precondition(resolvedTok() == "\(modelsDir)/tuned.tokenizer.json", "expected model-specific .json over shared .zytok")
+precondition(FileManager.default.createFile(atPath: "\(modelsDir)/tuned.zytok", contents: nil))
+precondition(resolvedTok() == "\(modelsDir)/tuned.zytok", "expected model-specific .zytok over .json")
+precondition(
+    resolvedTok(env: ["ZHIYIN_TOKENIZER": "\(modelsDir)/tokenizer.json"]) == "\(modelsDir)/tokenizer.json",
+    "ZHIYIN_TOKENIZER override must take precedence"
+)
+
 // MARK: - 4. Real C-ABI in-process lifecycle tests (C5, H2, H3, H7, M1)
 
 func readStubStats() -> [String: Any] {

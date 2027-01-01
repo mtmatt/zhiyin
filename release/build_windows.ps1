@@ -9,7 +9,7 @@
 #   BUNDLED                     Marks a bundled run (user data -> %LOCALAPPDATA%\Zhiyin)
 #   packs\                      Optional domain packs (acg, medical, taiwan_local)
 #   data\                       Native mmap data (ZYLX0001 / ZYNG0001 when present,
-#                               lexicon fallback files), GGUF, ZYPLE001, v03 ranker
+#                               lexicon fallback files), GGUF, ZYPLE001, ZYTOK001, v03 ranker
 #   install.bat / install.ps1   Double-click installer (C:\Program Files\Zhiyin + regsvr32)
 #   uninstall.bat / uninstall.ps1
 #   LICENSE, THIRD_PARTY_NOTICES.md
@@ -114,6 +114,39 @@ $TokenizerSrc = Find-FirstFile @(
 )
 if (-not $TokenizerSrc) {
     throw "tokenizer.json is required for $GgufBase (set ZHIYIN_TOKENIZER or place data\models\tokenizer.json)"
+}
+
+$Native = if ($env:ZHIYIN_NATIVE_MODELS) { $env:ZHIYIN_NATIVE_MODELS } else { Join-Path $Root "build\native_models" }
+$NativeStem = $GgufNoQuant -replace '^zhiyin-2\.1-', ''
+$TokSrcStem = $TokenizerSrc -replace '\.json$', ''
+$TokSrcBase = $TokSrcStem -replace '[-.]tokenizer$', ''
+if ($env:ZHIYIN_TOKENIZER_ZYTOK) {
+    if (-not (Test-Path -LiteralPath $env:ZHIYIN_TOKENIZER_ZYTOK -PathType Leaf)) {
+        throw "ZYTOK001 tokenizer not found at $($env:ZHIYIN_TOKENIZER_ZYTOK)"
+    }
+    $TokenizerZytokSrc = $env:ZHIYIN_TOKENIZER_ZYTOK
+} elseif ($env:ZHIYIN_TOKENIZER) {
+    $TokenizerZytokSrc = Find-FirstFile @(
+        "$TokSrcStem.zytok",
+        "$TokSrcBase.zytok"
+    )
+} else {
+    $TokenizerZytokSrc = Find-FirstFile @(
+        "$TokSrcStem.zytok",
+        "$TokSrcBase.zytok",
+        (Join-Path $Root "data\models\$GgufStem.zytok"),
+        (Join-Path $Root "data\models\$GgufStem.tokenizer.zytok"),
+        (Join-Path $Root "data\models\$GgufNoQuant.zytok"),
+        (Join-Path $Root "data\models\$GgufNoQuant.tokenizer.zytok"),
+        (Join-Path $Root "data\models\$GgufNoQuant-tokenizer.zytok"),
+        (Join-Path $Root "data\models\tokenizer.zytok"),
+        (Join-Path $Native "$NativeStem.zytok"),
+        (Join-Path $Native "$NativeStem-tokenizer.zytok"),
+        (Join-Path $Native "tokenizer.zytok")
+    )
+}
+if ($TokenizerZytokSrc) {
+    Test-FileMagic -Path $TokenizerZytokSrc -Expected "ZYTOK001"
 }
 
 if (-not (Test-Path (Join-Path $Root "data\models\v03\a0829_monotone_lgbm.txt"))) {
@@ -236,11 +269,27 @@ try {
     $dstGguf = Join-Path $Stage "data\models\$GgufBase"
     $dstPle = Join-Path $Stage "data\models\$GgufStem.ple_layer0.zyple"
     $dstTok = Join-Path $Stage "data\models\tokenizer.json"
+    $dstZytok = Join-Path $Stage "data\models\tokenizer.zytok"
     Copy-Item -Force $GgufSrc $dstGguf
     Copy-Item -Force $PleSrc $dstPle
     Copy-Item -Force $TokenizerSrc $dstTok
+    if ($TokenizerZytokSrc) {
+        Copy-Item -Force $TokenizerZytokSrc $dstZytok
+    } else {
+        $ExportScript = Join-Path $Root "tools\export_tokenizer_native.py"
+        $PythonCmd = if ($env:PYTHON) { Get-Command $env:PYTHON -ErrorAction SilentlyContinue } else { $null }
+        if (-not $PythonCmd) { $PythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+        if (-not $PythonCmd) { $PythonCmd = Get-Command python -ErrorAction SilentlyContinue }
+        if ($PythonCmd -and (Test-Path -LiteralPath $ExportScript -PathType Leaf)) {
+            & $PythonCmd.Source $ExportScript --in $TokenizerSrc --out $dstZytok
+            if ($LASTEXITCODE -ne 0) { throw "export_tokenizer_native.py failed" }
+        }
+    }
     Test-FileMagic -Path $dstGguf -Expected "GGUF"
     Test-FileMagic -Path $dstPle -Expected "ZYPLE001"
+    if (Test-Path -LiteralPath $dstZytok -PathType Leaf) {
+        Test-FileMagic -Path $dstZytok -Expected "ZYTOK001"
+    }
     foreach ($v03f in (Get-ChildItem -Path (Join-Path $Root "data\models\v03") -File)) {
         Copy-Item -Force $v03f.FullName (Join-Path $Stage ("data\models\v03\" + $v03f.Name))
     }

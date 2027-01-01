@@ -303,8 +303,15 @@ struct NativeEnginePaths {
         let baseStem = stripQuantSuffix(stem)
         var candidates: [String?] = [
             nonEmpty(environment["ZHIYIN_TOKENIZER"]).map { expandTilde($0, home: home) },
+            "\(stem).zytok",
+            "\(stem).tokenizer.zytok",
+            "\(baseStem).zytok",
+            "\(baseStem).tokenizer.zytok",
+            "\(baseStem)-tokenizer.zytok",
             "\(stem).tokenizer.json",
             "\(baseStem).tokenizer.json",
+            "\(baseStem)-tokenizer.json",
+            (modelsDir as NSString).appendingPathComponent("tokenizer.zytok"),
             (modelsDir as NSString).appendingPathComponent("tokenizer.json"),
         ]
         let isTone = (ggufPath as NSString).lastPathComponent.lowercased().contains("tone")
@@ -312,10 +319,9 @@ struct NativeEnginePaths {
             ? ["zhiyin-2.1-tone-30m-mlx-8bit", "zhiyin-2.1-motif-0.1b-mlx-8bit"]
             : ["zhiyin-2.1-motif-0.1b-mlx-8bit", "zhiyin-2.1-tone-30m-mlx-8bit"]
         for dir in dirs {
-            candidates.append(
-                ((modelsDir as NSString).appendingPathComponent(dir) as NSString)
-                    .appendingPathComponent("tokenizer.json")
-            )
+            let dirPath = (modelsDir as NSString).appendingPathComponent(dir) as NSString
+            candidates.append(dirPath.appendingPathComponent("tokenizer.zytok"))
+            candidates.append(dirPath.appendingPathComponent("tokenizer.json"))
         }
         return firstExistingFile(candidates, fm: fm)
     }

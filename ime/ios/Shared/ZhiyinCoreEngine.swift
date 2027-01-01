@@ -23,9 +23,9 @@ final class ZhiyinCoreEngine {
         var maxPrefixCache: Int32 = 64
         /// The two performance cores of an iPhone.
         var threads: Int32 = 2
-        /// What must be left before the model is loaded: its runtime takes
-        /// about 21 MiB (docs/native_v1_rfc.md, section 5.2).
-        var modelHeadroom = 24 << 20
+        /// What must be left before the model is loaded: Tone-30M CPU with
+        /// mmap `.zytok` and minimal vocab adds ~11–13 MiB phys_footprint.
+        var modelHeadroom = 16 << 20
 
         /// The bundled data, and counts in the extension's own container,
         /// which it may write without Full Access.

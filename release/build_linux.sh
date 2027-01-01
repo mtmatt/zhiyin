@@ -14,7 +14,7 @@
 #   share/zhiyin/BUNDLED                Marks a bundled run (user data -> ~/.local/share/zhiyin)
 #   share/zhiyin/packs/                 Optional domain packs (acg, medical, taiwan_local)
 #   data/                               Native mmap data (ZYLX0001 / ZYNG0001 when present,
-#                                       lexicon fallback files), GGUF, ZYPLE001, v03 ranker
+#                                       lexicon fallback files), GGUF, ZYPLE001, ZYTOK001, v03 ranker
 #   install.sh / uninstall.sh           One-command installer & uninstaller (installs to /opt/zhiyin)
 #   LICENSE, THIRD_PARTY_NOTICES.md
 #
@@ -100,6 +100,8 @@ check_magic "$GGUF_SRC" "GGUF"
 GGUF_BASE="$(basename "$GGUF_SRC")"
 GGUF_STEM="${GGUF_BASE%.gguf}"
 GGUF_NOQUANT="$(printf '%s' "$GGUF_STEM" | sed -E 's/-(q8_0|q4_0|q4_k_m|f16|bf16)$//')"
+NATIVE="${ZHIYIN_NATIVE_MODELS:-$ROOT/build/native_models}"
+NATIVE_STEM="${GGUF_NOQUANT#zhiyin-2.1-}"
 
 PLE_SRC="$(find_first_file \
   "${ZHIYIN_PLE:-}" \
@@ -120,6 +122,33 @@ TOKENIZER_SRC="$(find_first_file \
   "$ROOT/data/models/zhiyin-2.1-motif-0.1b-mlx-8bit/tokenizer.json" \
   "$ROOT/data/models/zhiyin-2.1-tone-30m-mlx-8bit/tokenizer.json")" \
   || die "tokenizer.json is required for $GGUF_BASE (set ZHIYIN_TOKENIZER or place data/models/tokenizer.json)"
+
+TOK_SRC_STEM="${TOKENIZER_SRC%.json}"
+TOK_SRC_BASE="$(printf '%s' "$TOK_SRC_STEM" | sed -E 's/[-.]tokenizer$//')"
+if [ -n "${ZHIYIN_TOKENIZER_ZYTOK:-}" ]; then
+  [ -f "$ZHIYIN_TOKENIZER_ZYTOK" ] || die "ZYTOK001 tokenizer not found at $ZHIYIN_TOKENIZER_ZYTOK"
+  TOKENIZER_ZYTOK_SRC="$ZHIYIN_TOKENIZER_ZYTOK"
+elif [ -n "${ZHIYIN_TOKENIZER:-}" ]; then
+  TOKENIZER_ZYTOK_SRC="$(find_first_file \
+    "$TOK_SRC_STEM.zytok" \
+    "$TOK_SRC_BASE.zytok" || true)"
+else
+  TOKENIZER_ZYTOK_SRC="$(find_first_file \
+    "$TOK_SRC_STEM.zytok" \
+    "$TOK_SRC_BASE.zytok" \
+    "$ROOT/data/models/$GGUF_STEM.zytok" \
+    "$ROOT/data/models/$GGUF_STEM.tokenizer.zytok" \
+    "$ROOT/data/models/$GGUF_NOQUANT.zytok" \
+    "$ROOT/data/models/$GGUF_NOQUANT.tokenizer.zytok" \
+    "$ROOT/data/models/$GGUF_NOQUANT-tokenizer.zytok" \
+    "$ROOT/data/models/tokenizer.zytok" \
+    "$NATIVE/$NATIVE_STEM.zytok" \
+    "$NATIVE/$NATIVE_STEM-tokenizer.zytok" \
+    "$NATIVE/tokenizer.zytok" || true)"
+fi
+if [ -n "$TOKENIZER_ZYTOK_SRC" ]; then
+  check_magic "$TOKENIZER_ZYTOK_SRC" "ZYTOK001"
+fi
 
 [ -d "$ROOT/data/models/v03" ] \
   || die "data/models/v03 is missing"
@@ -255,12 +284,22 @@ if [ -n "$NGRAM_MMAP" ]; then
   check_magic "$STAGE/data/corpora/ptt/char3.zyng" "ZYNG0001"
 fi
 
-# GGUF backbone, interleaved ZYPLE001 sidecar, required tokenizer.json, v03 ranker
+# GGUF backbone, interleaved ZYPLE001 sidecar, required tokenizer.json + companion ZYTOK001, v03 ranker
 install -m 0644 "$GGUF_SRC" "$STAGE/data/models/$GGUF_BASE"
 install -m 0644 "$PLE_SRC" "$STAGE/data/models/$GGUF_STEM.ple_layer0.zyple"
 install -m 0644 "$TOKENIZER_SRC" "$STAGE/data/models/tokenizer.json"
+if [ -n "$TOKENIZER_ZYTOK_SRC" ]; then
+  install -m 0644 "$TOKENIZER_ZYTOK_SRC" "$STAGE/data/models/tokenizer.zytok"
+elif command -v "${PYTHON:-python3}" >/dev/null 2>&1 && [ -f "$ROOT/tools/export_tokenizer_native.py" ]; then
+  "${PYTHON:-python3}" "$ROOT/tools/export_tokenizer_native.py" \
+    --in "$TOKENIZER_SRC" --out "$STAGE/data/models/tokenizer.zytok"
+  chmod 0644 "$STAGE/data/models/tokenizer.zytok"
+fi
 check_magic "$STAGE/data/models/$GGUF_BASE" "GGUF"
 check_magic "$STAGE/data/models/$GGUF_STEM.ple_layer0.zyple" "ZYPLE001"
+if [ -f "$STAGE/data/models/tokenizer.zytok" ]; then
+  check_magic "$STAGE/data/models/tokenizer.zytok" "ZYTOK001"
+fi
 for v03f in "$ROOT"/data/models/v03/*; do
   [ -f "$v03f" ] && install -m 0644 "$v03f" "$STAGE/data/models/v03/$(basename "$v03f")"
 done

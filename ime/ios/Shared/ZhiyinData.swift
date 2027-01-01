@@ -16,7 +16,13 @@ struct ZhiyinData {
     var model: URL { folder.appendingPathComponent("models/zhiyin-2.1-tone-30m-q8_0.gguf") }
     /// `ZYPLE001`, that model's layer-0 embedding table.
     var layerZeroTable: URL { folder.appendingPathComponent("models/zhiyin-2.1-tone-30m-q8_0.ple_layer0.zyple") }
-    var tokenizer: URL { folder.appendingPathComponent("models/zhiyin-2.1-tone-30m-tokenizer.json") }
+    /// `ZYTOK001`, that model's mmap tokenizer (falls back to JSON if absent).
+    var tokenizer: URL {
+        let native = folder.appendingPathComponent("models/zhiyin-2.1-tone-30m.zytok")
+        if Self.exists(native) { return native }
+        let json = folder.appendingPathComponent("models/zhiyin-2.1-tone-30m-tokenizer.json")
+        return Self.exists(json) ? json : native
+    }
     var packs: URL { folder.appendingPathComponent("packs", isDirectory: true) }
 
     /// The files in the bundle of the keyboard itself.

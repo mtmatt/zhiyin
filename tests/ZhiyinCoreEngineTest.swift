@@ -236,6 +236,23 @@ func testLayouts() {
     }
 }
 
+func testZhiyinDataTokenizerFallback() {
+    check(ZhiyinCoreEngine.Configuration.keyboard().modelHeadroom == (16 << 20), "unexpected modelHeadroom")
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let models = folder.appendingPathComponent("models")
+    try! FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+    let data = ZhiyinData(folder: folder)
+    check(data.tokenizer.lastPathComponent == "zhiyin-2.1-tone-30m.zytok", "default tokenizer should be .zytok")
+
+    let json = models.appendingPathComponent("zhiyin-2.1-tone-30m-tokenizer.json")
+    try! Data().write(to: json)
+    check(data.tokenizer.lastPathComponent == "zhiyin-2.1-tone-30m-tokenizer.json", "should fall back to .json")
+
+    let zytok = models.appendingPathComponent("zhiyin-2.1-tone-30m.zytok")
+    try! Data().write(to: zytok)
+    check(data.tokenizer.lastPathComponent == "zhiyin-2.1-tone-30m.zytok", "should prefer .zytok over .json")
+}
+
 testStartsWithLexiconThenAddsTheRest()
 testGoesWithoutAMissingModel()
 testRanksOnlyTheLatest()
@@ -248,4 +265,5 @@ check(stubOverlaps() == 0, "the engine was called from two threads at once")
 testMemoryPressurePolicy()
 testComposingBuffer()
 testLayouts()
+testZhiyinDataTokenizerFallback()
 print("OK")

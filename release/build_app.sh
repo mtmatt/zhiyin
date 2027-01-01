@@ -18,6 +18,7 @@
 #                                        - models/<model>.gguf   (Q8_0 GGUF)
 #                                        - models/<model>.ple_layer0.zyple (ZYPLE001 mmap)
 #                                        - models/tokenizer.json
+#                                        - models/tokenizer.zytok          (ZYTOK001 mmap)
 #                                        - models/v03/{a0829_monotone_lgbm.txt,a0572_dirichlet_channel.npz}
 #   Contents/Resources/                LICENSE, THIRD_PARTY_NOTICES.md,
 #                                      uninstall.sh, icon.tiff, AppIcon.icns
@@ -175,6 +176,8 @@ check_magic "$PLE_SRC" "ZYPLE001"
 
 GGUF_SRC_STEM="${GGUF_SRC%.gguf}"
 GGUF_SRC_NOQUANT="$(strip_quant "$GGUF_SRC_STEM")"
+GGUF_NOQUANT="$(strip_quant "$GGUF_STEM")"
+NATIVE_STEM="${GGUF_NOQUANT#zhiyin-2.1-}"
 TOKENIZER_SRC="$(find_first_file \
   "${ZHIYIN_TOKENIZER:-}" \
   "$GGUF_SRC_STEM.tokenizer.json" \
@@ -184,6 +187,35 @@ TOKENIZER_SRC="$(find_first_file \
   "$DATA_SRC/models/zhiyin-2.1-motif-0.1b-mlx-8bit/tokenizer.json" \
   "$DATA_SRC/models/zhiyin-2.1-tone-30m-mlx-8bit/tokenizer.json")" \
   || die "tokenizer.json not found for $GGUF_BASE"
+
+TOK_SRC_STEM="${TOKENIZER_SRC%.json}"
+TOK_SRC_BASE="$(printf '%s' "$TOK_SRC_STEM" | sed -E 's/[-.]tokenizer$//')"
+if [ -n "${ZHIYIN_TOKENIZER_ZYTOK:-}" ]; then
+  [ -f "$ZHIYIN_TOKENIZER_ZYTOK" ] || die "ZYTOK001 tokenizer not found at $ZHIYIN_TOKENIZER_ZYTOK"
+  TOKENIZER_ZYTOK_SRC="$ZHIYIN_TOKENIZER_ZYTOK"
+elif [ -n "${ZHIYIN_TOKENIZER:-}" ]; then
+  TOKENIZER_ZYTOK_SRC="$(find_first_file \
+    "$TOK_SRC_STEM.zytok" \
+    "$TOK_SRC_BASE.zytok" || true)"
+else
+  TOKENIZER_ZYTOK_SRC="$(find_first_file \
+    "$TOK_SRC_STEM.zytok" \
+    "$TOK_SRC_BASE.zytok" \
+    "$GGUF_SRC_STEM.zytok" \
+    "$GGUF_SRC_STEM.tokenizer.zytok" \
+    "$GGUF_SRC_NOQUANT.zytok" \
+    "$GGUF_SRC_NOQUANT.tokenizer.zytok" \
+    "$GGUF_SRC_NOQUANT-tokenizer.zytok" \
+    "$DATA_SRC/models/$GGUF_STEM.zytok" \
+    "$DATA_SRC/models/$GGUF_NOQUANT.zytok" \
+    "$DATA_SRC/models/tokenizer.zytok" \
+    "$NATIVE/$NATIVE_STEM.zytok" \
+    "$NATIVE/$NATIVE_STEM-tokenizer.zytok" \
+    "$NATIVE/tokenizer.zytok" || true)"
+fi
+if [ -n "$TOKENIZER_ZYTOK_SRC" ]; then
+  check_magic "$TOKENIZER_ZYTOK_SRC" "ZYTOK001"
+fi
 
 V03_FILES=(
   models/v03/a0829_monotone_lgbm.txt
@@ -269,6 +301,13 @@ done
 install -m 0644 "$GGUF_SRC" "$RES/data/models/$GGUF_BASE"
 install -m 0644 "$PLE_SRC" "$RES/data/models/$GGUF_STEM.ple_layer0.zyple"
 install -m 0644 "$TOKENIZER_SRC" "$RES/data/models/tokenizer.json"
+if [ -n "$TOKENIZER_ZYTOK_SRC" ]; then
+  install -m 0644 "$TOKENIZER_ZYTOK_SRC" "$RES/data/models/tokenizer.zytok"
+elif command -v "${PYTHON:-python3}" >/dev/null 2>&1 && [ -f "$ROOT/tools/export_tokenizer_native.py" ]; then
+  "${PYTHON:-python3}" "$ROOT/tools/export_tokenizer_native.py" \
+    --in "$TOKENIZER_SRC" --out "$RES/data/models/tokenizer.zytok"
+  chmod 0644 "$RES/data/models/tokenizer.zytok"
+fi
 
 TONE_GGUF_BASE="$(bundled_name "$TONE_GGUF_NAME")"
 if [ "$INCLUDE_TONE_MODEL" = "1" ] && [ "$GGUF_BASE" != "$TONE_GGUF_BASE" ]; then
@@ -303,6 +342,9 @@ check_magic "$RES/data/lexicon.zylx" "ZYLX0001"
 check_magic "$RES/data/corpora/ptt/char3.zyng" "ZYNG0001"
 check_magic "$RES/data/models/$GGUF_BASE" "GGUF"
 check_magic "$RES/data/models/$GGUF_STEM.ple_layer0.zyple" "ZYPLE001"
+if [ -f "$RES/data/models/tokenizer.zytok" ]; then
+  check_magic "$RES/data/models/tokenizer.zytok" "ZYTOK001"
+fi
 
 # 3. Nothing personal: no file of data/personal/, by name or content hash.
 : > "$WORK/personal.sha"

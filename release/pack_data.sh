@@ -9,6 +9,7 @@
 #   data/models/<model>.gguf                           (GGUF Q8_0 backbone)
 #   data/models/<model>.ple_layer0.zyple               (ZYPLE001 PLE sidecar)
 #   data/models/tokenizer.json                         (HF tokenizer)
+#   data/models/tokenizer.zytok                        (ZYTOK001 mmap tokenizer)
 #   data/models/v03/{a0829_monotone_lgbm.txt,a0572_dirichlet_channel.npz}
 #   release/MODEL_LICENSE.txt -> data/models/LICENSE
 #
@@ -22,6 +23,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 OUT="${1:-$ROOT/build/dist/zhiyin-data-bundle.tar.gz}"
 GGUF_NAME="${GGUF_NAME:-zhiyin-2.1-motif-0.1b-q8_0.gguf}"
+NATIVE="${ZHIYIN_NATIVE_MODELS:-$ROOT/build/native_models}"
 
 die() { echo "pack_data.sh: $*" >&2; exit 1; }
 
@@ -63,6 +65,7 @@ check_magic "$GGUF_SRC" "GGUF"
 GGUF_BASE="$(basename "$GGUF_SRC")"
 GGUF_STEM="${GGUF_BASE%.gguf}"
 GGUF_NOQUANT="$(printf '%s' "$GGUF_STEM" | sed -E 's/-(q8_0|q4_0|q4_k_m|f16|bf16)$//')"
+NATIVE_STEM="${GGUF_NOQUANT#zhiyin-2.1-}"
 
 PLE_SRC="$(find_first_file \
   "${ZHIYIN_PLE:-}" \
@@ -83,6 +86,33 @@ TOKENIZER_SRC="$(find_first_file \
   "$ROOT/data/models/zhiyin-2.1-tone-30m-mlx-8bit/tokenizer.json")" \
   || die "tokenizer.json is missing for $GGUF_BASE"
 
+TOK_SRC_STEM="${TOKENIZER_SRC%.json}"
+TOK_SRC_BASE="$(printf '%s' "$TOK_SRC_STEM" | sed -E 's/[-.]tokenizer$//')"
+if [ -n "${ZHIYIN_TOKENIZER_ZYTOK:-}" ]; then
+  [ -f "$ZHIYIN_TOKENIZER_ZYTOK" ] || die "ZYTOK001 tokenizer not found at $ZHIYIN_TOKENIZER_ZYTOK"
+  TOKENIZER_ZYTOK_SRC="$ZHIYIN_TOKENIZER_ZYTOK"
+elif [ -n "${ZHIYIN_TOKENIZER:-}" ]; then
+  TOKENIZER_ZYTOK_SRC="$(find_first_file \
+    "$TOK_SRC_STEM.zytok" \
+    "$TOK_SRC_BASE.zytok" || true)"
+else
+  TOKENIZER_ZYTOK_SRC="$(find_first_file \
+    "$TOK_SRC_STEM.zytok" \
+    "$TOK_SRC_BASE.zytok" \
+    "$ROOT/data/models/$GGUF_STEM.zytok" \
+    "$ROOT/data/models/$GGUF_STEM.tokenizer.zytok" \
+    "$ROOT/data/models/$GGUF_NOQUANT.zytok" \
+    "$ROOT/data/models/$GGUF_NOQUANT.tokenizer.zytok" \
+    "$ROOT/data/models/$GGUF_NOQUANT-tokenizer.zytok" \
+    "$ROOT/data/models/tokenizer.zytok" \
+    "$NATIVE/$NATIVE_STEM.zytok" \
+    "$NATIVE/$NATIVE_STEM-tokenizer.zytok" \
+    "$NATIVE/tokenizer.zytok" || true)"
+fi
+if [ -n "$TOKENIZER_ZYTOK_SRC" ]; then
+  check_magic "$TOKENIZER_ZYTOK_SRC" "ZYTOK001"
+fi
+
 STATIC_FILES=(
   data/mcbopomofo/LICENSE.txt
   data/models/v03/a0829_monotone_lgbm.txt
@@ -101,6 +131,16 @@ install -m 0644 "$NGRAM_SRC" "$WORK/data/corpora/ptt/char3.zyng"
 install -m 0644 "$GGUF_SRC" "$WORK/data/models/$GGUF_BASE"
 install -m 0644 "$PLE_SRC" "$WORK/data/models/$GGUF_STEM.ple_layer0.zyple"
 install -m 0644 "$TOKENIZER_SRC" "$WORK/data/models/tokenizer.json"
+if [ -n "$TOKENIZER_ZYTOK_SRC" ]; then
+  install -m 0644 "$TOKENIZER_ZYTOK_SRC" "$WORK/data/models/tokenizer.zytok"
+elif command -v "${PYTHON:-python3}" >/dev/null 2>&1 && [ -f "$ROOT/tools/export_tokenizer_native.py" ]; then
+  "${PYTHON:-python3}" "$ROOT/tools/export_tokenizer_native.py" \
+    --in "$TOKENIZER_SRC" --out "$WORK/data/models/tokenizer.zytok"
+  chmod 0644 "$WORK/data/models/tokenizer.zytok"
+fi
+if [ -f "$WORK/data/models/tokenizer.zytok" ]; then
+  check_magic "$WORK/data/models/tokenizer.zytok" "ZYTOK001"
+fi
 
 for f in "${STATIC_FILES[@]}"; do
   mkdir -p "$(dirname "$WORK/$f")"
