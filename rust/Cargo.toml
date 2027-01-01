@@ -2,6 +2,13 @@
 members = ["zhiyin-lm", "zhiyin-core"]
 resolver = "2"
 
+# Reduce debug build disk footprint (~3.3 GiB -> ~0.6 GiB) while keeping file:line backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = true
