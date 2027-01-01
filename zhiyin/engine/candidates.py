@@ -153,8 +153,15 @@ class CandidateSearch:
             # Past this, spelled-out words only: the wider beam is for abbreviations.
             whole = len(groups) > tuning.LM_MAX_ABBREVIATED_GROUPS
             if wider and not whole:
-                beam = tuning.LM_BEAM_ABBREVIATED or beam
-                keep = tuning.LM_KEEP_ABBREVIATED or keep
+                all_first_symbol = all(len(g) == 1 for g in groups)
+                if tuning.LM_BEAM_ABBREVIATED:
+                    beam = tuning.LM_BEAM_ABBREVIATED
+                elif all_first_symbol and tuning.LM_BEAM_FIRST_SYMBOL:
+                    beam = tuning.LM_BEAM_FIRST_SYMBOL
+                if tuning.LM_KEEP_ABBREVIATED:
+                    keep = tuning.LM_KEEP_ABBREVIATED
+                elif all_first_symbol and tuning.LM_KEEP_FIRST_SYMBOL:
+                    keep = tuning.LM_KEEP_FIRST_SYMBOL
             jobs[groups] = JoinJob(groups, beam, keep, whole)
         return dict(zip(jobs, joiner.join(list(jobs.values())))) if jobs else {}
 

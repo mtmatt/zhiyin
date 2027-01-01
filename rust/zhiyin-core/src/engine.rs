@@ -40,7 +40,7 @@ use crate::reorder::ReorderLexicon;
 use crate::session::{CopiedWords, OnScreenWords, Precomputer, Session};
 use crate::tuning::Tuning;
 use crate::v03_ranker::V03Ranker;
-use crate::zhuyin::strip_trailing_space_delimiter;
+use crate::zhuyin::{is_cjk, strip_trailing_space_delimiter};
 
 mod lm;
 mod memory;
@@ -177,6 +177,9 @@ pub struct Engine {
     /// The text before the cursor that the front end sent last, if nothing was
     /// committed since: the same text again is no news.
     last_sent: Option<String>,
+    /// The screen-text prefix currently loaded into the LM KV cache (for empty-box
+    /// replies), or `None` when the LM holds only the input box's own context.
+    lm_screen_loaded: Option<String>,
     log: Option<TypingLog>,
     /// Commits since the counts were last saved.
     unsaved_commits: usize,
@@ -260,6 +263,36 @@ fn load_message_terms(options: &EngineOptions, tuning: &Tuning) -> HashMap<Strin
     })
 }
 
+/// Tail of the screen text formatted as an LM prefix for empty-box replies, or
+/// `None` if screen LM context is disabled or the tail looks like non-Chinese UI
+/// chrome / code / logs (safeguard against irrelevant screen text hurting ranking).
+fn lm_screen_prefix(screen: &str, tuning: &Tuning) -> Option<String> {
+    if tuning.screen_lm_chars == 0 {
+        return None;
+    }
+    let tail = last_chars(screen.trim(), tuning.screen_lm_chars).trim();
+    if tail.is_empty() {
+        return None;
+    }
+    let mut cjk = 0usize;
+    let mut non_ws = 0usize;
+    for ch in tail.chars() {
+        if !ch.is_whitespace() {
+            non_ws += 1;
+            if is_cjk(ch) {
+                cjk += 1;
+            }
+        }
+    }
+    if cjk < tuning.screen_lm_min_cjk {
+        return None;
+    }
+    if (cjk as f64) / (non_ws.max(1) as f64) < tuning.screen_lm_min_cjk_ratio {
+        return None;
+    }
+    Some(format!("{tail}\n"))
+}
+
 impl Engine {
     /// An engine without an LM ([`attach_lm`](Self::attach_lm)).
     pub fn new(options: &EngineOptions) -> Result<Self, EngineError> {
@@ -304,6 +337,7 @@ impl Engine {
             polish_tables: PolishCharTables::default(),
             last: LastSearch::default(),
             last_sent: None,
+            lm_screen_loaded: None,
             log: options.log_path.clone().map(TypingLog::new),
             unsaved_commits: 0,
             is_degraded: false,
@@ -395,6 +429,7 @@ impl Engine {
             eprintln!("the failed language model was not freed");
         }
         self.is_degraded = true;
+        self.lm_screen_loaded = None;
         self.failure = Some(reason);
     }
 
@@ -583,13 +618,22 @@ impl Engine {
     }
 
     /// The text above the text field now being typed in ("": none, or unknown),
-    /// whose words rank higher for a while.
+    /// whose words rank higher for a while. When the input box is empty and the
+    /// screen text passes the CJK relevance safeguard, preload its tail into the
+    /// LM KV cache so replies in empty chat boxes have full conversational context.
     pub fn set_screen_text(&mut self, text: &str) {
         let lexicon = &self.lexicon;
         self.on_screen
             .set_text_with(text, |run| lexicon.segment(run));
         if let Some(v03) = &mut self.v03 {
             v03.set_screen_text(text);
+        }
+        if self.session.context.trim().is_empty() {
+            let next = lm_screen_prefix(self.on_screen.active_text(), &self.tuning);
+            if next != self.lm_screen_loaded {
+                let context = self.session.context.clone();
+                self.context_changed(None, &context);
+            }
         }
     }
 
@@ -659,6 +703,7 @@ impl Engine {
     /// mapped for the next LM.
     pub fn unload_lm(&mut self) {
         self.lm = None;
+        self.lm_screen_loaded = None;
         self.fusion = None;
         self.polish_tables = PolishCharTables::default();
         self.trim_hard();
@@ -681,14 +726,35 @@ impl Engine {
     /// The part of [`context_changed`](Self::context_changed) that may fail.
     fn tell_context(&mut self, added: Option<&str>, context: &str) -> Result<(), String> {
         self.forget_scores();
+        let recent = last_chars(context, self.tuning.client_context_chars);
+        let screen_prefix = if added.is_none() && recent.trim().is_empty() {
+            lm_screen_prefix(self.on_screen.active_text(), &self.tuning)
+        } else {
+            None
+        };
         let Some(state) = &mut self.lm else {
+            self.lm_screen_loaded = None;
             return Ok(());
         };
-        let recent = last_chars(context, self.tuning.client_context_chars);
         match added {
-            None => state.lm.reset_text(recent),
+            None => {
+                if let Some(prefix) = screen_prefix {
+                    state.lm.reset_text(&prefix)?;
+                    self.lm_screen_loaded = Some(prefix);
+                } else {
+                    state.lm.reset_text(recent)?;
+                    self.lm_screen_loaded = None;
+                }
+                Ok(())
+            }
             // What it had may leave no room for more.
-            Some(added) => (state.lm.feed_text(added)).or_else(|_| state.lm.reset_text(recent)),
+            Some(added) => match state.lm.feed_text(added) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    self.lm_screen_loaded = None;
+                    state.lm.reset_text(recent)
+                }
+            },
         }
     }
 

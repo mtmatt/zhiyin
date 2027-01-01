@@ -569,6 +569,14 @@ final class ZhiyinInputController: IMKInputController {
         lastFlags = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
         EngineClient.shared.startServerIfNeeded()
         UpdateChecker.checkInBackgroundIfDue()
+        // Preload screen text on focus into an empty field so the one-time LM
+        // KV prefill finishes before the user's first keystroke.
+        if let client = sender as? IMKTextInput,
+           let before = textBeforeCursor(client),
+           isBlank(before),
+           isBlank(textAfterCursor(client) ?? "") {
+            ScreenReader.messageStarts(in: client.bundleIdentifier())
+        }
     }
 
     override func deactivateServer(_ sender: Any!) {

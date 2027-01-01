@@ -99,6 +99,8 @@ pub struct Tuning {
     pub lm_keep: usize,
     pub lm_beam_abbreviated: Option<usize>,
     pub lm_keep_abbreviated: Option<usize>,
+    pub lm_beam_first_symbol: Option<usize>,
+    pub lm_keep_first_symbol: Option<usize>,
     pub lm_splits: usize,
     pub lm_min_groups: usize,
     pub lm_max_abbreviated_groups: usize,
@@ -222,6 +224,11 @@ pub struct Tuning {
     pub exact_syllable_prior: bool,
     pub mixed_tone_part_penalty: f64,
     pub mixed_tone_first_penalty: f64,
+
+    // Screen text into LM KV cache for empty-box replies (with safeguards)
+    pub screen_lm_chars: usize,
+    pub screen_lm_min_cjk: usize,
+    pub screen_lm_min_cjk_ratio: f64,
 }
 
 impl Default for Tuning {
@@ -251,6 +258,8 @@ impl Default for Tuning {
             lm_keep: 8,
             lm_beam_abbreviated: None,
             lm_keep_abbreviated: None,
+            lm_beam_first_symbol: Some(16),
+            lm_keep_first_symbol: Some(16),
             lm_splits: 2,
             lm_min_groups: 3,
             lm_max_abbreviated_groups: 6,
@@ -366,6 +375,10 @@ impl Default for Tuning {
             exact_syllable_prior: true,
             mixed_tone_part_penalty: 1.2,
             mixed_tone_first_penalty: 0.7,
+
+            screen_lm_chars: 200,
+            screen_lm_min_cjk: 8,
+            screen_lm_min_cjk_ratio: 0.25,
         }
     }
 }
@@ -463,6 +476,12 @@ impl Tuning {
             "lm_keep" => self.lm_keep = parse_usize(raw_key, val)?,
             "lm_beam_abbreviated" => self.lm_beam_abbreviated = parse_opt_usize(raw_key, val)?,
             "lm_keep_abbreviated" => self.lm_keep_abbreviated = parse_opt_usize(raw_key, val)?,
+            "lm_beam_first_symbol" => {
+                self.lm_beam_first_symbol = parse_opt_usize(raw_key, val)?;
+            }
+            "lm_keep_first_symbol" => {
+                self.lm_keep_first_symbol = parse_opt_usize(raw_key, val)?;
+            }
             "lm_splits" => self.lm_splits = parse_usize(raw_key, val)?,
             "lm_min_groups" => self.lm_min_groups = parse_usize(raw_key, val)?,
             "lm_max_abbreviated_groups" => {
@@ -617,6 +636,12 @@ impl Tuning {
             }
             "mixed_tone_first_penalty" => {
                 self.mixed_tone_first_penalty = parse_finite_f64(raw_key, val)?;
+            }
+
+            "screen_lm_chars" => self.screen_lm_chars = parse_usize(raw_key, val)?,
+            "screen_lm_min_cjk" => self.screen_lm_min_cjk = parse_usize(raw_key, val)?,
+            "screen_lm_min_cjk_ratio" => {
+                self.screen_lm_min_cjk_ratio = parse_finite_f64(raw_key, val)?;
             }
 
             _ => return Err(format!("unknown tuning override key: `{raw_key}`")),

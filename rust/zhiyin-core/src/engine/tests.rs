@@ -691,6 +691,52 @@ fn the_screen_text_reaches_every_part() {
     assert!(engine.v03.is_none(), "there is no data folder");
 }
 
+#[test]
+fn screen_text_preloads_lm_only_for_empty_box_with_enough_cjk() {
+    let (mut engine, _folder) = engine("engine_screen_lm");
+    let watch = Watch::default();
+    engine.attach_lm(watch.lm()).unwrap();
+    watch.heard.borrow_mut().clear();
+
+    // Short / ASCII / code screens must NOT pollute the LM.
+    engine.set_screen_text("short");
+    engine.set_screen_text("const x = 1; // 只有四字");
+    engine.set_screen_text("https://example.com/api/v1/status?ok=1 測試");
+    assert!(watch.heard.borrow().is_empty());
+
+    // Conversational Chinese screen in an empty box preloads LM KV cache once.
+    let chat = "你等一下晚上要不要一起吃義大利麵？";
+    engine.set_screen_text(chat);
+    assert_eq!(*watch.heard.borrow(), vec![format!("reset {chat}\n")]);
+
+    // Repeating the same screen text is a no-op (zero extra prefill).
+    engine.set_screen_text(chat);
+    assert_eq!(watch.heard.borrow().len(), 1);
+
+    // Committing a word feeds incrementally on top of the preloaded screen KV cache.
+    engine.commit("我", None);
+    assert_eq!(watch.heard.borrow().last().unwrap(), "feed 我");
+
+    // Once the box has its own context, new screen text must NOT reset the LM.
+    watch.heard.borrow_mut().clear();
+    engine.set_screen_text("另一段完全不同的對話內容超過八個中文字");
+    assert!(watch.heard.borrow().is_empty());
+
+    // Explicit non-empty box context drops screen prefix cleanly.
+    engine.set_context("已有前文", None, None);
+    assert_eq!(*watch.heard.borrow(), vec!["reset 已有前文"]);
+
+    // Returning to an empty box loads the active screen text; clearing it resets to "".
+    watch.heard.borrow_mut().clear();
+    engine.set_context("", None, None);
+    assert_eq!(
+        *watch.heard.borrow(),
+        vec!["reset 另一段完全不同的對話內容超過八個中文字\n"]
+    );
+    engine.set_screen_text("");
+    assert_eq!(watch.heard.borrow().last().unwrap(), "reset ");
+}
+
 // ---------------------------------------------------------------- requests
 
 #[test]

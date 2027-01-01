@@ -428,14 +428,33 @@ impl Search<'_, '_> {
                 // Past this, spelled-out words only: the wider beam is for
                 // abbreviations.
                 let whole = groups.len() > tuning.lm_max_abbreviated_groups;
-                let wider = |beam: Option<usize>, usual: usize| {
-                    let beam = beam.filter(|&beam| beam > 0 && is_wider && !whole);
-                    beam.unwrap_or(usual)
+                let all_first_symbol = groups.iter().all(|g| g.chars().count() == 1);
+                let wider = |abbr: Option<usize>, first_sym: Option<usize>, usual: usize| {
+                    if !is_wider || whole {
+                        return usual;
+                    }
+                    if let Some(beam) = abbr.filter(|&beam| beam > 0) {
+                        return beam;
+                    }
+                    if all_first_symbol {
+                        if let Some(beam) = first_sym.filter(|&beam| beam > 0) {
+                            return beam;
+                        }
+                    }
+                    usual
                 };
                 JoinJob {
                     groups: groups.clone(),
-                    beam: wider(tuning.lm_beam_abbreviated, tuning.lm_beam),
-                    keep: wider(tuning.lm_keep_abbreviated, tuning.lm_keep),
+                    beam: wider(
+                        tuning.lm_beam_abbreviated,
+                        tuning.lm_beam_first_symbol,
+                        tuning.lm_beam,
+                    ),
+                    keep: wider(
+                        tuning.lm_keep_abbreviated,
+                        tuning.lm_keep_first_symbol,
+                        tuning.lm_keep,
+                    ),
                     whole,
                 }
             })

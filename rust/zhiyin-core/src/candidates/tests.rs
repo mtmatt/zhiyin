@@ -298,3 +298,23 @@ fn spans_on_the_screen_are_offered_with_their_scores() {
     let mut has_score = |keys| fixture.typed(keys).copy_scores.contains_key("不會");
     assert!(has_score("ㄅㄏ") && !has_score("ㄅㄎ"));
 }
+
+#[test]
+fn first_symbol_beam_tuning_defaults_and_overrides() {
+    let mut t = Tuning::default();
+    assert_eq!(t.lm_beam, 8);
+    assert_eq!(t.lm_keep, 8);
+    assert_eq!(t.lm_beam_abbreviated, None);
+    assert_eq!(t.lm_keep_abbreviated, None);
+    assert_eq!(t.lm_beam_first_symbol, Some(16));
+    assert_eq!(t.lm_keep_first_symbol, Some(16));
+    assert_eq!(t.screen_lm_chars, 200);
+    assert_eq!(t.screen_lm_min_cjk, 8);
+    assert!((t.screen_lm_min_cjk_ratio - 0.25).abs() < 1e-9);
+    t.apply_overrides_json(
+        r#"{"const": {"lm_beam_first_symbol": null, "screen_lm_chars": 0}}"#,
+    )
+    .unwrap();
+    assert_eq!(t.lm_beam_first_symbol, None);
+    assert_eq!(t.screen_lm_chars, 0);
+}

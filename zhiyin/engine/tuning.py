@@ -89,6 +89,11 @@ LM_KEEP = 8  # joined texts it offers per split
 # within a syllable typed in full 180-200 ms more at p95: off until cheaper.
 LM_BEAM_ABBREVIATED = None
 LM_KEEP_ABBREVIATED = None
+# Pure first-symbol abbreviations (every syllable typed as 1 symbol, 3..6 groups):
+# 16/16 gains +1.6% Top-1 / +4.0% Top-4 (p=0.0008) with zero latency cost on
+# tones/full/butlast typing.
+LM_BEAM_FIRST_SYMBOL = 16
+LM_KEEP_FIRST_SYMBOL = 16
 LM_SPLITS = 2  # splits of the typed symbols it joins words for
 # Characters it joins for: from 3 (for two, a join such as 剪面 can outscore
 # the lexicon's 見面 at the same cost). Past 6, only words spelled out in
