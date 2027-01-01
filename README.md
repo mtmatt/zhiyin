@@ -25,13 +25,11 @@
    第一次安裝時 Homebrew 會問要不要信任 `mtmatt/tap/zhiyin`，按 y；安裝時要輸入管理者密碼。之後用 `brew upgrade --cask zhiyin` 更新。詳見 [mtmatt/homebrew-tap](https://github.com/mtmatt/homebrew-tap)。
 
 2. 安裝完成後大約十幾秒內，輸入法選單裡就會有「知音」（macOS 26 以上會先打開「系統設定」請你確認）。若沒有，到「系統設定」→「鍵盤」→「輸入方式」→「編輯」→「＋」→「中文（繁體）」加入「知音」（安裝程式會自動刷新鍵盤設定快取，通常不需要登出；若仍找不到或換過安裝位置，再登出並重新登入）。
-3. 第一次打字時，語言模型要幾秒鐘載入，這段時間先只依詞頻排序。之後每次登入會在背景先載入（系統會通知「知音」加入了背景項目，可在「系統設定」→「一般」→「登入項目」關閉，關掉後只是第一次打字時要等一下）。
+3. **1.0.0 起為單一原生行程（Rust + `llama.cpp`，零 Python、零背景常駐服務）**：第一次打字時會立即以詞頻提供候選字，同時在背景載入本機語言模型（Tone-30M 約 0.2 秒、Motif-0.1B 熱啟動約 0.5 秒；記憶體佔用 Motif 約 120–170 MB、Tone 約 57–95 MB），不需要登入項目或背景 daemon。
 
-### Linux（x86_64，IBus）
+### Linux（x86_64，IBus — 支援至 v0.8.0）
 
-1. 先裝 IBus 和 Python GI，例如 Ubuntu／Debian：`sudo apt install ibus python3-gi gir1.2-ibus-1.0`。
-2. 下載 `zhiyin-<版本>-linux-x86_64.tar.gz`，解開後執行 `./install.sh`：裝到 `/opt/zhiyin`、向 IBus 註冊，並啟用排序服務 `zhiyin-engine.service`。
-3. 在桌面的「設定」→「鍵盤」→「輸入來源」加入「中文（台灣）」→「知音」。
+> 1.0.0 起 macOS 全面改寫為單一原生 Rust 行程並移除了舊 Python 常駐服務；Linux 既有套件請見 [v0.8.0](https://github.com/mtmatt/zhiyin/releases/tag/v0.8.0) 的 `zhiyin-0.8.0-linux-x86_64.tar.gz`。
 
 ### Windows（x64，PIME — 支援至 v0.7.1）
 
@@ -51,7 +49,7 @@
 - **中英混打，不用切換**：在同一段注音組字裡，只要在英文前後空一格即可直接混打中英文，按 `Shift` 輸入的大寫字母會原樣保留（例如 `我在 M4 上跑 PyTorch`、`我把程式碼推到 GitHub 了`）。純英文句子、指令與技術字串也會自動排入候選（例如 `i dont know` → `I don't know`、`git commit -m`、`--cask`、`utf-8`、`llama.cpp`），你自己夾在中文裡寫過的英文術語也會邊用邊學。在非組字狀態下按 Shift＋字母則直接開始獨立英文字，直到空白、標點或 Enter 為止。
 - **標點符號選字（macOS）**：預設關閉，按標點鍵直接輸入；在輸入法選單打開「標點符號選字」後，按標點鍵（含 Shift＋9、Shift＋0 的 `（`、`）`）會列出內建的繁體中文標點與名稱（例如 Shift＋逗號有 `，`、`、`、全形空格、`《`、`〈`、`＜`，Shift＋句號有 `。`、`⋯⋯` 等）。`"`、`\`、`<`、`>`、`:`、`?` 也列出按鍵本身的半形符號：前文是中文時全形在第一個，前文是英文、數字或程式碼（例如 `git commit -m `）時半形在第一個。按 Enter 先確認標點，再按一次才送給 app，在聊天視窗打完標點多按一次 Enter 不會把訊息送出。可用 Tab／方向鍵、滑鼠或上排數字鍵選取（「用數字鍵選標點」預設開啟，關掉後上排數字鍵直接開始下一個注音詞）；繼續打字會先收下目前標點，Esc、Backspace 或 Fn＋Delete 則取消（見 [ime/README.md](ime/README.md#punctuation-candidates-on-macos)）。
 - **自訂詞庫**：可以自己加詞（注音可不填）、封鎖不想看到的候選詞，以及查看並刪除學壞的詞，立即生效。加入的詞一樣可以只打首注音、不打聲調。macOS 在「知音設定…」→「自訂詞庫」分頁，其他系統用 `settings.py words`（見 [ime/README.md](ime/README.md#your-own-words)）。
-- **組字顯示與快捷鍵（macOS）**：在「知音設定…」→「偏好與快捷鍵」分頁可選組字區顯示注音（預設）、實際按下的鍵，或目前的候選詞；移動游標、翻頁、選字、清空和取消的快捷鍵都能重新錄製，也能一鍵交換 `←`／`→` 與 `Option`＋`←`／`→`，隨時可恢復預設（見 [ime/README.md](ime/README.md#composition-display-and-shortcuts-on-macos)）。
+- **組字顯示與快捷鍵（macOS）**：在「知音設定…」→「偏好與快捷鍵」分頁可選組字區顯示注音（預設）、實際按下的鍵，或目前的候選詞（並可勾選「按 ↑／↓ 才顯示選字視窗」，平常打字畫面更乾淨）；移動游標、翻頁、選字、清空和取消的快捷鍵都能重新錄製，也能一鍵交換 `←`／`→` 與 `Option`＋`←`／`→`，隨時可恢復預設（見 [ime/README.md](ime/README.md#composition-display-and-shortcuts-on-macos)）。
 - **領域詞包**：動漫／遊戲／VTuber、醫藥、台灣在地地名三包專有名詞，預設全部關閉。macOS 在「知音設定…」→「領域詞包」分頁勾選，其他系統用 `settings.py packs enable`，立即生效（見 [ime/README.md](ime/README.md#domain-packs)）。
 
 完整的按鍵和設定見 [ime/README.md](ime/README.md#keys)，排序的公式見 [docs/development.md](docs/development.md#排序)。
@@ -60,12 +58,11 @@
 
 - 輸入與排序全部在本機執行，平常不連網路：語言模型、詞庫和 PTT 字 n-gram 都在安裝包裡。只有 macOS 上手動點擊輸入法選單的「檢查更新」，或自行開啟「每日自動檢查更新」（預設關閉）時，才會連線至 GitHub 查詢最新版本號。
 - 邊用邊學的詞頻，以及自己加入、封鎖的詞，只存在本機：macOS 是 `~/Library/Application Support/Zhiyin/model.json`，Linux 是 `~/.local/share/zhiyin`，Windows 是 `%LOCALAPPDATA%\Zhiyin`。只有自己用 `sync.py` 指定同步資料夾時才會放到那裡。
-- 「參考畫面上的字」（只有 macOS）預設關閉，在輸入法選單裡打開，需要「輔助使用」權限。打開後，在空的輸入框開始打字時，會讀目前視窗裡輸入框上方的文字（最多 1400 字，例如對方剛傳來的訊息），讓裡面的詞排前面一點。只有裡面的詞留在記憶體，下次讀取時換掉，10 分鐘後不再使用；不寫檔、不進打字紀錄、不上網。密碼欄位不讀，常見的密碼管理 app 也不讀（系統的密碼和鑰匙圈、1Password、Bitwarden、KeePassXC、Dashlane、LastPass、Enpass），其他 app 可以在選單裡選「不要讀」；選單也看得到上次讀了幾個字。Chrome 和 Electron 做的 app（Discord、VS Code 等）被讀過後，會一直維護給輔助功能用的畫面資料，多用一些記憶體，直到那個 app 重開。
-- 打字紀錄（每個送出的詞、按鍵和前文 50 字）預設關閉。它是給開發者用原始碼裡的 `ime/log_report.py` 分析自己打字用的，安裝包裡沒有讀它的工具，一般使用者不需要打開。macOS 上要打開或關閉：
+- 「參考畫面上的字」（只有 macOS）預設關閉，在輸入法選單裡打開，需要「輔助使用」權限。打開後，在空的輸入框開始打字或聚焦時，會讀目前視窗裡輸入框上方的文字（最多 1400 字，例如對方剛傳來的訊息），讓裡面的詞排前面一點；若上方是中文對話內容，也會在空輸入框時預載尾端進本機語言模型前文，大幅提升回覆首句的準確度（純程式碼或非中文介面會自動略過）。所有內容僅留在記憶體、下次讀取時換掉，10 分鐘後不再使用；不寫檔、不進打字紀錄、不上網。密碼欄位不讀，常見的密碼管理 app 也不讀（系統的密碼和鑰匙圈、1Password、Bitwarden、KeePassXC、Dashlane、LastPass、Enpass），其他 app 可以在選單裡選「不要讀」；選單也看得到上次讀了幾個字。Chrome 和 Electron 做的 app（Discord、VS Code 等）被讀過後，會一直維護給輔助功能用的畫面資料，多用一些記憶體，直到那個 app 重開。
+- 打字紀錄（每個送出的詞、按鍵和前文 50 字）預設關閉。可在 `~/Library/Application Support/Zhiyin/config.json` 設定 `"log": true` 開啟以搭配原始碼裡的 `ime/log_report.py` 分析，一般使用者不需要打開。查看目前引擎與載入狀態：
 
   ```bash
-  Z="/Library/Input Methods/Zhiyin.app/Contents/Resources"
-  "$Z/python/bin/python3" -I -B "$Z/engine/ime/settings.py" log on    # 或 log off、status
+  "/Library/Input Methods/Zhiyin.app/Contents/MacOS/Zhiyin" --status
   ```
 
 ## 移除
