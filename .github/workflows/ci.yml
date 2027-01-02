@@ -133,6 +133,8 @@ jobs:
         working-directory: rust
         run: cargo test --workspace --locked --no-fail-fast
 
+      # Before the runtime data is extracted, on purpose: the macOS job runs the
+      # tests with data/, and this one covers the paths taken without it.
       - name: Python tests
         run: python -m unittest discover -v -s tests
 
