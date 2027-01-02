@@ -1,5 +1,5 @@
 /*
- * 知音 (Zhiyin v1.0) Native C++17 Fcitx5 Addon — zero Python, zero Unix socket.
+ * 知音 (Zhiyin v1.0) Native C++20 Fcitx5 Addon — zero Python, zero Unix socket.
  *
  * Calls `zy_engine_*` directly via `zhiyin_core.h` (linked against
  * `libzhiyin_core.so`). A single dedicated serial worker thread owns the

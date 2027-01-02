@@ -242,13 +242,14 @@ if [ "$SKIP_FCITX5" -eq 0 ]; then
          -DZHIYIN_CORE_LIB_DIR="$ZY_LIB" \
          -DBUILD_FCITX5_ADDON=ON \
          -DBUILD_IBUS_ENGINE=OFF \
-         -DBUILD_SMOKE_TEST=OFF >/dev/null 2>&1; then
+         -DBUILD_SMOKE_TEST=OFF >"$WORK/fcitx5-configure.log" 2>&1; then
       echo "== Building native C++ Fcitx5 addon (zhiyin.so)"
       cmake --build "$FCITX_BUILD" --parallel
       cmake --install "$FCITX_BUILD"
       BUILT_FCITX5=1
     else
-      echo "warning: Fcitx5Core dev headers not found (libfcitx5core-dev); skipping Fcitx5 build" >&2
+      echo "warning: cannot configure the Fcitx5 addon (needs libfcitx5core-dev); skipping Fcitx5 build:" >&2
+      tail -n 25 "$WORK/fcitx5-configure.log" >&2
     fi
   fi
 fi
