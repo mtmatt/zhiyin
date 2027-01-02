@@ -61,6 +61,9 @@ cargo build --release --manifest-path rust/Cargo.toml -p zhiyin-core
 ime/macos/build.sh
 build/macos/Zhiyin.app/Contents/MacOS/Zhiyin --status
 
+# Install or reload the dev build (macOS relaunches it on next use; no need to re-add it in System Settings)
+pkill -x Zhiyin; rm -rf ~/Library/Input\ Methods/Zhiyin.app && cp -R build/macos/Zhiyin.app ~/Library/Input\ Methods/
+
 # Accuracy & UX benchmark (Rust engine)
 .venv/bin/python evals/ux_metrics.py --set pub480 --styles tones,full,butlast,first --rust \
   --rust-gguf build/native_models/motif-0.1b-q8_0.gguf \
@@ -72,3 +75,18 @@ build/macos/Zhiyin.app/Contents/MacOS/Zhiyin --status
 # Inspect live macOS IME memory footprint (Activity Monitor equivalent)
 footprint -p $(pgrep -x Zhiyin)
 ```
+
+## Working Notes
+
+- **A parity test that skips still passes.** `candidates_parity` and `ranking_parity` need a Python environment (`.venv`, or `ZHIYIN_PYTHON`), `data/` (or `ZHIYIN_DATA`) and the Python-side `data/corpora/ptt/char3.pkl`. Without them they print `skipped: …` and pass. The `data-v6` bundle has no `char3.pkl`, so they skip even with it unpacked. Run them with `-- --nocapture` to see whether they ran.
+- **Swift tests** are `tests/<Name>Test.swift`. Each is compiled with `swiftc` by its `tests/test_*.py` runner, together with that runner's `sources` list of `ime/macos/` files. A new Swift source file goes into every runner's `sources`, the `swiftc` line of `ime/macos/build.sh`, and that of `release/build_app.sh`.
+- **Tests that need `llama_cpp`** (`zhiyin/llama_lm.py`) skip on macOS, where `requirements.txt` does not install it.
+- **macOS menu**: InputMethodKit does not dispatch submenu items, so every window opens from the one top-level `知音設定…` item (`CandidatePanel.swift`).
+- **macOS paths**: `EngineClient.swift` resolves every path. A `ZHIYIN_*` environment variable (`ZHIYIN_DATA`, `ZHIYIN_PERSONAL_DIR`, `ZHIYIN_NO_LM`, …) comes first, then the Info.plist keys that `ime/macos/build.sh` fills with the checkout's `data/` and `packs/`.
+- **Refactors** must not change a single ranking: `evals/engine_trace.py record` before and after the change, then `compare` the two (`--rust` for the native engine).
+- **llama.cpp pin**: `rust/zhiyin-lm/src/llama_sys.rs` binds the C ABI of llama.cpp `f5e6915` (the one llama-cpp-python 0.3.38 vendors) by hand. Moving `LLAMA_COMMIT` in `tools/build_llama_static.sh` means checking every binding.
+
+## Conventions
+
+- Commit subjects are one imperative English line, with no Conventional Commits prefix.
+- `README.md` and `docs/` are in Traditional Chinese (Taiwan). `AGENTS.md`, `docs/agents/`, `ime/README.md` and `release/README.md` are in English. Issue and PR discussion is in Traditional Chinese.
