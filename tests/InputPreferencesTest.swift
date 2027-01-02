@@ -283,6 +283,25 @@ for flags in [NSEvent.ModifierFlags([.option, .shift]), .command, .control] {
 }
 
 let preferences = PreferencesWindowController()
+
+// The fixed keys list every punctuation key, and the pane shows all it holds,
+// without room to spare below.
+let listed = PreferencesWindowController.punctuationKeys.joined()
+precondition(listed.count == Set(listed).count && Set(listed) == Set(Punctuation.primary.keys))
+func descendants(_ view: NSView) -> [NSView] { view.subviews + view.subviews.flatMap(descendants) }
+let pane = preferences.paneView
+var contentBottom: CGFloat = 0
+for view in descendants(pane) {
+    let frame = view.convert(view.bounds, to: pane)
+    precondition(pane.bounds.contains(frame), "\(view) is outside the pane")
+    contentBottom = max(contentBottom, frame.maxY)
+    guard let label = view as? NSTextField, !label.isEditable, let cell = label.cell else { continue }
+    let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: .greatestFiniteMagnitude))
+    precondition(needed.width <= label.frame.width + 0.5 && needed.height <= label.frame.height + 0.5,
+                 "[\(label.stringValue)] is cut off")
+}
+precondition(pane.bounds.height - contentBottom <= 20, "\(pane.bounds.height - contentBottom) points empty below")
+
 preferences.swapArrows()
 precondition(outcome(KeyStroke(left)) == Outcome(caret: 2, logged: "⌥←"))
 precondition(outcome(KeyStroke(right, .option)) == secondPage)

@@ -106,7 +106,7 @@ is stopped, if they are not there already.
 | `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、 (`!` is Shift+1)                                                                                                                          | ，。？：、！                                                                                                |
 | `[` `]` `{` `}`          | commit, then 「」『』                                                                                                                                             | 「」『』                                                                                                    |
 | `\`                      | commit, then 、                                                                                                                                                   | 、                                                                                                          |
-| Shift+letter             | commit, then start an English word                                                                                                                                | start an English word (Rust, DMA, Qwen3); letters and digits stay English until space, punctuation or Enter |
+| Shift+letter             | add the letter, as typed, to the composition (PyTorch in a Chinese phrase)                                                                                        | start an English word (Rust, DMA, Qwen3); letters and digits stay English until space, punctuation or Enter |
 | Tab in an English word   | as typed → lowercase → uppercase (Shift-Tab: back); Enter, space or punctuation commits that form. Tab no longer reaches the app here: Enter first                |                                                                                                             |
 | Caps Lock                | with macOS "Use the Caps Lock key to switch to and from ABC" on, a tap switches between 知音 and ABC (committing first); while Caps Lock is on, keys pass through |                                                                                                             |
 
@@ -137,6 +137,10 @@ still acts as the arrow alone and Shift+Backspace as Backspace. One button swaps
 Option turn the page; another restores the defaults. The shortcuts apply while
 composing Zhuyin. The keys of the punctuation list and of English words stay as
 they are.
+
+Below the shortcuts, **固定的按鍵** lists the keys that cannot be changed, a row
+each: Enter, Shift+1..4, Backspace, Shift+letter (and Tab cycling the case of an
+English word), the punctuation keys with the mark each types, and Caps Lock.
 
 ## Punctuation candidates on macOS
 

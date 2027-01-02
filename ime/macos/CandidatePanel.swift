@@ -1322,6 +1322,27 @@ final class PreferencesWindowController: NSWindowController {
         let index: Int
     }
 
+    /// A key no shortcut can take (see KeyStroke.refusal), and what it does.
+    struct FixedKey {
+        let key: String
+        let effect: String
+        var listsMarks = false  // followed by `punctuationKeys` and their marks
+        var note = ""
+    }
+
+    static let fixedKeys = [
+        FixedKey(key: "Enter", effect: "送出候選字"),
+        FixedKey(key: "⇧1 到 ⇧4", effect: "組字時選這一頁的第 1 到 4 個候選字"),
+        FixedKey(key: "Backspace", effect: "刪除游標前的一個注音"),
+        // An English word of its own is not composing, so the shortcuts do not apply: Tab is its own.
+        FixedKey(key: "⇧ + 字母", effect: "開始打英文字（Rust、DMA、Qwen3），Tab／⇧Tab 切換原樣、全小寫、全大寫；組字時照原樣加進組字"),
+        FixedKey(key: "標點鍵", effect: "先送出組字，再打出標點：", listsMarks: true,
+                 note: "輸入法選單的「標點符號選字」關閉時，( ) 打出半形"),
+        FixedKey(key: "Caps Lock", effect: "開著時按鍵直接交給 app，不打注音，快捷鍵也不作用"),
+    ]
+    /// The keys of Punctuation.primary as listed, a line each.
+    static let punctuationKeys = [["<", ">", "?", "!", ":", "\"", "\\"], ["[", "]", "{", "}", "(", ")"]]
+
     private(set) var recording: Place?
     private(set) var statusText = ""
 
@@ -1333,7 +1354,7 @@ final class PreferencesWindowController: NSWindowController {
     private var recorders: [Place: KeyRecorderButton] = [:]
     private let statusLabel = hintLabel()
 
-    static let preferredSize = NSSize(width: 460, height: 516)
+    static let preferredSize = NSSize(width: 460, height: 728)
     private static let size = preferredSize
     private static let margin: CGFloat = 18
     let paneView: NSView = FlippedView(frame: NSRect(origin: .zero, size: preferredSize))
@@ -1488,8 +1509,7 @@ final class PreferencesWindowController: NSWindowController {
         add(hintLabel("選「首選候選字」時，移動組字游標會暫時改回注音，繼續打字就恢復。"), height: 16, gap: 16)
 
         add(sectionTitle("快捷鍵"), height: 16, gap: 4)
-        add(hintLabel("點一下按鍵，再按下想用的新按鍵。Enter 送出、⇧1 到 ⇧4 選字、Backspace 刪除一個注音，這幾個固定不變。"),
-            height: 30, gap: 6)
+        add(hintLabel("點一下按鍵，再按下想用的新按鍵。"), height: 16, gap: 6)
         let swapButton = smallButton("交換 ←／→ 與 ⌥←／⌥→", target: self, action: #selector(swapClicked(_:)))
         add(swapButton, height: swapButton.frame.height, gap: 8)
         swapButton.sizeToFit()  // not as wide as the window
@@ -1507,6 +1527,76 @@ final class PreferencesWindowController: NSWindowController {
         statusLabel.frame = NSRect(
             x: Self.margin, y: y, width: resetAllButton.frame.minX - Self.margin - 8, height: 30)
         root.addSubview(statusLabel)
+        y += 30 + 10
+
+        add(sectionTitle("固定的按鍵"), height: 16, gap: 4)
+        let fixedCard = SettingsGroupCard(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        add(fixedCard, height: addFixedKeys(to: fixedCard), gap: 0)
+    }
+
+    /// Lists the fixed keys in `card`, a row each: the key, then what it does.
+    /// Returns the height they take.
+    private func addFixedKeys(to card: NSView) -> CGFloat {
+        let keyWidth: CGFloat = 72
+        let textX = 12 + keyWidth + 8
+        let textWidth = card.frame.width - textX - 12
+        let columns = Self.punctuationKeys.map(\.count).max() ?? 1
+        let markWidth = floor(textWidth / CGFloat(columns))
+        var y: CGFloat = 8
+
+        func place(_ label: NSTextField, x: CGFloat, width: CGFloat) -> CGFloat {
+            let size = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude))
+            let height = ceil(size?.height ?? 16)
+            label.frame = NSRect(x: x, y: y, width: width, height: height)
+            card.addSubview(label)
+            return height
+        }
+        func text(_ string: String) -> NSTextField {
+            let label = NSTextField(wrappingLabelWithString: string)
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = .secondaryLabelColor
+            return label
+        }
+
+        for fixed in Self.fixedKeys {
+            let key = NSTextField(labelWithString: fixed.key)
+            key.font = .systemFont(ofSize: 12, weight: .medium)
+            let keyHeight = place(key, x: 12, width: keyWidth)
+            let top = y
+            y += place(text(fixed.effect), x: textX, width: textWidth)
+            if fixed.listsMarks {
+                y += 2
+                for line in Self.punctuationKeys {
+                    var height: CGFloat = 0
+                    for (column, mark) in line.enumerated() {
+                        height = max(height, place(markLabel(mark), x: textX + CGFloat(column) * markWidth, width: markWidth))
+                    }
+                    y += height
+                }
+                y += 2
+            }
+            if !fixed.note.isEmpty {
+                y += place(text(fixed.note), x: textX, width: textWidth)
+            }
+            y = max(y, top + keyHeight) + 6
+        }
+        return y
+    }
+
+    /// A punctuation key and the mark it types: `<` → ，.
+    private func markLabel(_ key: String) -> NSTextField {
+        let shown = NSMutableAttributedString(string: key, attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.labelColor,
+        ])
+        shown.append(NSAttributedString(string: " → ", attributes: [
+            .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.tertiaryLabelColor,
+        ]))
+        shown.append(NSAttributedString(string: Punctuation.primary[key] ?? key, attributes: [
+            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor,
+        ]))
+        let label = NSTextField(labelWithAttributedString: shown)
+        label.setAccessibilityLabel("\(key) 打出 \(Punctuation.primary[key] ?? key)")
+        return label
     }
 
     /// The action's name, a recorder for each of its places and a reset button.

@@ -51,7 +51,7 @@
 - **中英混打，不用切換**：在同一段注音組字裡，只要在英文前後空一格即可直接混打中英文，按 `Shift` 輸入的大寫字母會原樣保留（例如 `我在 M4 上跑 PyTorch`、`我把程式碼推到 GitHub 了`）。純英文句子、指令與技術字串也會自動排入候選（例如 `i dont know` → `I don't know`、`git commit -m`、`--cask`、`utf-8`、`llama.cpp`），你自己夾在中文裡寫過的英文術語也會邊用邊學。在非組字狀態下按 Shift＋字母則直接開始獨立英文字，直到空白、標點或 Enter 為止。
 - **標點符號選字（macOS）**：預設關閉，按標點鍵直接輸入；在輸入法選單打開「標點符號選字」後，按標點鍵（含 Shift＋9、Shift＋0 的 `（`、`）`）會列出內建的繁體中文標點與名稱（例如 Shift＋逗號有 `，`、`、`、全形空格、`《`、`〈`、`＜`，Shift＋句號有 `。`、`⋯⋯` 等）。`"`、`\`、`<`、`>`、`:`、`?` 也列出按鍵本身的半形符號：前文是中文時全形在第一個，前文是英文、數字或程式碼（例如 `git commit -m `）時半形在第一個。按 Enter 先確認標點，再按一次才送給 app，在聊天視窗打完標點多按一次 Enter 不會把訊息送出。可用 Tab／方向鍵、滑鼠或上排數字鍵選取（「用數字鍵選標點」預設開啟，關掉後上排數字鍵直接開始下一個注音詞）；繼續打字會先收下目前標點，Esc、Backspace 或 Fn＋Delete 則取消（見 [ime/README.md](ime/README.md#punctuation-candidates-on-macos)）。
 - **自訂詞庫**：可以自己加詞（注音可不填）、封鎖不想看到的候選詞，以及查看並刪除學壞的詞，立即生效。加入的詞一樣可以只打首注音、不打聲調。macOS 在「知音設定…」→「自訂詞庫」分頁，其他系統用 `settings.py words`（見 [ime/README.md](ime/README.md#your-own-words)）。
-- **組字顯示與快捷鍵（macOS）**：在「知音設定…」→「偏好與快捷鍵」分頁可選組字區顯示注音（預設）、實際按下的鍵，或目前的候選詞（並可勾選「按 ↑／↓ 才顯示選字視窗」，平常打字畫面更乾淨）；移動游標、翻頁、選字、清空和取消的快捷鍵都能重新錄製，也能一鍵交換 `←`／`→` 與 `Option`＋`←`／`→`，隨時可恢復預設（見 [ime/README.md](ime/README.md#composition-display-and-shortcuts-on-macos)）。
+- **組字顯示與快捷鍵（macOS）**：在「知音設定…」→「偏好與快捷鍵」分頁可選組字區顯示注音（預設）、實際按下的鍵，或目前的候選詞（並可勾選「按 ↑／↓ 才顯示選字視窗」，平常打字畫面更乾淨）；移動游標、翻頁、選字、清空和取消的快捷鍵都能重新錄製，也能一鍵交換 `←`／`→` 與 `Option`＋`←`／`→`，隨時可恢復預設；下方「固定的按鍵」列出不能改的按鍵（Enter、Shift＋1..4、Backspace、Shift＋字母、標點鍵、Caps Lock）和各自的作用（見 [ime/README.md](ime/README.md#composition-display-and-shortcuts-on-macos)）。
 - **領域詞包**：動漫／遊戲／VTuber、醫藥、台灣在地地名三包專有名詞，預設全部關閉。macOS 在「知音設定…」→「領域詞包」分頁勾選，其他系統用 `settings.py packs enable`，立即生效（見 [ime/README.md](ime/README.md#domain-packs)）。
 
 完整的按鍵和設定見 [ime/README.md](ime/README.md#keys)，排序的公式見 [docs/development.md](docs/development.md#排序)。
