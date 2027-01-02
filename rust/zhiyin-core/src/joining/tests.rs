@@ -784,3 +784,73 @@ fn dag_join_butlast_extends_whole_prefix_with_single_and_multi_char_tails() {
         "trailing tone mark must short-circuit"
     );
 }
+
+#[test]
+fn join_by_frequency_skips_non_joinable_archaic_single_char_readings() {
+    let personal = PersonalModel::in_memory();
+
+    // 1. Empty-joinable fallback: in `small_data()`, `會` has count 600 with
+    //    secondary reading `ㄎㄨㄞˋ` (not `joinable`, since its word usage is
+    //    `不會` = `ㄏㄨㄟˋ`). With no joinable `ㄎㄨㄞˋ` char, fallback still
+    //    offers `會面`.
+    let base_lexicon = small_lexicon();
+    let fallback = join_by_frequency(
+        &base_lexicon,
+        &personal,
+        &["ㄎㄨㄞˋ".to_string(), "ㄇㄧㄢˋ".to_string()],
+        1,
+        4,
+    );
+    assert_eq!(fallback[0].0, "會面", "fallback got {fallback:?}");
+
+    // 2. Joinable q=0 preferred over archaic q=0 (`快` beats non-joinable `會`).
+    let mut data = crate::test_support::small::small_data();
+    data.readings
+        .insert("快", vec![vec!["ㄎㄨㄞˋ".to_string()]]);
+    data.occ.insert("快", 10.0);
+    data.readings.insert(
+        "快點",
+        vec![vec!["ㄎㄨㄞˋ".to_string(), "ㄉㄧㄢˇ".to_string()]],
+    );
+    data.occ.insert("快點", 10.0);
+    let lexicon = Lexicon::from_data(&data).unwrap();
+
+    let joined = join_by_frequency(
+        &lexicon,
+        &personal,
+        &["ㄎㄨㄞˋ".to_string(), "ㄇㄧㄢˋ".to_string()],
+        1,
+        4,
+    );
+    assert_eq!(joined[0].0, "快面", "got {joined:?}");
+
+    // 3. Preserving q=1 subsequence matches when fewer than `beam` joinable q=0
+    //    chars exist: `ㄖˋ` matches `日` at q=0 and `認` (`ㄖㄣˋ`) at q=1.
+    let mut q1_data = data;
+    q1_data.readings.insert("日", vec![vec!["ㄖˋ".to_string()]]);
+    q1_data.occ.insert("日", 20.0);
+    q1_data
+        .readings
+        .insert("日本", vec![vec!["ㄖˋ".to_string(), "ㄅㄣˇ".to_string()]]);
+    q1_data.occ.insert("日本", 20.0);
+    q1_data
+        .readings
+        .insert("認", vec![vec!["ㄖㄣˋ".to_string()]]);
+    q1_data.occ.insert("認", 50.0);
+    let q1_lexicon = Lexicon::from_data(&q1_data).unwrap();
+    let with_q1 = join_by_frequency(
+        &q1_lexicon,
+        &personal,
+        &["ㄖˋ".to_string(), "ㄇㄧㄢˋ".to_string()],
+        4,
+        6,
+    );
+    assert!(
+        with_q1.iter().any(|(text, _, q)| text == "日面" && *q == 0),
+        "expected joinable q=0 日面 in {with_q1:?}"
+    );
+    assert!(
+        with_q1.iter().any(|(text, _, q)| text == "認面" && *q == 1),
+        "expected q=1 subsequence 認面 to fill remaining beam in {with_q1:?}"
+    );
+}

@@ -66,25 +66,39 @@ def rescue(engine, symbols, ranked, costs=None):
     )
     if common_lex and not high_surprise:
         return ranked
-    words = _words_near(engine, symbols, exclude=ranked[:4], allow_joins=high_surprise)
-    if not words:
+    candidates = _words_near(engine, symbols, exclude=ranked[:4], allow_joins=high_surprise)
+    if not candidates:
         return ranked
+    words = [w for w, _ in candidates]
     logps = engine.scores.of(words if known is not None else words + [first])
     to_beat = logps[first] if known is None else known
     penalty = getattr(tuning, "FUZZY_SURPRISE_PENALTY", 5.5) if (common_lex or high_surprise) else tuning.FUZZY_PENALTY
-    rescued = sorted((w for w in words if logps[w] - penalty > to_beat), key=lambda w: -logps[w])
+    scores = {w: logps[w] + prior for w, prior in candidates}
+    rescued = sorted((w for w in words if scores[w] - penalty > to_beat), key=lambda w: -scores[w])
     return rescued + [w for w in ranked if w not in rescued]
 
 
+def _reading_prior(engine, word, variant_typed):
+    """Log-probability reading prior (<= 0) of `word` read as `variant_typed`,
+    or 0.0 when no typing model is attached."""
+    fusion = getattr(engine, "fusion", None)
+    if fusion is None:
+        return 0.0
+    al = fusion.typing.alignment(word, variant_typed)
+    return al.prior if al is not None else 0.0
+
+
 def _words_near(engine, symbols, exclude, allow_joins=False):
-    """Up to FUZZY_MAX_CANDS lexicon words (and short 2-word joins when
-    `allow_joins` is True) of 2+ characters that some variant of the symbols
-    types in order, the most used first."""
+    """Up to FUZZY_MAX_CANDS (word, best_reading_prior) pairs (and short 2-word
+    joins when `allow_joins` is True) of 2+ characters that some variant of the
+    symbols types in order, the most used first."""
     lexicon, uni = engine.lexicon, engine.personal.uni
     valid = lexicon.syllable_subseqs
     counts = {}
+    priors = {}
     can_join = allow_joins and len(symbols) <= 8
     for variant in _variants(symbols):
+        variant_typed = "".join(variant)
         for groups, split_cost in segmentations(variant, limit=16, valid_groups=valid):
             if split_cost > 0 or len(groups) < 2:
                 continue
@@ -94,16 +108,21 @@ def _words_near(engine, symbols, exclude, allow_joins=False):
                 corpus, own = lexicon.occ.get(word, 0), uni.get(word, 0)
                 if corpus >= tuning.FUZZY_MIN_OCC or own > 0:
                     counts[word] = max(counts.get(word, 0), corpus + own * tuning.FUZZY_PERSONAL_WEIGHT)
+                    rp = _reading_prior(engine, word, variant_typed)
+                    priors[word] = max(priors[word], rp) if word in priors else rp
             if can_join and len(groups) <= 4:
                 added_j = 0
                 for text, _, quality in join_by_frequency(lexicon, groups):
                     if quality or text in exclude or text in counts:
                         continue
                     counts[text] = max(counts.get(text, 0), tuning.FUZZY_MIN_OCC)
+                    rp = _reading_prior(engine, text, variant_typed)
+                    priors[text] = max(priors[text], rp) if text in priors else rp
                     added_j += 1
                     if added_j >= 2:
                         break
-    return sorted(counts, key=lambda w: -counts[w])[:tuning.FUZZY_MAX_CANDS]
+    top = sorted(counts, key=lambda w: -counts[w])[:tuning.FUZZY_MAX_CANDS]
+    return [(w, priors[w]) for w in top]
 
 
 def _variants(symbols):

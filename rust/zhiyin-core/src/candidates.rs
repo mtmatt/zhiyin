@@ -457,10 +457,18 @@ impl Search<'_, '_> {
         let Some((joiner, mut sources)) = self.engine.joiner() else {
             return HashMap::new();
         };
+        // For 2-character toned whole-syllable inputs (e.g. `ㄅㄧˋㄕㄨˉ` -> `必輸`),
+        // tones already separate homophones like `剪面` vs `見面`, so let `LmJoiner`
+        // cover OOV 2-character phrases that `join_by_frequency`'s beam=4/keep=6 drops.
+        let min_groups = if has_tone(self.symbols) && !self.abbreviated {
+            tuning.lm_min_groups.min(2)
+        } else {
+            tuning.lm_min_groups
+        };
         let jobs: Vec<JoinJob> = splits
             .iter()
             .map(|(groups, _)| groups)
-            .filter(|groups| groups.len() >= tuning.lm_min_groups && likely_split(groups, fewest))
+            .filter(|groups| groups.len() >= min_groups && likely_split(groups, fewest))
             .take(tuning.lm_splits)
             .map(|groups| lm_join_job(groups, tuning, is_wider))
             .collect();

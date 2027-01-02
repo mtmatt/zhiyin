@@ -174,11 +174,19 @@ class CandidateSearch:
             return {}
         wider = self.engine.fusion is not None and self.abbreviated
         fewest = min((len(groups) for groups, _ in self.splits), default=0)
+        # For 2-character toned whole-syllable inputs (e.g. `ㄅㄧˋㄕㄨˉ` -> `必輸`),
+        # tones already separate homophones like `剪面` vs `見面`, so let `LmJoiner`
+        # cover OOV 2-character phrases that `join_by_frequency`'s beam=4/keep=6 drops.
+        min_groups = (
+            min(tuning.LM_MIN_GROUPS, 2)
+            if (has_tone(self.symbols) and not self.abbreviated)
+            else tuning.LM_MIN_GROUPS
+        )
         jobs = {}
         for groups, _ in splits:
             if len(jobs) == tuning.LM_SPLITS:
                 break
-            if len(groups) < tuning.LM_MIN_GROUPS or not likely_split(groups, fewest):
+            if len(groups) < min_groups or not likely_split(groups, fewest):
                 continue
             beam, keep = tuning.LM_BEAM, tuning.LM_KEEP
             # Past this, spelled-out words only: the wider beam is for abbreviations.

@@ -196,6 +196,18 @@ impl<'c> FuzzyEngine for RescueEngine<'c> {
         }
         logps
     }
+
+    fn reading_prior(&self, word: &str, variant_typed: &str) -> f64 {
+        let Some(fusion) = &self.fusion else {
+            return 0.0;
+        };
+        fusion
+            .fusion
+            .borrow_mut()
+            .typing
+            .alignment(fusion.lexicon, word, variant_typed, fusion.tuning)
+            .map_or(0.0, |al| al.prior)
+    }
 }
 
 impl ReorderFusion for RescueFusion<'_> {

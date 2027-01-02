@@ -13,6 +13,17 @@ MAX_PIECE = 4  # characters a joined word has at most
 NEXT_WORDS_LIMIT = 20_000  # texts and groups whose next words LmJoiner remembers
 
 
+def _is_joinable_piece(lexicon, word, group):
+    """Whether `word` is allowed as a single-character piece for `group`: multi-char
+    words always pass; a single character passes only if at least one of its
+    readings starting with `group` is in `lexicon.joinable`."""
+    return len(word) != 1 or any(
+        (word, syl) in lexicon.joinable
+        for (syl,) in lexicon.readings[word]
+        if syl.startswith(group)
+    )
+
+
 def join_by_frequency(lexicon, groups, beam=4, keep=6):
     """[(text, pieces, quality)]: the best `keep` joins of two or more words
     covering all groups (quality as in Lexicon.match, the worst piece's)."""
@@ -22,7 +33,19 @@ def join_by_frequency(lexicon, groups, beam=4, keep=6):
     for i in range(n):
         paths[i] = sorted(paths[i], key=lambda x: (x[2], -x[0]))[:beam]
         for j in range(i + 1, min(n, i + MAX_PIECE) + 1):
-            for word, q, freq in lexicon.match(groups[i:j])[:beam]:
+            span = groups[i:j]
+            matches = lexicon.match(span)
+            # For single-group spans, skip archaic non-joinable quality-0 readings
+            # (e.g. `比` read `ㄅㄧˋ`) when any joinable quality-0 reading exists,
+            # while always keeping quality > 0 matches for remaining beam slots.
+            if j - i == 1:
+                g0 = span[0]
+                q0 = [m for m in matches if m[1] == 0]
+                q1 = [m for m in matches if m[1] != 0]
+                q0_joinable = [m for m in q0 if _is_joinable_piece(lexicon, m[0], g0)]
+                if q0_joinable:
+                    matches = q0_joinable + q1
+            for word, q, freq in matches[:beam]:
                 for score, pieces, quality in paths[i]:
                     paths[j].append((score + freq, pieces + (word,), max(q, quality)))
     done = sorted((p for p in paths[n] if len(p[1]) > 1), key=lambda x: (x[2], -x[0]))
@@ -220,12 +243,7 @@ class LmJoiner:
                     break  # match() sorts quality 0 first, then by frequency
                 if len(word) > MAX_PIECE and word not in self.lexicon.pack_bonus:
                     continue  # there for the packs' words alone (_spans)
-                # A character only in a reading it is joinable in, among those
-                # its group matched at quality 0 (the group starts the syllable).
-                if len(word) == 1 and not any(
-                    (word, syl) in self.lexicon.joinable
-                    for (syl,) in self.lexicon.readings[word] if syl.startswith(span[0])
-                ):
+                if not _is_joinable_piece(self.lexicon, word, span[0]):
                     continue
                 if whole and not self.lexicon.spells(span, word):
                     continue

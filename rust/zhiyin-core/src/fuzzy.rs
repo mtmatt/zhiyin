@@ -84,6 +84,14 @@ pub trait FuzzyEngine {
     /// `engine.scores.of(words)`: log P(word | context) for every word asked
     /// for. Not remembered as exact scores: `exact_score` answers as before.
     fn score(&self, words: &[String]) -> HashMap<String, f64>;
+
+    /// Log-probability reading prior (<= 0) of `word` read as `variant_typed`,
+    /// or `0.0` when no typing model is attached. Keeps archaic secondary
+    /// readings (e.g. `的` read `ㄉㄧˋ`) from winning fuzzy rescue on their
+    /// dominant reading's LM score (`ㄉㄜ˙`).
+    fn reading_prior(&self, _word: &str, _variant_typed: &str) -> f64 {
+        0.0
+    }
 }
 
 /// Each initial with the initials it is easily mistaken for: those one key
@@ -209,16 +217,16 @@ pub fn rescue<E: FuzzyEngine>(
     if common_lex && !high_surprise {
         return ranked;
     }
-    let words = words_near(
+    let candidates = words_near(
         engine,
         symbols,
         &ranked[..ranked.len().min(4)],
         high_surprise,
     );
-    if words.is_empty() {
+    if candidates.is_empty() {
         return ranked;
     }
-    let mut to_score = words.clone();
+    let mut to_score: Vec<String> = candidates.iter().map(|c| c.word.clone()).collect();
     if known.is_none() {
         to_score.push(first.clone());
     }
@@ -230,18 +238,28 @@ pub fn rescue<E: FuzzyEngine>(
     } else {
         tuning.fuzzy_penalty
     };
-    let mut rescued: Vec<String> = words
+    let mut rescued: Vec<(String, f64)> = candidates
         .into_iter()
-        .filter(|w| logps[w.as_str()] - penalty > to_beat)
+        .filter_map(|c| {
+            let score = logps[c.word.as_str()] + c.reading_prior;
+            (score - penalty > to_beat).then_some((c.word, score))
+        })
         .collect();
-    rescued.sort_by(|a, b| descending(logps[a.as_str()], logps[b.as_str()]));
+    rescued.sort_by(|a, b| descending(a.1, b.1));
+    let rescued = rescued.into_iter().map(|(word, _)| word).collect();
     with_in_front(rescued, ranked)
 }
 
-/// Words found so far with their weights, in the order found.
+struct FuzzyCandidate {
+    word: String,
+    weight: f64,
+    reading_prior: f64,
+}
+
+/// Words found so far with their weights and best reading priors, in the order found.
 #[derive(Default)]
 struct WeightedWords {
-    items: Vec<(String, f64)>,
+    items: Vec<FuzzyCandidate>,
     index: HashMap<String, usize>,
 }
 
@@ -250,38 +268,44 @@ impl WeightedWords {
         self.index.contains_key(word)
     }
 
-    /// Keep the larger of the word's weights.
-    fn raise(&mut self, word: &str, weight: f64) {
+    /// Keep the larger of the word's weights and best reading prior across variants.
+    fn raise(&mut self, word: &str, weight: f64, reading_prior: f64) {
         if let Some(&i) = self.index.get(word) {
-            self.items[i].1 = self.items[i].1.max(weight);
+            self.items[i].weight = self.items[i].weight.max(weight);
+            self.items[i].reading_prior = self.items[i].reading_prior.max(reading_prior);
         } else {
             self.index.insert(word.to_string(), self.items.len());
-            self.items.push((word.to_string(), weight));
+            self.items.push(FuzzyCandidate {
+                word: word.to_string(),
+                weight,
+                reading_prior,
+            });
         }
     }
 
-    /// The `limit` heaviest words, equals in the order found.
-    fn heaviest(mut self, limit: usize) -> Vec<String> {
-        self.items.sort_by(|a, b| descending(a.1, b.1));
+    /// The `limit` heaviest words with their best reading priors, equals in the order found.
+    fn heaviest(mut self, limit: usize) -> Vec<FuzzyCandidate> {
+        self.items.sort_by(|a, b| descending(a.weight, b.weight));
         self.items.truncate(limit);
-        self.items.into_iter().map(|(word, _)| word).collect()
+        self.items
     }
 }
 
 /// Up to `FUZZY_MAX_CANDS` lexicon words (and short 2-word joins when
 /// `allow_joins`) of 2+ characters that some variant of the symbols types in
-/// order, the most used first.
+/// order, the most used first, paired with their best reading prior.
 fn words_near<E: FuzzyEngine>(
     engine: &E,
     symbols: &[char],
     exclude: &[String],
     allow_joins: bool,
-) -> Vec<String> {
+) -> Vec<FuzzyCandidate> {
     let (lexicon, tuning) = (engine.lexicon(), engine.tuning());
     let excluded = |word: &str| exclude.iter().any(|w| w == word);
     let can_join = allow_joins && symbols.len() <= 8;
     let mut found = WeightedWords::default();
     for variant in variants(symbols) {
+        let variant_typed: String = variant.iter().collect();
         for (groups, split_cost) in segmentations(&variant, 16, Some(lexicon.syllable_subseqs())) {
             if split_cost > 0 || groups.len() < 2 {
                 continue;
@@ -292,7 +316,12 @@ fn words_near<E: FuzzyEngine>(
                 }
                 let (corpus, own) = (lexicon.occ(word), engine.personal_count(word));
                 if corpus >= tuning.fuzzy_min_occ as f64 || own > 0 {
-                    found.raise(word, corpus + (own * tuning.fuzzy_personal_weight) as f64);
+                    let prior = engine.reading_prior(word, &variant_typed);
+                    found.raise(
+                        word,
+                        corpus + (own * tuning.fuzzy_personal_weight) as f64,
+                        prior,
+                    );
                 }
                 ControlFlow::Continue(())
             });
@@ -302,7 +331,8 @@ fn words_near<E: FuzzyEngine>(
                     if quality != 0 || excluded(&text) || found.contains(&text) {
                         continue;
                     }
-                    found.raise(&text, tuning.fuzzy_min_occ as f64);
+                    let prior = engine.reading_prior(&text, &variant_typed);
+                    found.raise(&text, tuning.fuzzy_min_occ as f64, prior);
                     added += 1;
                     if added >= 2 {
                         break;
@@ -431,5 +461,55 @@ mod tests {
         assert_eq!(no_initial.len(), neighbors('ㄅ').len() + INITIALS.len());
         assert_eq!(no_initial.last().unwrap(), "ㄙㄚㄅ");
         assert!(of("").is_empty());
+    }
+
+    #[test]
+    fn archaic_reading_prior_blocks_fuzzy_hijack() {
+        struct Penalized<'a> {
+            inner: Replay<'a>,
+            penalized_word: &'static str,
+            prior: f64,
+        }
+        impl<'a> FuzzyEngine for Penalized<'a> {
+            type Lexicon = Replay<'a>;
+            fn lexicon(&self) -> &Self::Lexicon {
+                self.inner.lexicon()
+            }
+            fn tuning(&self) -> &Tuning {
+                self.inner.tuning()
+            }
+            fn context(&self) -> &str {
+                self.inner.context()
+            }
+            fn personal_count(&self, word: &str) -> i64 {
+                self.inner.personal_count(word)
+            }
+            fn is_copied(&self, word: &str) -> bool {
+                self.inner.is_copied(word)
+            }
+            fn exact_score(&self, word: &str) -> Option<f64> {
+                self.inner.exact_score(word)
+            }
+            fn score(&self, words: &[String]) -> HashMap<String, f64> {
+                self.inner.score(words)
+            }
+            fn reading_prior(&self, word: &str, _variant_typed: &str) -> f64 {
+                if word == self.penalized_word {
+                    self.prior
+                } else {
+                    0.0
+                }
+            }
+        }
+
+        let trace = typo();
+        let symbols: Vec<char> = trace.symbols.chars().collect();
+        let engine = Penalized {
+            inner: Replay::new(&trace.answers),
+            penalized_word: "地方",
+            prior: -10.0,
+        };
+        let out = rescue(&engine, &symbols, trace.ranked.clone(), trace.first_cost);
+        assert_ne!(out[0], "地方", "penalized archaic reading must not hijack");
     }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use zhiyin_lm::backend::EvalBase;
 
-use crate::lexicon::Lexicon;
+use crate::lexicon::{Lexicon, WordMatch};
 use crate::lm_scores::ContextLm;
 use crate::ngram::NgramFusion;
 use crate::personal::PersonalModel;
@@ -52,6 +52,49 @@ fn descending(a: f64, b: f64) -> Ordering {
 
 // ---------------------------------------------------------------- by frequency
 
+/// Whether `word` is allowed as a single-character piece for `group`: multi-char
+/// words always pass; a single character passes only if at least one of its
+/// readings starting with `group` is in `lexicon.joinable`.
+fn is_joinable_piece(lexicon: &Lexicon, word: &str, group: &str) -> bool {
+    word.chars().count() != 1
+        || lexicon
+            .readings_of(word)
+            .iter()
+            .filter_map(|reading| reading.first())
+            .any(|syl| syl.starts_with(group) && lexicon.is_joinable(word, syl))
+}
+
+/// Select up to `beam` matches for `span` in `join_by_frequency`. For single-group
+/// spans, skip archaic non-joinable `quality == 0` single-character readings
+/// (e.g. `比` read `ㄅㄧˋ`) when any joinable `quality == 0` reading exists, while
+/// always preserving `quality > 0` matches in the remaining beam slots.
+fn select_frequency_matches<'a>(
+    lexicon: &Lexicon,
+    span: &[String],
+    matches: &[WordMatch<'a>],
+    beam: usize,
+) -> Vec<WordMatch<'a>> {
+    if span.len() != 1 {
+        return matches.iter().take(beam).copied().collect();
+    }
+    let q1_start = matches.partition_point(|m| m.quality == 0);
+    let (q0, q1) = matches.split_at(q1_start);
+    let g0 = &span[0];
+    let mut selected: Vec<WordMatch<'a>> = q0
+        .iter()
+        .filter(|found| is_joinable_piece(lexicon, found.word, g0))
+        .take(beam)
+        .copied()
+        .collect();
+    if selected.is_empty() {
+        return matches.iter().take(beam).copied().collect();
+    }
+    if selected.len() < beam {
+        selected.extend(q1.iter().take(beam - selected.len()).copied());
+    }
+    selected
+}
+
 /// The best `keep` joins of two or more words covering all groups.
 pub fn join_by_frequency(
     lexicon: &Lexicon,
@@ -88,8 +131,9 @@ pub fn join_by_frequency(
             continue;
         }
         for end in start + 1..=n.min(start + MAX_PIECE) {
-            let matches = lexicon.match_groups(personal, &groups[start..end]);
-            for found in matches.iter().take(beam) {
+            let span = &groups[start..end];
+            let matches = lexicon.match_groups(personal, span);
+            for found in select_frequency_matches(lexicon, span, &matches, beam) {
                 paths[end].extend(so_far.iter().map(|path| Path {
                     score: path.score + found.score,
                     pieces: [path.pieces.as_slice(), &[found.word]].concat(),
@@ -701,16 +745,7 @@ impl LmJoiner {
             if chars > MAX_PIECE && lexicon.pack_bonus(word).is_none() {
                 continue; // `spans` goes past MAX_PIECE for the packs' words alone
             }
-            // A character only in a reading it is joinable in, among those its
-            // group matched at quality 0 (the group starts the syllable).
-            let is_joinable = || {
-                lexicon
-                    .readings_of(word)
-                    .iter()
-                    .filter_map(|reading| reading.first())
-                    .any(|syl| syl.starts_with(&span[0]) && lexicon.is_joinable(word, syl))
-            };
-            if chars == 1 && !is_joinable() {
+            if !is_joinable_piece(lexicon, word, &span[0]) {
                 continue;
             }
             if whole && !lexicon.spells(span, word) {
