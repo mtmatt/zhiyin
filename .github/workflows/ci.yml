@@ -1,9 +1,23 @@
 name: CI
 
+# A change to docs alone runs no CI. release/ always runs it, because the
+# bundles CI builds copy release/THIRD_PARTY_NOTICES.md. Nothing requires these
+# checks to pass before a merge; if a rule ever does, a skipped run leaves its
+# checks pending and blocks the PR, so filter in the jobs instead.
 on:
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "release/**"
   pull_request:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "release/**"
   workflow_dispatch:
 
 concurrency:
