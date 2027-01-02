@@ -245,6 +245,32 @@ fn bits_of(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
+/// How far from `golden.json` a value may be, in units in the last place. The
+/// golden values were made on macOS, whose libm (`log1p`, `exp`) Rust calls
+/// too, so there they match to the bit; glibc and the MSVC runtime round some
+/// of those functions the other way in the last bit.
+const LIBM_ULPS: u64 = if cfg!(target_os = "macos") { 0 } else { 4 };
+
+fn ulps_f64(a: f64, b: f64) -> u64 {
+    if a == b {
+        0
+    } else if a.is_sign_negative() != b.is_sign_negative() {
+        u64::MAX
+    } else {
+        a.to_bits().abs_diff(b.to_bits())
+    }
+}
+
+fn ulps_f32(a: f32, b: f32) -> u64 {
+    if a == b {
+        0
+    } else if a.is_sign_negative() != b.is_sign_negative() {
+        u64::MAX
+    } else {
+        u64::from(a.to_bits().abs_diff(b.to_bits()))
+    }
+}
+
 #[test]
 fn slip_channel_matches_python() {
     let (golden, _) = golden();
@@ -331,22 +357,33 @@ fn features_scores_and_order_match_python() {
         let copy_scores = floats(&case["copy_scores"]);
         for (word, want) in cands.iter().zip(list(&case["want_bonuses"])) {
             let bonus = ranker.personal_log_bonus(&ranking, word, &tuning);
-            assert_eq!(bonus, float(want), "case {index}: bonus of {word}");
+            let want = float(want);
+            assert!(
+                ulps_f64(bonus, want) <= LIBM_ULPS,
+                "case {index}: bonus of {word}: {bonus} != {want}"
+            );
         }
         let rows = ranker.build_features(&mut ranking, &cands, &symbols, &copy_scores, &tuning);
         assert_eq!(rows.len(), cands.len());
         for ((row, want), word) in rows.iter().zip(list(&case["want_features"])).zip(&cands) {
             for ((value, want), (name, _)) in row.iter().zip(bits(want)).zip(V03_FEATURES) {
                 let want = f32::from_bits(want);
-                assert_eq!(
-                    value.to_bits(),
-                    want.to_bits(),
+                assert!(
+                    ulps_f32(*value, want) <= LIBM_ULPS,
                     "case {index}: {name} of {word}: {value} != {want}"
                 );
             }
         }
         let scores = ranker.score_rows(&rows, &tuning).unwrap();
-        assert_eq!(bits_of(&scores), bits(&case["want_scores"]), "case {index}");
+        let want_scores = bits(&case["want_scores"]);
+        assert_eq!(scores.len(), want_scores.len(), "case {index}");
+        for (score, want) in scores.iter().zip(want_scores) {
+            let want = f32::from_bits(want);
+            assert!(
+                ulps_f32(*score, want) <= LIBM_ULPS,
+                "case {index}: score {score} != {want}"
+            );
+        }
         let ranked = ranker.rerank(&mut ranking, cands, &symbols, &copy_scores, &tuning);
         assert_eq!(ranked, strings(&case["want_ranked"]), "case {index}");
         assert!(

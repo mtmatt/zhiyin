@@ -1,4 +1,4 @@
-name: Cross-platform CI
+name: CI
 
 on:
   push:
@@ -10,75 +10,181 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The prebuilt runtime data (release/pack_data.sh). It lacks the Python-side
+  # sources (data/mcbopomofo/, char3.pkl), so the Rust parity tests skip.
+  DATA_BUNDLE_URL: https://github.com/mtmatt/zhiyin/releases/download/data-v6/zhiyin-data-bundle.tar.gz
+  DATA_BUNDLE_SHA256: 52be3d5e58ccccb31d3d328479ed8f1bacd9ce2b8b6c0ad674f510efaa8335ec
+
 jobs:
-  rust:
-    name: Rust core & LM unit tests + C ABI + shell checks
-    runs-on: ubuntu-latest
+  macos:
+    name: macOS (Rust, Python + Swift tests, Zhiyin.app)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo registry and git dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install the Python requirements
+        run: python -m pip install -r requirements.txt
+
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Cache the runtime data
+        id: data-cache
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-ci-linux-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-ci-linux-
+          path: build/cache/zhiyin-data-bundle.tar.gz
+          key: data-bundle-${{ env.DATA_BUNDLE_SHA256 }}
 
-      - name: Run Rust unit tests and C ABI checks
+      - name: Download the runtime data
+        if: steps.data-cache.outputs.cache-hit != 'true'
         run: |
-          cargo test --manifest-path rust/Cargo.toml --lib
-          cargo test --manifest-path rust/Cargo.toml -p zhiyin-core --test c_abi
+          mkdir -p build/cache
+          curl -fL --retry 3 -o build/cache/zhiyin-data-bundle.tar.gz "$DATA_BUNDLE_URL"
 
-      - name: Check shell script syntax
+      - name: Extract the runtime data
         run: |
-          bash -n tools/build_llama_static.sh
-          bash -n ime/macos/build.sh
-          bash -n release/build_app.sh
-          bash -n release/build_linux.sh
-          bash -n release/pack_data.sh
-          bash -n release/sign.sh
-          bash -n release/pkg.sh
-          bash -n release/notarize.sh
-          bash -n release/release.sh
+          echo "$DATA_BUNDLE_SHA256  build/cache/zhiyin-data-bundle.tar.gz" | shasum -a 256 -c -
+          tar -xzf build/cache/zhiyin-data-bundle.tar.gz -C .
 
-  python:
-    name: Python reference & header tests (Linux)
+      - name: Python and Swift tests
+        run: python -m unittest discover -v -s tests
+
+      - name: Cache static llama.cpp (macos-metal)
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: build/llama-static/macos-metal
+          key: llama-static-macos-metal-${{ hashFiles('tools/build_llama_static.sh') }}
+
+      - name: Build static llama.cpp (macos-metal)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: tools/build_llama_static.sh macos-metal
+
+      - name: Build Zhiyin.app
+        run: ime/macos/build.sh
+
+      - name: Zhiyin --status
+        run: build/macos/Zhiyin.app/Contents/MacOS/Zhiyin --status
+
+  linux:
+    name: Linux (Rust, Python tests, IBus + Fcitx5 bundle)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install the native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libibus-1.0-dev libfcitx5core-dev libfcitx5utils-dev fcitx5-modules-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install lightweight test dependencies
-        run: python -m pip install --upgrade pip numpy tokenizers
+      # pip builds llama-cpp-python from source, which takes minutes: keep the wheel.
+      # It is built without -march=native, because the cached wheel may run on
+      # a runner with an older CPU and die there with SIGILL.
+      - name: Cache the Python wheels
+        id: wheel-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zhiyin-wheels
+          key: wheels-linux-py312-generic-${{ hashFiles('requirements.txt') }}
 
-      - name: Run Python unit tests
+      - name: Install the Python requirements
+        env:
+          CMAKE_ARGS: -DGGML_NATIVE=OFF
+        run: |
+          if [ "${{ steps.wheel-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m pip wheel --wheel-dir ~/.cache/zhiyin-wheels -r requirements.txt
+          fi
+          python -m pip install --no-index --find-links ~/.cache/zhiyin-wheels -r requirements.txt
+
+      - name: Check shell script syntax
+        run: git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test --workspace --locked --no-fail-fast
+
+      # Before the runtime data is extracted, on purpose: the macOS job runs the
+      # tests with data/, and this one covers the paths taken without it.
+      - name: Python tests
         run: python -m unittest discover -v -s tests
 
+      - name: Cache static llama.cpp (linux-x64)
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: build/llama-static/linux-x64
+          key: llama-static-linux-x64-${{ hashFiles('tools/build_llama_static.sh') }}
+
+      - name: Build static llama.cpp (linux-x64)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: bash tools/build_llama_static.sh linux-x64
+
+      - name: Cache the runtime data
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: build/cache/zhiyin-data-bundle.tar.gz
+          key: data-bundle-${{ env.DATA_BUNDLE_SHA256 }}
+
+      - name: Download the runtime data
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/cache
+          curl -fL --retry 3 -o build/cache/zhiyin-data-bundle.tar.gz "$DATA_BUNDLE_URL"
+
+      - name: Extract the runtime data
+        run: |
+          echo "$DATA_BUNDLE_SHA256  build/cache/zhiyin-data-bundle.tar.gz" | sha256sum -c -
+          tar -xzf build/cache/zhiyin-data-bundle.tar.gz -C .
+
+      # Builds the IBus engine and the Fcitx5 addon, and runs the C smoke test
+      # on the staged bundle with the real LM.
+      - name: Build the Linux bundle
+        run: bash release/build_linux.sh --static-llama-dir "$PWD/build/llama-static/linux-x64"
+
+      # build_linux.sh goes on with one frontend when the other cannot be built.
+      - name: Check that the bundle has both frontends
+        run: |
+          files="$(tar -tzf build/dist/zhiyin-*-linux-x86_64.tar.gz)"
+          for f in libexec/ibus-engine-zhiyin lib/fcitx5/zhiyin.so; do
+            grep -q "/$f\$" <<<"$files" || { echo "missing $f"; exit 1; }
+          done
+
   windows:
-    name: PowerShell syntax & Python unit tests (Windows)
+    name: Windows (Rust, PowerShell syntax)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install lightweight test dependencies
-        run: python -m pip install --upgrade pip numpy tokenizers
-
-      - name: Run Python unit tests
-        run: python -m unittest discover -v -s tests
 
       - name: Check PowerShell script syntax
         shell: pwsh
@@ -95,3 +201,13 @@ jobs:
             }
             Write-Output "OK: $s"
           }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test --workspace --locked --no-fail-fast

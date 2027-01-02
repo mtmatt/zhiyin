@@ -276,13 +276,24 @@ precondition(savesAfter20 >= savesBefore20 + 1, "20 commits did not trigger peri
 _ = nativeClient.requestSync(["op": "commit", "word": "世界"])
 let savesBeforeIdle = readStubStats()["saves"] as? Int ?? 0
 
-// Wait for off-queue LM load (180ms) + idle trim (120ms).
-Thread.sleep(forTimeInterval: 0.35)
-
-let ping = nativeClient.requestSync(["op": "ping"])
-precondition(ping?["ok"] as? Bool == true && ping?["has_lm"] as? Bool == true, "expected LM attached off-queue: \(String(describing: ping))")
-let savesAfterIdle = readStubStats()["saves"] as? Int ?? 0
+// Wait for idle trim (120ms) and the off-queue LM load (180ms), with room for a
+// slow machine. The stub's stats are read without a request, which would
+// postpone the idle trim.
+var savesAfterIdle = savesBeforeIdle
+let idleDeadline = Date().addingTimeInterval(5)
+repeat {
+    Thread.sleep(forTimeInterval: 0.05)
+    savesAfterIdle = readStubStats()["saves"] as? Int ?? 0
+} while savesAfterIdle < savesBeforeIdle + 1 && Date() < idleDeadline
 precondition(savesAfterIdle >= savesBeforeIdle + 1, "idle trim did not flush dirty commit: \(savesBeforeIdle) -> \(savesAfterIdle)")
+
+var ping = nativeClient.requestSync(["op": "ping"])
+let lmDeadline = Date().addingTimeInterval(5)
+while ping?["has_lm"] as? Bool != true && Date() < lmDeadline {
+    Thread.sleep(forTimeInterval: 0.05)
+    ping = nativeClient.requestSync(["op": "ping"])
+}
+precondition(ping?["ok"] as? Bool == true && ping?["has_lm"] as? Bool == true, "expected LM attached off-queue: \(String(describing: ping))")
 
 // Normal shutdown must complete in time and return true.
 let cleanShutdown = nativeClient.shutdown(timeout: 4.5)
