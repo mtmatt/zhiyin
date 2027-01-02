@@ -735,3 +735,52 @@ fn tail_healed_prefix_does_not_double_count_merge_delta() {
         -25.0
     );
 }
+
+#[test]
+fn dag_join_butlast_extends_whole_prefix_with_single_and_multi_char_tails() {
+    let mut data = crate::test_support::small::small_data();
+    // `健` is intentionally absent as a single-character word, while `見` reads `ㄐㄧㄢˋ`:
+    // so `ㄨㄛㄐㄧㄢ` covers `我見`, and `我健美` can ONLY be produced by walking backward
+    // across `ㄐㄧㄢ` to form the 2-char tail `["ㄐㄧㄢ", "ㄇ"]` after `我`.
+    data.readings.insert(
+        "健美",
+        vec![vec!["ㄐㄧㄢˋ".to_string(), "ㄇㄟˇ".to_string()]],
+    );
+    data.occ.insert("健美", 500.0);
+    let lexicon = Lexicon::from_data(&data).unwrap();
+    let personal = PersonalModel::in_memory();
+    let tuning = Tuning::default();
+    let mut lm = FakeLm::new("");
+    lm.prefer("我見們");
+    lm.prefer("我健美");
+    let mut joiner = LmJoiner::new();
+    let mut sources = JoinSources {
+        lexicon: &lexicon,
+        personal: &personal,
+        tuning: &tuning,
+        lm: &mut lm,
+    };
+
+    let joined = joiner
+        .dag_join_butlast(&mut sources, "ㄨㄛㄐㄧㄢㄇ", 4, 4, None)
+        .unwrap();
+    assert!(
+        joined
+            .iter()
+            .any(|(text, pieces, _)| text == "我見們" && pieces == &["我", "見", "們"]),
+        "expected single-char tail join 我見們 in {joined:?}"
+    );
+    assert!(
+        joined
+            .iter()
+            .any(|(text, pieces, _)| text == "我健美" && pieces == &["我", "健美"]),
+        "expected multi-char tail join 我健美 in {joined:?}"
+    );
+    assert!(
+        joiner
+            .dag_join_butlast(&mut sources, "ㄨㄛㄐㄧㄢˋ", 4, 4, None)
+            .unwrap()
+            .is_empty(),
+        "trailing tone mark must short-circuit"
+    );
+}

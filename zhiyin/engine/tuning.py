@@ -111,6 +111,10 @@ LM_READING_SHARE = 0.005
 # instead of LM_SPLITS separate pre-split beams, eliminating split-merge drops
 # (不是網紅 vs 不爽紅) and segmentations(limit=256) truncation at <= v0.4 latency.
 DAG_WHOLE_SYLLABLE = True
+# Extend the cached whole-syllable DAG by one trailing first-symbol key for
+# `butlast` typing (whole syllables + final initial/medial), covering both
+# standalone-ending and non-standalone-ending inputs in one LM pass.
+DAG_BUT_LAST = True
 DAG_BEAM = 8
 DAG_KEEP = 10
 DAG_READING_PRIOR_WEIGHT = 1.0

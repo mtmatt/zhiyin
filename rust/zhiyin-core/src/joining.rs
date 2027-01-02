@@ -16,6 +16,7 @@ use crate::lm_scores::ContextLm;
 use crate::ngram::NgramFusion;
 use crate::personal::PersonalModel;
 use crate::tuning::Tuning;
+use crate::zhuyin::is_tone;
 
 mod index;
 
@@ -798,36 +799,27 @@ impl LmJoiner {
         words
     }
 
-    /// The best joins of the toneless `typed` read as whole syllables: one beam
-    /// search over the keys that explores every way to split them at once, with
-    /// one pass over the LM per position. None if no words spell the keys, or
-    /// if they have tones.
-    ///
-    /// With `fusion`, the n-gram and the priors of the readings rank too.
-    pub fn dag_join(
+    /// Run the whole-syllable phonetic DAG DP over `typed`, returning the
+    /// covering spans and per-position beam states (reusing `self.dag_states`).
+    fn dag_prefix_states<'t>(
         &mut self,
         sources: &mut JoinSources,
-        typed: &str,
+        weights: &DagWeights,
+        typed: &'t str,
         beam: usize,
-        keep: usize,
+        end_mode: DagEnd,
         mut fusion: Option<&mut NgramFusion>,
-    ) -> Result<Vec<Join>, String> {
-        let tuning = sources.tuning;
-        sources.lm.set_tail_healing(tuning.bpe_token_healing);
-        self.forget_if_matches_changed(sources.lexicon);
-        self.ensure_dag_index(sources.lexicon, sources.personal);
+    ) -> Result<Option<(Spans<'t>, Vec<DagStates>)>, String> {
         let Some(spans) = self
             .dag_index
             .as_ref()
             .and_then(|(_, index)| Spans::covering(typed, index))
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
 
         let fused = fusion.is_some();
-        let weights = DagWeights::new(sources, fusion.as_deref());
         let end = spans.end();
-        // The best partial texts over the keys before each position.
         let mut states: Vec<DagStates> = vec![Arc::from([]); end + 1];
         states[0] = Arc::from([Arc::new(DagState {
             lm_logp: 0.0,
@@ -848,14 +840,15 @@ impl LmJoiner {
                 states[position] = known.clone();
                 continue;
             }
-            let estimates = self.dag_estimates(sources, &weights, &steps, fusion.as_deref())?;
+            let estimates = self.dag_estimates(sources, weights, &steps, fusion.as_deref())?;
             if estimates.is_empty() {
                 continue;
             }
-            let kept = if position == end {
-                weights.keep_whole(sources.lm, estimates, beam, keep, fusion.as_deref_mut())?
-            } else {
-                weights.keep_partial(sources.lm, estimates, beam, fusion.as_deref_mut())?
+            let kept = match end_mode {
+                DagEnd::FinalWhole { keep } if position == end => {
+                    weights.keep_whole(sources.lm, estimates, beam, keep, fusion.as_deref_mut())?
+                }
+                _ => weights.keep_partial(sources.lm, estimates, beam, fusion.as_deref_mut())?,
             };
             if self.dag_states.len() > self.limit {
                 self.dag_states.clear();
@@ -863,7 +856,156 @@ impl LmJoiner {
             self.dag_states.insert(key, kept.clone());
             states[position] = kept;
         }
+        Ok(Some((spans, states)))
+    }
+
+    /// The best joins of the toneless `typed` read as whole syllables: one beam
+    /// search over the keys that explores every way to split them at once, with
+    /// one pass over the LM per position. None if no words spell the keys, or
+    /// if they have tones.
+    ///
+    /// With `fusion`, the n-gram and the priors of the readings rank too.
+    pub fn dag_join(
+        &mut self,
+        sources: &mut JoinSources,
+        typed: &str,
+        beam: usize,
+        keep: usize,
+        mut fusion: Option<&mut NgramFusion>,
+    ) -> Result<Vec<Join>, String> {
+        let tuning = sources.tuning;
+        sources.lm.set_tail_healing(tuning.bpe_token_healing);
+        self.forget_if_matches_changed(sources.lexicon);
+        self.ensure_dag_index(sources.lexicon, sources.personal);
+        let weights = DagWeights::new(sources, fusion.as_deref());
+        let Some((spans, states)) = self.dag_prefix_states(
+            sources,
+            &weights,
+            typed,
+            beam,
+            DagEnd::FinalWhole { keep },
+            fusion.as_deref_mut(),
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let end = spans.end();
         Ok(states[end]
+            .iter()
+            .filter(|state| state.pieces.len() > 1)
+            .take(keep)
+            .map(|state| join_of(&state.text, &state.pieces))
+            .collect())
+    }
+
+    /// Phonetic DAG for `butlast` inputs (whole syllables followed by one final
+    /// first-symbol key, e.g. `ㄐㄧㄣㄕㄉㄧㄢㄧㄥㄅ` or `ㄉㄢㄧㄍㄨㄤㄕ`):
+    /// reuses cached `dag_states` over the whole-syllable prefix and runs one
+    /// final LM pass extending with both single-character and multi-character
+    /// words ending in that symbol.
+    pub fn dag_join_butlast(
+        &mut self,
+        sources: &mut JoinSources,
+        typed: &str,
+        beam: usize,
+        keep: usize,
+        mut fusion: Option<&mut NgramFusion>,
+    ) -> Result<Vec<Join>, String> {
+        let Some((last_idx, last_ch)) = typed.char_indices().next_back() else {
+            return Ok(Vec::new());
+        };
+        let prefix = &typed[..last_idx];
+        let last_sym = &typed[last_idx..];
+        if prefix.is_empty() || is_tone(last_ch) {
+            return Ok(Vec::new());
+        }
+        let tuning = sources.tuning;
+        sources.lm.set_tail_healing(tuning.bpe_token_healing);
+        self.forget_if_matches_changed(sources.lexicon);
+        self.ensure_dag_index(sources.lexicon, sources.personal);
+        let weights = DagWeights::new(sources, fusion.as_deref());
+        let Some((spans, states)) = self.dag_prefix_states(
+            sources,
+            &weights,
+            prefix,
+            beam,
+            DagEnd::PartialPrefix,
+            fusion.as_deref_mut(),
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut tails: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut acc: Vec<String> = Vec::new();
+        collect_butlast_tails(
+            &spans,
+            &states,
+            sources.lexicon.syllables(),
+            spans.end(),
+            last_sym,
+            &mut acc,
+            &mut tails,
+        );
+        if tails.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Evaluate all distinct prefix states once before scoring extensions.
+        evaluate(
+            sources.lm,
+            tails
+                .iter()
+                .flat_map(|(start, _)| states[*start].iter().take(beam))
+                .map(|state| state.text.as_str()),
+        )?;
+
+        let mut estimates: Vec<DagEstimate> = Vec::new();
+        let mut places: HashMap<String, usize> = HashMap::new();
+        for (start, tail_groups) in &tails {
+            let typed_key = tail_groups.join(" ");
+            for before in states[*start].iter().take(beam) {
+                let bonus_so_far = weights.pack_bonuses(&before.pieces);
+                let next = NextToken::after(sources.lm, &before.text);
+                let words = self.span_tokens(sources, tail_groups, &typed_key, false, next.spaced);
+                let chars_before = before.text.chars().count();
+                for word in words.iter() {
+                    let logp = next.logp(sources.lm, word.token, word.token_count)?;
+                    let word_chars = word.text.chars().count();
+                    let score = before.lm_logp
+                        + logp
+                        + weights.reading_prior * before.reading_prior
+                        + weights.char_bonus * (chars_before + word_chars) as f64
+                        + bonus_so_far
+                        + weights.pack_bonus(&word.text);
+                    let text = format!("{}{}", before.text, word.text);
+                    let place = places.get(&text).copied();
+                    if place.is_some_and(|place| score <= estimates[place].score) {
+                        continue;
+                    }
+                    let estimate = DagEstimate {
+                        score,
+                        reading_prior: before.reading_prior,
+                        text,
+                        before: before.clone(),
+                        word: word.text.clone(),
+                    };
+                    match place {
+                        Some(place) => estimates[place] = estimate,
+                        None => {
+                            places.insert(estimate.text.clone(), estimates.len());
+                            estimates.push(estimate);
+                        }
+                    }
+                }
+            }
+        }
+        if estimates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let finals =
+            weights.keep_whole(sources.lm, estimates, beam, keep, fusion.as_deref_mut())?;
+        Ok(finals
             .iter()
             .filter(|state| state.pieces.len() > 1)
             .take(keep)
@@ -1215,6 +1357,50 @@ impl<'t> Spans<'t> {
     /// The keys between two positions.
     fn typed(&self, start: usize, end: usize) -> &'t str {
         &self.typed[self.offsets[start]..self.offsets[end]]
+    }
+}
+
+/// How `dag_prefix_states` scores the final position of its input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DagEnd {
+    /// Complete whole-syllable query: keep `keep` final joins at `end`.
+    FinalWhole { keep: usize },
+    /// Whole-syllable prefix of a `butlast` query: keep `beam` partial states at `end`.
+    PartialPrefix,
+}
+
+/// Walk backwards up to `MAX_PIECE - 1` whole syllables from `pos` in `spans`,
+/// collecting every `(start_pos, [tail_syls..., last_sym])` with `start_pos > 0`
+/// where `states[start_pos]` is non-empty (single lexicon words starting at `0`
+/// are already found by `add_words`).
+fn collect_butlast_tails(
+    spans: &Spans<'_>,
+    states: &[DagStates],
+    syllables: &HashSet<String>,
+    pos: usize,
+    last_sym: &str,
+    acc: &mut Vec<String>,
+    out: &mut Vec<(usize, Vec<String>)>,
+) {
+    if pos > 0 && !states[pos].is_empty() {
+        let mut groups: Vec<String> = acc.iter().rev().cloned().collect();
+        groups.push(last_sym.to_string());
+        out.push((pos, groups));
+    }
+    if acc.len() >= MAX_PIECE - 1 {
+        return;
+    }
+    // A Zhuyin syllable has 1..=3 non-tone symbols (initial, medial, final).
+    for len in 1..=3 {
+        let Some(prev) = pos.checked_sub(len) else {
+            break;
+        };
+        let syl = spans.typed(prev, pos);
+        if syllables.contains(syl) {
+            acc.push(syl.to_string());
+            collect_butlast_tails(spans, states, syllables, prev, last_sym, acc, out);
+            acc.pop();
+        }
     }
 }
 

@@ -347,25 +347,17 @@ class LmJoiner:
         self._dag_span_tokens[skey] = cached
         return cached
 
-    def dag_join(self, typed, toned, beam=None, keep=None, fusion=None):
-        """Unified exact phonetic-DAG beam search over toneless whole-syllable
-        `typed`, exploring all legal syllable splits simultaneously in a single
-        prefix-cached pass (1 GPU tree pass per active position)."""
-        if toned:
-            return []
-        if self._version != self.lexicon.matches_version:
-            self.forget()
-            self._span_tokens.clear()
-            self._dag_span_tokens.clear()
-            self._version = self.lexicon.matches_version
-        self._ensure_dag_index()
-        beam = tuning.DAG_BEAM if beam is None else beam
-        keep = tuning.DAG_KEEP if keep is None else keep
+    def _dag_prefix_states(self, typed, beam, *, final_keep=None, fusion=None):
+        """Run the whole-syllable phonetic DAG DP over `typed`, returning
+        `(n, states_at)` (reusing `self._dag_states`), or `None` if no
+        whole-syllable decomposition covers `typed`. When `final_keep` is set,
+        the final position keeps `final_keep` exact whole joins; otherwise it
+        keeps `beam` partial states for a trailing `butlast` extension."""
         idx_map = self._dag_toneless_idx
         max_len = self._dag_max_toneless
         n = len(typed)
         if n == 0 or max_len == 0:
-            return []
+            return None
 
         # Forward + backward reachability DP: only visit symbol positions on a
         # complete valid decomposition from 0 to n.
@@ -381,7 +373,7 @@ class LmJoiner:
                     fwd[j] = True
                     edges_by_end[j].append(i)
         if not fwd[n]:
-            return []
+            return None
         bwd = [False] * (n + 1)
         bwd[n] = True
         for j in range(n, 0, -1):
@@ -454,18 +446,15 @@ class LmJoiner:
                 states_at[pos] = []
                 continue
 
-            # Single GPU tree pass per position:
-            # - For intermediate pos < n, evaluate FULL prefixes so both
-            #   `score_cached` AND the next step's `_prefix_lp` are ready in ONE pass!
-            # - For final pos == n, `score_tree` skips final next-token distribution.
-            top_limit = max(2 * beam, 2 * keep) if pos == n else 2 * beam
+            is_final = final_keep is not None and pos == n
+            top_limit = max(2 * beam, 2 * final_keep) if is_final else 2 * beam
             top_cands = sorted(raw_ext.items(), key=lambda kv: -kv[1][0])[:top_limit]
             cand_texts = [t for t, _ in top_cands]
-            if pos < n:
+            if is_final:
+                exact_lps = lm.score_tree(cand_texts)
+            else:
                 self._evaluate(cand_texts)
                 exact_lps = lm.score_cached(cand_texts)
-            else:
-                exact_lps = lm.score_tree(cand_texts)
 
             scored = []
             for (cand, (_, cum_rp, pieces)), ex_lp in zip(top_cands, exact_lps):
@@ -473,11 +462,121 @@ class LmJoiner:
                 rk_sc = ex_lp + rp_w * cum_rp + ng_w * ng_sc + ch_b * len(cand) + pack_bonus_of(pieces)
                 scored.append((rk_sc, ex_lp, cum_rp, cand, pieces))
             scored.sort(key=lambda x: -x[0])
-            kept = scored[: (keep if pos == n else beam)]
+            kept = scored[: (final_keep if is_final else beam)]
             if len(self._dag_states) > NEXT_WORDS_LIMIT:
                 self._dag_states.clear()
             self._dag_states[ckey] = kept
             states_at[pos] = kept
 
+        return n, states_at
+
+    def dag_join(self, typed, toned, beam=None, keep=None, fusion=None):
+        """Unified exact phonetic-DAG beam search over toneless whole-syllable
+        `typed`, exploring all legal syllable splits simultaneously in a single
+        prefix-cached pass (1 GPU tree pass per active position)."""
+        if toned:
+            return []
+        if self._version != self.lexicon.matches_version:
+            self.forget()
+            self._span_tokens.clear()
+            self._dag_span_tokens.clear()
+            self._version = self.lexicon.matches_version
+        self._ensure_dag_index()
+        beam = tuning.DAG_BEAM if beam is None else beam
+        keep = tuning.DAG_KEEP if keep is None else keep
+        res = self._dag_prefix_states(typed, beam, final_keep=keep, fusion=fusion)
+        if res is None:
+            return []
+        n, states_at = res
         finals = states_at.get(n, [])
         return [(text, pieces, 0) for _, _, _, text, pieces in finals if len(pieces) > 1][:keep]
+
+    def dag_join_butlast(self, typed, toned, beam=None, keep=None, fusion=None):
+        """Phonetic DAG for `butlast` inputs (whole syllables followed by one
+        trailing first-symbol key): reuses cached `dag_states` over the
+        whole-syllable prefix and runs one final LM pass extending with both
+        single-character and multi-character words ending in that symbol."""
+        if toned or len(typed) < 2:
+            return []
+        if self._version != self.lexicon.matches_version:
+            self.forget()
+            self._span_tokens.clear()
+            self._dag_span_tokens.clear()
+            self._version = self.lexicon.matches_version
+        self._ensure_dag_index()
+        beam = tuning.DAG_BEAM if beam is None else beam
+        keep = tuning.DAG_KEEP if keep is None else keep
+        prefix, last_sym = typed[:-1], typed[-1]
+        res = self._dag_prefix_states(prefix, beam, final_keep=None, fusion=fusion)
+        if res is None:
+            return []
+        n, states_at = res
+
+        tails = []
+        acc = []
+        syllables = self.lexicon.syllables
+
+        def collect(pos):
+            # Single lexicon words starting at 0 are already found by _add_words.
+            if pos > 0 and states_at.get(pos):
+                tails.append((pos, tuple(reversed(acc)) + (last_sym,)))
+            if len(acc) >= MAX_PIECE - 1:
+                return
+            # A Zhuyin syllable has 1..=3 non-tone symbols (initial, medial, final).
+            for length in (1, 2, 3):
+                prev = pos - length
+                if prev < 0:
+                    break
+                syl = prefix[prev:pos]
+                if syl in syllables:
+                    acc.append(syl)
+                    collect(prev)
+                    acc.pop()
+
+        collect(n)
+        if not tails:
+            return []
+
+        lm = self.lm
+        active_texts = [
+            text
+            for start, _ in tails
+            for _, _, _, text, _ in states_at[start][:beam]
+        ]
+        self._evaluate(active_texts)
+
+        use_fusion = fusion is not None
+        rp_w = tuning.DAG_READING_PRIOR_WEIGHT if use_fusion else 0.0
+        ng_w = fusion.ngram_weight() if use_fusion else 0.0
+        ch_b = tuning.DAG_CHAR_BONUS
+        pack_bonus = self.lexicon.pack_bonus
+
+        def pack_bonus_of(pieces):
+            return sum(pack_bonus.get(piece, 0.0) for piece in pieces) if pack_bonus else 0.0
+
+        raw_ext = {}
+        for start, tail_groups in tails:
+            for _, lm_sc, rp_sc, text, pieces in states_at[start][:beam]:
+                bonus_so_far = pack_bonus_of(pieces)
+                for logp, word in self._words_after(text, tail_groups, False):
+                    cand = text + word
+                    est = lm_sc + logp + rp_w * rp_sc + ch_b * len(cand) + bonus_so_far + pack_bonus.get(word, 0.0)
+                    old = raw_ext.get(cand)
+                    if old is None or est > old[0]:
+                        raw_ext[cand] = (est, rp_sc, pieces + (word,))
+
+        if not raw_ext:
+            return []
+
+        top_limit = max(2 * beam, 2 * keep)
+        top_cands = sorted(raw_ext.items(), key=lambda kv: -kv[1][0])[:top_limit]
+        cand_texts = [t for t, _ in top_cands]
+        exact_lps = lm.score_tree(cand_texts)
+
+        scored = []
+        for (cand, (_, cum_rp, pieces)), ex_lp in zip(top_cands, exact_lps):
+            ng_sc = fusion.logp(cand) if (use_fusion and ng_w > 0.0) else 0.0
+            rk_sc = ex_lp + rp_w * cum_rp + ng_w * ng_sc + ch_b * len(cand) + pack_bonus_of(pieces)
+            scored.append((rk_sc, cand, pieces))
+        scored.sort(key=lambda x: -x[0])
+        return [(text, pieces, 0) for _, text, pieces in scored if len(pieces) > 1][:keep]

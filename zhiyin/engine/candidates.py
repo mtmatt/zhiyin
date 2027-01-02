@@ -102,25 +102,56 @@ class CandidateSearch:
         fewest = min((len(groups) for groups, _ in self.splits), default=0)
         if (
             tuning.DAG_WHOLE_SYLLABLE
-            and not self.abbreviated
             and not has_tone(self.symbols)
             and fewest >= tuning.LM_MIN_GROUPS
             and not (self._english_phrase and len(self.symbols) >= 6)
             and self.engine.joiner is not None
             and self.engine.joiner.lm.has_tree_kernel()
         ):
-            dag_joins = self.engine.joiner.dag_join(
-                self.typed, False, tuning.DAG_BEAM, tuning.DAG_KEEP, fusion=self.engine.fusion
-            )
-            if dag_joins:
-                dag_used = True
-                for text, pieces, quality in dag_joins:
-                    if text in self.lexicon.readings:
-                        own = self.lexicon.readings_of(text)
-                        spelled = any("".join(map(toneless, r)) == self.typed for r in own)
-                        if not spelled:
-                            quality += 1
-                    self._offer(text, quality, pieces)
+            has_whole_dag = False
+            if not self.abbreviated:
+                dag_joins = self.engine.joiner.dag_join(
+                    self.typed, False, tuning.DAG_BEAM, tuning.DAG_KEEP, fusion=self.engine.fusion
+                )
+                if dag_joins:
+                    has_whole_dag = True
+                    for text, pieces, quality in dag_joins:
+                        if text in self.lexicon.readings:
+                            own = self.lexicon.readings_of(text)
+                            spelled = any("".join(map(toneless, r)) == self.typed for r in own)
+                            if not spelled:
+                                quality += 1
+                        self._offer(text, quality, pieces)
+
+            has_butlast_dag = False
+            # Standalone initials/medials (`ㄕ`, `ㄧ`, `ㄨ`, `ㄩ`) parse as whole syllables
+            # so `dag_join` succeeds, yet may also start an unfinished final syllable
+            # (e.g. `ㄉㄢㄧㄍㄨㄤㄕ` -> `單一光束`); run `dag_join_butlast` alongside it.
+            last_starts_syllable = bool(self.symbols) and category(self.symbols[-1]) in (0, 1)
+            # Skip inputs with a likely pure first-symbol split (e.g. `ㄓㄕㄎ`, `ㄅㄨㄨㄍ`):
+            # they belong to `_joined_by_lm`'s wider 16/16 first-symbol beam, not `butlast`.
+            if (
+                tuning.DAG_BUT_LAST
+                and (not has_whole_dag or last_starts_syllable)
+                and not any(
+                    likely_split(groups, fewest) and all(len(g) == 1 for g in groups)
+                    for groups, _ in self.splits[:JOINED_SPLITS]
+                )
+            ):
+                bl_joins = self.engine.joiner.dag_join_butlast(
+                    self.typed, False, tuning.DAG_BEAM, tuning.DAG_KEEP, fusion=self.engine.fusion
+                )
+                if bl_joins:
+                    has_butlast_dag = True
+                    fusion = self.engine.fusion
+                    for text, pieces, quality in bl_joins:
+                        if text in self.lexicon.readings:
+                            can_spell = fusion is None or fusion.typing.can_spell(text, self.typed)
+                            if not can_spell:
+                                quality += 1
+                        self._offer(text, quality, pieces)
+
+            dag_used = has_whole_dag or has_butlast_dag
 
         splits = [split for split in self.splits[: (4 if dag_used else JOINED_SPLITS)] if len(split[0]) >= 2]
         by_lm = {} if dag_used else self._joined_by_lm(splits)

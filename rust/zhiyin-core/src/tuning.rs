@@ -107,6 +107,7 @@ pub struct Tuning {
     pub lm_char_share: f64,
     pub lm_reading_share: f64,
     pub dag_whole_syllable: bool,
+    pub dag_but_last: bool,
     pub dag_beam: usize,
     pub dag_keep: usize,
     pub dag_reading_prior_weight: f64,
@@ -266,6 +267,7 @@ impl Default for Tuning {
             lm_char_share: 0.0005,
             lm_reading_share: 0.005,
             dag_whole_syllable: true,
+            dag_but_last: true,
             dag_beam: 8,
             dag_keep: 10,
             dag_reading_prior_weight: 1.0,
@@ -490,6 +492,7 @@ impl Tuning {
             "lm_char_share" => self.lm_char_share = parse_finite_f64(raw_key, val)?,
             "lm_reading_share" => self.lm_reading_share = parse_finite_f64(raw_key, val)?,
             "dag_whole_syllable" => self.dag_whole_syllable = parse_bool(raw_key, val)?,
+            "dag_but_last" => self.dag_but_last = parse_bool(raw_key, val)?,
             "dag_beam" => self.dag_beam = parse_usize(raw_key, val)?,
             "dag_keep" => self.dag_keep = parse_usize(raw_key, val)?,
             "dag_reading_prior_weight" => {

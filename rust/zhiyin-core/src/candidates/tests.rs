@@ -361,3 +361,29 @@ fn first_symbol_beam_width_selection() {
     let disabled = lm_join_job(&first_only, &t, true);
     assert_eq!((disabled.beam, disabled.keep), (8, 8));
 }
+
+#[test]
+fn first_symbol_split_guard_distinguishes_abbreviations_from_butlast() {
+    let split =
+        |gs: &[&str]| -> (Vec<String>, i32) { (gs.iter().map(|s| s.to_string()).collect(), 0) };
+
+    // Pure first-symbol abbreviation (`ㄓㄕㄎ`).
+    let first_only = vec![split(&["ㄓ", "ㄕ", "ㄎ"])];
+    assert!(has_likely_first_symbol_split(&first_only, 3));
+
+    // First-symbol input (`ㄅㄨㄨㄍ`, 並未完工) whose shortest split merges `ㄅㄨ`,
+    // but whose `fewest + 1` initial+medial split is all single symbols.
+    let merged_first = vec![
+        split(&["ㄅㄨ", "ㄨ", "ㄍ"]),
+        split(&["ㄅ", "ㄨ", "ㄨ", "ㄍ"]),
+    ];
+    assert!(has_likely_first_symbol_split(&merged_first, 3));
+
+    // Genuine `butlast` input (`ㄨㄛㄇㄧㄥㄊ`, 我明天): shortest split has 3 groups,
+    // so an all-1-char split of 6 symbols is not a likely split.
+    let butlast = vec![
+        split(&["ㄨㄛ", "ㄇㄧㄥ", "ㄊ"]),
+        split(&["ㄨ", "ㄛ", "ㄇ", "ㄧ", "ㄥ", "ㄊ"]),
+    ];
+    assert!(!has_likely_first_symbol_split(&butlast, 3));
+}

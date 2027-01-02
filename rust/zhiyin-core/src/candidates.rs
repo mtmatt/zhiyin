@@ -371,31 +371,69 @@ impl Search<'_, '_> {
     fn add_dag_joins(&mut self, fewest: usize) -> bool {
         let tuning = self.engine.tuning;
         if !tuning.dag_whole_syllable
-            || self.abbreviated
             || has_tone(self.symbols)
             || fewest < tuning.lm_min_groups
             || (self.is_english_phrase && self.symbols.len() >= 6)
         {
             return false;
         }
+        let mut has_whole_dag = false;
+        if !self.abbreviated {
+            let joins = self.run_dag_join(DagMode::Whole);
+            has_whole_dag = !joins.is_empty();
+            for (text, pieces, quality) in joins {
+                let is_misread = self.engine.lexicon.contains(&text) && !self.is_spelled(&text);
+                let cost = quality + i32::from(is_misread);
+                self.found.offer_joined(&text, cost, || pieces);
+            }
+        }
+
+        let mut has_butlast_dag = false;
+        // Standalone initials/medials (`ㄕ`, `ㄧ`, `ㄨ`, `ㄩ`) parse as whole syllables
+        // so `Whole` succeeds, yet may also start an unfinished final syllable
+        // (e.g. `ㄉㄢㄧㄍㄨㄤㄕ` -> `單一光束`); run `ButLast` alongside `Whole` for them.
+        let last_starts_syllable = self
+            .symbols
+            .last()
+            .is_some_and(|&c| matches!(category(c), INITIAL | MEDIAL));
+        // Skip inputs with a likely pure first-symbol split (e.g. `ㄓㄕㄎ`, `ㄅㄨㄨㄍ`):
+        // they belong to `joined_by_lm`'s wider 16/16 first-symbol beam, not `butlast`.
+        if tuning.dag_but_last
+            && !has_likely_first_symbol_split(&self.splits, fewest)
+            && (!has_whole_dag || last_starts_syllable)
+        {
+            let joins = self.run_dag_join(DagMode::ButLast);
+            has_butlast_dag = !joins.is_empty();
+            for (text, pieces, quality) in joins {
+                let is_misread = self.engine.lexicon.contains(&text) && !self.can_spell(&text);
+                let cost = quality + i32::from(is_misread);
+                self.found.offer_joined(&text, cost, || pieces);
+            }
+        }
+        has_whole_dag || has_butlast_dag
+    }
+
+    fn run_dag_join(&mut self, mode: DagMode) -> Vec<Join> {
+        let tuning = self.engine.tuning;
         let mut fusion = self.engine.fusion.take();
         let joins = match self.engine.joiner() {
             Some((joiner, mut sources)) => {
                 let (beam, keep) = (tuning.dag_beam, tuning.dag_keep);
                 let fusion = fusion.as_deref_mut();
-                joiner
-                    .dag_join(&mut sources, &self.typed, beam, keep, fusion)
-                    .unwrap_or_default()
+                let res = match mode {
+                    DagMode::Whole => {
+                        joiner.dag_join(&mut sources, &self.typed, beam, keep, fusion)
+                    }
+                    DagMode::ButLast => {
+                        joiner.dag_join_butlast(&mut sources, &self.typed, beam, keep, fusion)
+                    }
+                };
+                res.unwrap_or_default()
             }
             None => Vec::new(),
         };
         self.engine.fusion = fusion;
-        for (text, pieces, quality) in &joins {
-            let is_misread = self.engine.lexicon.contains(text) && !self.is_spelled(text);
-            let cost = quality + i32::from(is_misread);
-            self.found.offer_joined(text, cost, || pieces.clone());
-        }
-        !joins.is_empty()
+        joins
     }
 
     /// Whether one of the text's own readings is the keys, tones aside.
@@ -819,6 +857,20 @@ fn lm_join_job(groups: &[String], tuning: &Tuning, is_wider: bool) -> JoinJob {
         ),
         whole,
     }
+}
+
+#[derive(Clone, Copy)]
+enum DagMode {
+    Whole,
+    ButLast,
+}
+
+/// Whether any likely split among the top `JOINED_SPLITS` segmentations is a
+/// pure first-symbol abbreviation (every group has length 1).
+fn has_likely_first_symbol_split(splits: &[(Vec<String>, i32)], fewest: usize) -> bool {
+    splits.iter().take(JOINED_SPLITS).any(|(groups, _)| {
+        likely_split(groups, fewest) && groups.iter().all(|g| g.chars().count() == 1)
+    })
 }
 
 #[cfg(test)]
