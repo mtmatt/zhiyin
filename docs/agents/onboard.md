@@ -9,7 +9,7 @@ This document gives coding agents the architectural context, file layout, invari
 Since **v1.0.0**, 知音 is a **single-process native input method** with zero Python runtime and zero background daemon.
 
 ```text
-Keystroke (macOS Swift IMK / Linux C IBus / Linux C++17 Fcitx5 / Windows C++17 TSF)
+Keystroke (macOS Swift IMK / Linux C IBus / Linux C++20 Fcitx5 / Windows C++17 TSF)
    │
    ▼  C ABI (rust/zhiyin-core/include/zhiyin_core.h) — single serial worker thread
 Engine (rust/zhiyin-core/src/engine.rs)

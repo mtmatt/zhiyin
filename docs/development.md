@@ -12,7 +12,7 @@ v1.0 的正式輸入法採用**原生單行程 Rust 架構**：核心引擎（`r
 | `rust/zhiyin-core/include/zhiyin_core.h`                       | 跨平台 C-ABI 標頭檔（單一序列執行緒擁有 `ZyEngine`，離線背景執行緒載入 LM / n-gram 後交接所有權）          |
 | `rust/zhiyin-lm/`                                              | v1.0 原生語言模型引擎（Rust + llama.cpp）：GGUF + `ZYPLE001` Layer-0 PLE 與前綴快取（macOS Metal / CPU）   |
 | `ime/macos/`                                                   | macOS InputMethodKit 前端（Swift），直接連結 `libzhiyin_core`（單行程、無 Python）；安裝見 [ime/README.md](../ime/README.md) |
-| `ime/linux/native/`                                            | Linux 原生 IBus（C）與 Fcitx5（C++17）前端，直接連結 `libzhiyin_core.so` |
+| `ime/linux/native/`                                            | Linux 原生 IBus（C）與 Fcitx5（C++20）前端，直接連結 `libzhiyin_core.so` |
 | `ime/windows/native/`                                          | Windows 原生 TSF COM DLL（C++17），直接連結 `zhiyin_core.dll` |
 | `zhiyin/engine/`                                               | Python 參考引擎（候選產生、排序、學習），供評測與對照驗證；要改什麼見它的 `__init__.py`                     |
 | `zhiyin/lm.py`                                                 | Python 語言模型（MLX）依前文為候選打分；依詞頻斷詞（供評測與開發）                                         |

@@ -10,7 +10,7 @@ Instructions for AI coding agents working in **知音 (Zhiyin)** — a Tradition
   - `rust/zhiyin-core/` — core IME engine (lexicon, Zhuyin segmentation, `LmJoiner`, n-gram fusion, ranking, personal learning, domain packs, C ABI).
   - `rust/zhiyin-lm/` — native GGUF (`llama.cpp` static), `ZYPLE001` Layer-0 PLE, `ZYTOK001` ByteLevel BPE tokenizer, tree attention, token healing.
   - `ime/macos/` — Swift `InputMethodKit` app statically linked with `libzhiyin_core.a` + static `llama.cpp` (no daemon, no Unix socket, no LaunchAgent).
-  - `ime/linux/native/` — native C IBus engine (`ibus-engine-zhiyin`) and C++17 Fcitx5 addon (`zhiyin.so`) dynamically linked against `libzhiyin_core.so`.
+  - `ime/linux/native/` — native C IBus engine (`ibus-engine-zhiyin`) and C++20 Fcitx5 addon (`zhiyin.so`) dynamically linked against `libzhiyin_core.so`.
   - `ime/windows/native/` — native C++17 TSF COM DLL (`zhiyin_tsf.dll`, dynamically linked against `zhiyin_core.dll`).
 - **Python stays dev/eval/tooling only**:
   - `zhiyin/engine/`, `zhiyin/lm.py`, `zhiyin/llama_lm.py` — Python reference engine used by `evals/`, `tools/`, and Rust-vs-Python parity tests.
@@ -23,7 +23,7 @@ Instructions for AI coding agents working in **知音 (Zhiyin)** — a Tradition
 | `rust/zhiyin-core/` | Native engine, C ABI (`include/zhiyin_core.h`, `src/c_api.rs`), parity tests (`tests/`)                                                        |
 | `rust/zhiyin-lm/`   | Native `llama.cpp` FFI, `ZYPLE001` PLE, `ZYTOK001` tokenizer, `NativeContextLM`                                                                |
 | `ime/macos/`        | macOS Swift IME (`InputController.swift`, `EngineClient.swift`, `CandidatePanel.swift`, `ScreenReader.swift`)                                  |
-| `ime/linux/native/` | Native C IBus + C++17 Fcitx5 frontends + `smoke_test.c`                                                                                        |
+| `ime/linux/native/` | Native C IBus + C++20 Fcitx5 frontends + `smoke_test.c`                                                                                        |
 | `zhiyin/`           | Python reference engine (`zhiyin/engine/`), `char_ngram.py`, `collision_stats.py`, `lm.py`, `llama_lm.py`                                      |
 | `tools/`            | Data fetchers, binary exporters (`export_*.py`), `build_llama_static.sh`, `supplement_words.txt`, `build_supplement_lexicon.py`                |
 | `evals/`            | `ux_metrics.py`, `typing_eval.py`, `sentence_eval.py`, `rust_engine.py`                                                                        |
