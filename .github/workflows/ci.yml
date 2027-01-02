@@ -172,10 +172,26 @@ jobs:
           done
 
   windows:
-    name: Windows (Rust)
+    name: Windows (Rust, PowerShell syntax)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check PowerShell script syntax
+        shell: pwsh
+        run: |
+          $scripts = @(
+            "release/build_windows.ps1"
+          )
+          foreach ($s in $scripts) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s).Path, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$s : $_" }
+              exit 1
+            }
+            Write-Output "OK: $s"
+          }
 
       - uses: dtolnay/rust-toolchain@stable
 
