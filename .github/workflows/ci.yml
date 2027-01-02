@@ -105,14 +105,18 @@ jobs:
           python-version: "3.12"
 
       # pip builds llama-cpp-python from source, which takes minutes: keep the wheel.
+      # It is built without -march=native, because the cached wheel may run on
+      # a runner with an older CPU and die there with SIGILL.
       - name: Cache the Python wheels
         id: wheel-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/zhiyin-wheels
-          key: wheels-linux-py312-${{ hashFiles('requirements.txt') }}
+          key: wheels-linux-py312-generic-${{ hashFiles('requirements.txt') }}
 
       - name: Install the Python requirements
+        env:
+          CMAKE_ARGS: -DGGML_NATIVE=OFF
         run: |
           if [ "${{ steps.wheel-cache.outputs.cache-hit }}" != "true" ]; then
             python -m pip wheel --wheel-dir ~/.cache/zhiyin-wheels -r requirements.txt
